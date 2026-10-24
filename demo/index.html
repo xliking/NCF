@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Notion 速记 · 视觉演示</title>
+  <style>
+    :root {
+      --paper: #f1ede4;
+      --ink: #24211c;
+      --muted: #7e766a;
+      --line: rgba(36, 33, 28, .12);
+      --accent: #c65b3f;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; min-height: 100%; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      color: var(--ink);
+      background:
+        radial-gradient(90% 70% at 85% 10%, rgba(197, 91, 63, .08), transparent 60%),
+        radial-gradient(70% 60% at 4% 92%, rgba(115, 126, 94, .08), transparent 58%),
+        var(--paper);
+      min-height: 100vh;
+      overflow-x: hidden;
+    }
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      opacity: .35;
+      background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 180 180' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='.08'/%3E%3C/svg%3E");
+      mix-blend-mode: multiply;
+      z-index: 0;
+    }
+    .site-head {
+      position: relative;
+      z-index: 1;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 30px 54px;
+      border-bottom: 1px solid var(--line);
+    }
+    .wordmark {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: .19em;
+    }
+    .wordmark .mark {
+      width: 23px;
+      height: 23px;
+      border-radius: 7px;
+      background: var(--ink);
+      color: var(--paper);
+      display: grid;
+      place-items: center;
+      font-size: 9px;
+      letter-spacing: .04em;
+      font-weight: 800;
+    }
+    .site-nav {
+      display: flex;
+      align-items: center;
+      gap: 26px;
+      color: var(--muted);
+      font-size: 10px;
+      letter-spacing: .12em;
+      text-transform: uppercase;
+    }
+    .site-nav .active { color: var(--ink); }
+    .site-date {
+      color: var(--muted);
+      font-size: 10px;
+      letter-spacing: .1em;
+    }
+    .page-grid {
+      position: relative;
+      z-index: 1;
+      display: grid;
+      grid-template-columns: minmax(0, 680px) minmax(220px, 1fr);
+      gap: 70px;
+      padding: 100px 54px 140px;
+      max-width: 1400px;
+      margin: 0 auto;
+    }
+    .article-kicker {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      color: var(--muted);
+      font-size: 10px;
+      letter-spacing: .16em;
+      text-transform: uppercase;
+      margin-bottom: 26px;
+    }
+    .article-kicker::before {
+      content: "";
+      width: 26px;
+      height: 1px;
+      background: var(--accent);
+    }
+    h1 {
+      margin: 0;
+      font-family: "Iowan Old Style", "Palatino Linotype", "Songti SC", "Noto Serif CJK SC", serif;
+      font-weight: 500;
+      font-size: clamp(42px, 4.4vw, 66px);
+      line-height: 1.12;
+      letter-spacing: -.035em;
+    }
+    h1 em {
+      font-style: italic;
+      color: var(--accent);
+      font-weight: 400;
+    }
+    .deck {
+      max-width: 570px;
+      margin: 23px 0 0;
+      color: #625b51;
+      font-family: "Iowan Old Style", "Songti SC", serif;
+      font-size: 17px;
+      line-height: 1.8;
+    }
+    .byline {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-top: 28px;
+      padding-bottom: 31px;
+      border-bottom: 1px solid var(--line);
+      color: var(--muted);
+      font-size: 10px;
+      letter-spacing: .06em;
+    }
+    .avatar {
+      width: 26px;
+      height: 26px;
+      border-radius: 50%;
+      background: linear-gradient(145deg, #b8a58e, #756b5e);
+      box-shadow: inset 0 0 0 1px rgba(255,255,255,.3);
+    }
+    .byline .dot { width: 3px; height: 3px; border-radius: 50%; background: var(--muted); opacity: .6; }
+    .article-body {
+      margin-top: 34px;
+      max-width: 590px;
+      font-family: "Iowan Old Style", "Songti SC", serif;
+      font-size: 17px;
+      line-height: 1.95;
+      color: #3c372f;
+    }
+    .article-body p { margin: 0 0 24px; }
+    .article-body p:first-child::first-letter {
+      float: left;
+      font-size: 60px;
+      line-height: .8;
+      padding: 7px 9px 0 0;
+      color: var(--accent);
+      font-family: "Iowan Old Style", "Songti SC", serif;
+    }
+    mark {
+      background: linear-gradient(180deg, transparent 46%, rgba(225, 170, 96, .32) 46%, rgba(225, 170, 96, .32) 92%, transparent 92%);
+      color: inherit;
+      padding: 0 1px;
+    }
+    .pull-quote {
+      margin: 34px 0;
+      padding: 6px 0 6px 22px;
+      border-left: 2px solid var(--accent);
+      font-size: 24px;
+      line-height: 1.45;
+      letter-spacing: -.02em;
+      color: #332e27;
+    }
+    .margin-note {
+      margin-top: 178px;
+      padding-top: 20px;
+      border-top: 1px solid var(--line);
+      color: var(--muted);
+      font-size: 10.5px;
+      line-height: 1.7;
+      max-width: 230px;
+    }
+    .margin-note strong {
+      display: block;
+      color: var(--ink);
+      font-size: 9px;
+      letter-spacing: .14em;
+      text-transform: uppercase;
+      margin-bottom: 8px;
+    }
+    .margin-note .line {
+      display: block;
+      width: 36px;
+      height: 1px;
+      background: var(--line);
+      margin: 14px 0;
+    }
+    .margin-note .tiny {
+      font-family: "Iowan Old Style", serif;
+      font-size: 12px;
+      font-style: italic;
+      color: #777064;
+    }
+    .footer-line {
+      position: fixed;
+      left: 54px;
+      bottom: 25px;
+      z-index: 1;
+      color: var(--muted);
+      font-size: 9px;
+      letter-spacing: .13em;
+      text-transform: uppercase;
+      display: flex;
+      gap: 18px;
+    }
+    .footer-line span + span::before {
+      content: "·";
+      margin-right: 18px;
+      opacity: .6;
+    }
+    @media (max-width: 900px) {
+      .site-head { padding: 22px 24px; }
+      .site-nav { display: none; }
+      .page-grid { grid-template-columns: 1fr; padding: 64px 24px 120px; }
+      .margin-note { display: none; }
+      .site-date { display: none; }
+      .footer-line { left: 24px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="site-head">
+    <div class="wordmark"><span class="mark">M</span> Marginalia</div>
+    <nav class="site-nav">
+      <span class="active">Notes</span>
+      <span>Library</span>
+      <span>About</span>
+    </nav>
+    <div class="site-date">Vol. 04 · October 2026</div>
+  </header>
+
+  <main class="page-grid">
+    <article>
+      <div class="article-kicker">On attention &amp; tools</div>
+      <h1>把慢下来的想法，<br />留在<em>手边</em>。</h1>
+      <p class="deck">我们并不缺少灵感，缺少的是一个让灵感落地的缝隙。好的工具应该像一张随手可取的便签，而不是另一项需要维护的工作。</p>
+      <div class="byline">
+        <span class="avatar"></span>
+        <span>林一</span>
+        <span class="dot"></span>
+        <span>6 min read</span>
+        <span class="dot"></span>
+        <span>Oct 21, 2026</span>
+      </div>
+      <div class="article-body">
+        <p>整理笔记的时候，我常常会停下来。不是因为内容太多，而是因为每一次整理都像在重新决定：这句话重要吗？它应该属于哪里？未来真的会再打开它吗？</p>
+        <p>这些问题没有标准答案，却消耗着最珍贵的注意力。于是我开始尝试一种更轻的方式：<mark>先接住，再整理。</mark>让想法在出现的瞬间有一个不费力气的去处，至于归档、分类、链接，都可以晚一点发生。</p>
+        <blockquote class="pull-quote">“工具的价值，不在于它替你思考，而在于它不打断你的思考。”</blockquote>
+        <p>一张好的便签不会要求你先选择标签、文件夹，或者先想清楚它属于哪个项目。它只是安静地待在旁边，等你在需要的时候写下几个字，然后把它放回 Notion 里。</p>
+        <p>这也是我最近很喜欢「划词即存」的原因。读到一段话，选中，轻轻一点，它就从网页的临时状态，变成了可以继续生长的内容。没有切换标签页，也没有中断阅读。</p>
+        <p>当然，收集本身不是目的。真正重要的，是之后某一天重新遇见它时，它仍然能唤起当时的那个念头。所以记录要足够快，整理要足够慢。</p>
+      </div>
+    </article>
+
+    <aside class="margin-note">
+      <strong>Marginal note</strong>
+      The best capture tools disappear. They ask for nothing except the thought itself.
+      <span class="line"></span>
+      <span class="tiny">“A note is a promise to your future self.”</span>
+      <span class="line"></span>
+      Selected text is saved alongside its source page, so context survives the moment.
+    </aside>
+  </main>
+
+  <div class="footer-line"><span>Issue 04</span><span>Attention</span><span>Tools for thought</span></div>
+
+  <script>
+    window.__NQC_DEMO__ = true;
+  </script>
+  <script src="./demo.js"></script>
+  <script src="../notion-quick-capture.user.js"></script>
+</body>
+</html>
