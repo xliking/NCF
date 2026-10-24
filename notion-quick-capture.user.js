@@ -2,7 +2,7 @@
 // @name         Notion 速记 · Quick Capture
 // @name:en      Notion Quick Capture
 // @namespace    https://github.com/xlike/notion-quick-capture
-// @version      1.0.6
+// @version      1.0.7
 // @description  网页划词一键存入 Notion（Notion Quick Capture）；悬浮速记面板，支持 23 种 Notion 区块、历史记录查看、编辑、删除与新建页面。
 // @description:en Capture selected text and quick notes into Notion with 23 native blocks, history, editing, deletion and multiple pages.
 // @author       xlike
@@ -38,7 +38,7 @@
   const APP = Object.freeze({
     name: 'Notion 速记',
     shortName: '速记',
-    version: '1.0.6',
+    version: '1.0.7',
     notionVersion: '2022-06-28',
     apiBase: 'https://api.notion.com/v1',
     storageKey: 'nqc.config.v1',
@@ -1206,15 +1206,20 @@
     mounted: false,
     ui: {},
     orb: {
-      x: null,
-      y: null,
+      side: 'right',
+      x: 0,
+      y: 0,
+      hovered: false,
+      focused: false,
       dragging: false,
-      moved: false
+      moved: false,
+      pointerDown: false
     }
   };
 
   let ui = state.ui;
   let selectionPillTimer = 0;
+  let orbTooltipTimer = 0;
 
   // ---------------------------------------------------------------------------
   // Styles — injected into the shadow root, so host page CSS can never leak in.
@@ -1429,13 +1434,15 @@
     }
 
     /* ---------------------------------------------------------------------
-       Floating orb
+       Edge-docked capture button
        --------------------------------------------------------------------- */
 
     .orb {
       position: fixed;
       left: 0;
       top: 0;
+      right: auto;
+      bottom: auto;
       width: 56px;
       height: 56px;
       border-radius: 19px;
@@ -1444,28 +1451,57 @@
       pointer-events: auto;
       display: grid;
       place-items: center;
-      box-shadow: var(--shadow-orb);
+      box-shadow:
+        0 12px 30px -14px rgba(28, 24, 19, 0.48),
+        0 2px 7px rgba(28, 24, 19, 0.14),
+        0 1px 0 rgba(255, 255, 255, 0.14) inset;
       cursor: grab;
       touch-action: none;
       transition:
+        width 280ms var(--ease-out),
+        height 280ms var(--ease-out),
+        left 280ms var(--ease-out),
+        top 280ms var(--ease-out),
+        border-radius 280ms var(--ease-out),
         transform 220ms var(--ease-spring),
         box-shadow 220ms var(--ease-out),
         opacity 180ms ease;
-      will-change: transform, left, top;
+      will-change: left, top, width, height, transform;
       z-index: 2;
+    }
+
+    .orb.dock-right {
+      border-radius: 15px 0 0 15px;
+    }
+
+    .orb.dock-left {
+      border-radius: 0 15px 15px 0;
+    }
+
+    .orb.dock-right.expanded {
+      border-radius: 19px 0 0 19px;
+    }
+
+    .orb.dock-left.expanded {
+      border-radius: 0 19px 19px 0;
+    }
+
+    .orb.floating {
+      border-radius: 19px;
+      cursor: grab;
     }
 
     .orb::before {
       content: "";
       position: absolute;
       inset: 1px;
-      border-radius: 18px;
+      border-radius: inherit;
       background: linear-gradient(160deg, rgba(255, 255, 255, 0.16), transparent 48%);
       pointer-events: none;
     }
 
     .orb:hover {
-      transform: translateY(-2px) scale(1.035);
+      transform: translateY(-2px) scale(1.02);
       box-shadow:
         0 22px 44px -14px rgba(28, 24, 19, 0.5),
         0 3px 9px rgba(28, 24, 19, 0.2),
@@ -1475,7 +1511,7 @@
     .orb:active,
     .orb.dragging {
       cursor: grabbing;
-      transform: scale(0.955);
+      transform: scale(0.965);
       transition-duration: 90ms;
     }
 
@@ -1486,11 +1522,22 @@
     }
 
     .orb .orb-logo {
-      width: 24px;
-      height: 24px;
+      width: 15px;
+      height: 15px;
       position: relative;
       z-index: 1;
       opacity: 0.98;
+      transition: width 280ms var(--ease-out), height 280ms var(--ease-out);
+    }
+
+    .orb .orb-logo .icon {
+      width: 100%;
+      height: 100%;
+    }
+
+    .orb.expanded .orb-logo {
+      width: 24px;
+      height: 24px;
     }
 
     .orb .orb-badge {
@@ -1518,17 +1565,27 @@
       transform: scale(1);
     }
 
+    .orb:not(.expanded) .orb-badge.on {
+      opacity: 0;
+      transform: scale(0.6);
+    }
+
     .orb .orb-dot {
       position: absolute;
-      right: 8px;
-      bottom: 8px;
-      width: 7px;
-      height: 7px;
+      right: 6px;
+      bottom: 7px;
+      width: 6px;
+      height: 6px;
       border-radius: 50%;
       background: var(--green);
       box-shadow: 0 0 0 2.5px var(--orb-bg);
       opacity: 0;
-      transition: opacity 200ms ease;
+      transition: opacity 200ms ease, right 280ms var(--ease-out), bottom 280ms var(--ease-out);
+    }
+
+    .orb.expanded .orb-dot {
+      right: 8px;
+      bottom: 8px;
     }
 
     .orb .orb-dot.on {
@@ -5030,7 +5087,7 @@
         <span>存入 Notion</span>
       </button>
 
-      <button class="orb" type="button" aria-label="打开 Notion 速记" title="Notion 速记 · ⌥⇧N">
+      <button class="orb" type="button" aria-label="打开 Notion 速记" aria-expanded="false" aria-haspopup="dialog" title="Notion 速记 · ⌥⇧N">
         <span class="orb-logo">${icon('logo', 24)}</span>
         <span class="orb-badge"></span>
         <span class="orb-dot"></span>
@@ -5256,7 +5313,6 @@
     renderRecords();
     renderMiniTypes();
     updateConnectionUi();
-    initOrbPosition();
     updateOrbVisibility();
     hydrateCache();
     updateTabCount();
@@ -5527,46 +5583,23 @@
   // Orb position & panel placement
   // ---------------------------------------------------------------------------
 
-  function clampOrb(left, top) {
-    const margin = 12;
-    const size = 56;
-    return {
-      left: clamp(left, margin, Math.max(margin, window.innerWidth - size - margin)),
-      top: clamp(top, margin, Math.max(margin, window.innerHeight - size - margin))
-    };
+  function setOrbExpanded(expanded) {
+    if (!ui.orb) return;
+    ui.orb.classList.toggle('expanded', Boolean(expanded));
+    ui.orb.setAttribute('aria-expanded', expanded ? 'true' : 'false');
   }
 
-  function initOrbPosition() {
-    if (!ui.orb) return;
-    let left;
-    let top;
-    const saved = state.config.orbPosition;
-    if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
-      left = saved.x * window.innerWidth;
-      top = saved.y * window.innerHeight;
-    } else {
-      left = window.innerWidth - 24 - 56;
-      top = window.innerHeight - 24 - 56;
+  function scheduleOrbTooltip(show) {
+    clearTimeout(orbTooltipTimer);
+    if (!show) {
+      positionOrbTooltip(false);
+      return;
     }
-    const position = clampOrb(left, top);
-    state.orb.x = position.left;
-    state.orb.y = position.top;
-    applyOrbPosition();
-  }
-
-  function applyOrbPosition() {
-    if (!ui.orb) return;
-    ui.orb.style.left = `${Math.round(state.orb.x)}px`;
-    ui.orb.style.top = `${Math.round(state.orb.y)}px`;
-  }
-
-  function saveOrbPosition() {
-    saveConfig({
-      orbPosition: {
-        x: state.orb.x / window.innerWidth,
-        y: state.orb.y / window.innerHeight
-      }
-    });
+    orbTooltipTimer = setTimeout(() => {
+      if (!state.config.showOrb || state.panelOpen) return;
+      if (!ui.orb.matches(':hover') && ui.shadow.activeElement !== ui.orb) return;
+      positionOrbTooltip(true);
+    }, 280);
   }
 
   function updateOrbVisibility() {
@@ -5585,21 +5618,10 @@
       ui.panel.style.transformOrigin = '50% calc(100% + 100px)';
       return;
     }
-    const panelWidth = 420;
-    const panelHeight = Math.min(664, window.innerHeight - 124);
-    const orbRect = ui.orb.getBoundingClientRect();
-    const orbCenterX = orbRect.left + orbRect.width / 2;
-    let left = orbCenterX < window.innerWidth / 2
-      ? orbRect.left
-      : orbRect.right - panelWidth;
-    left = clamp(left, 12, Math.max(12, window.innerWidth - panelWidth - 12));
-    let bottom = window.innerHeight - orbRect.top + 12;
-    bottom = clamp(bottom, 12, Math.max(12, window.innerHeight - panelHeight - 12));
-    ui.panel.style.left = `${Math.round(left)}px`;
-    ui.panel.style.right = 'auto';
-    ui.panel.style.bottom = `${Math.round(bottom)}px`;
-    const originX = clamp(orbCenterX - left, 24, panelWidth - 24);
-    ui.panel.style.transformOrigin = `${originX}px calc(100% + ${Math.max(0, bottom - 12)}px)`;
+    ui.panel.style.left = 'auto';
+    ui.panel.style.right = '20px';
+    ui.panel.style.bottom = '92px';
+    ui.panel.style.transformOrigin = 'calc(100% - 24px) calc(100% + 92px)';
   }
 
   function positionOrbTooltip(show) {
@@ -5640,6 +5662,7 @@
     }
 
     state.panelOpen = true;
+    setOrbExpanded(true);
     setInert(ui.panel, false);
     positionPanel();
     ui.panel.classList.add('open');
@@ -5658,6 +5681,7 @@
     state.panelOpen = false;
     ui.panel.classList.remove('open');
     setInert(ui.panel, true);
+    setOrbExpanded(false);
     ui.panel.setAttribute('aria-hidden', 'true');
     closeTypeSheet();
     closeSubView();
@@ -5693,6 +5717,7 @@
   }
 
   function hideOrbTooltip() {
+    clearTimeout(orbTooltipTimer);
     if (ui.orbTooltip) ui.orbTooltip.classList.remove('show');
   }
 
@@ -6351,7 +6376,7 @@
     }
     if (!state.config.databaseId) {
       saveConfig({ welcomeDismissed: true });
-      toast('随时点击悬浮球，继续连接 Notion', { type: 'default' });
+      toast('随时点击右侧速记按钮，继续连接 Notion', { type: 'default' });
     }
     if (options.openPanel && state.config.databaseId) {
       setTimeout(() => openPanel('capture'), 180);
@@ -6878,10 +6903,10 @@
             <div class="settings-row">
               <span class="row-icon">${icon('logo', 14)}</span>
               <div class="row-main">
-                <div class="row-title">悬浮球</div>
-                <div class="row-sub">关闭后仍可用 ⌥⇧N 唤起</div>
+                <div class="row-title">右侧速记按钮</div>
+                <div class="row-sub">默认收起；悬停展开，关闭后仍可用 ⌥⇧N</div>
               </div>
-              <button class="switch${config.showOrb ? ' on' : ''}" data-action="toggle-orb" role="switch" aria-checked="${config.showOrb}" aria-label="悬浮球"></button>
+              <button class="switch${config.showOrb ? ' on' : ''}" data-action="toggle-orb" role="switch" aria-checked="${config.showOrb}" aria-label="右侧速记按钮"></button>
             </div>
           </div>
         </div>
@@ -7605,17 +7630,11 @@
       if (event.target === ui.dialogOverlay) closeDialog();
     });
 
-    ui.orb.addEventListener('pointerdown', onOrbPointerDown);
-    ui.orb.addEventListener('pointermove', onOrbPointerMove);
-    ui.orb.addEventListener('pointerup', onOrbPointerUp);
-    ui.orb.addEventListener('pointercancel', onOrbPointerCancel);
-    ui.orb.addEventListener('click', (event) => {
-      if (event.detail === 0 && !state.orb.moved) togglePanel();
-    });
-    ui.orb.addEventListener('mouseenter', () => positionOrbTooltip(true));
-    ui.orb.addEventListener('mouseleave', () => positionOrbTooltip(false));
-    ui.orb.addEventListener('focus', () => positionOrbTooltip(true));
-    ui.orb.addEventListener('blur', () => positionOrbTooltip(false));
+    ui.orb.addEventListener('click', togglePanel);
+    ui.orb.addEventListener('mouseenter', () => scheduleOrbTooltip(true));
+    ui.orb.addEventListener('mouseleave', () => scheduleOrbTooltip(false));
+    ui.orb.addEventListener('focus', () => scheduleOrbTooltip(true));
+    ui.orb.addEventListener('blur', () => scheduleOrbTooltip(false));
 
     ui.root.addEventListener('input', onInput);
     ui.root.addEventListener('change', onChange);
@@ -7889,10 +7908,6 @@
 
   function onWindowResize() {
     if (!state.mounted) return;
-    const position = clampOrb(state.orb.x ?? 0, state.orb.y ?? 0);
-    state.orb.x = position.left;
-    state.orb.y = position.top;
-    applyOrbPosition();
     if (state.panelOpen) positionPanel();
     if (state.mini.open) positionMini();
     hideSelectionPill();
@@ -7902,68 +7917,6 @@
     const path = event.composedPath?.() || [];
     if (path.includes(ui.host)) return;
     hideSelectionUi();
-  }
-
-  // Orb dragging -------------------------------------------------------------
-
-  function onOrbPointerDown(event) {
-    if (event.button !== undefined && event.button !== 0) return;
-    event.preventDefault();
-    const rect = ui.orb.getBoundingClientRect();
-    state.orb.dragging = true;
-    state.orb.moved = false;
-    state.orb.startX = event.clientX;
-    state.orb.startY = event.clientY;
-    state.orb.startLeft = rect.left;
-    state.orb.startTop = rect.top;
-    state.orb.dragPointer = event.pointerId;
-    ui.orb.classList.add('dragging');
-    hideOrbTooltip();
-    try {
-      ui.orb.setPointerCapture(event.pointerId);
-    } catch (_) {}
-  }
-
-  function onOrbPointerMove(event) {
-    if (!state.orb.dragging) return;
-    const dx = event.clientX - state.orb.startX;
-    const dy = event.clientY - state.orb.startY;
-    if (!state.orb.moved && Math.abs(dx) + Math.abs(dy) > 4) {
-      state.orb.moved = true;
-      if (state.panelOpen) closePanel();
-    }
-    if (!state.orb.moved) return;
-    const position = clampOrb(state.orb.startLeft + dx, state.orb.startTop + dy);
-    state.orb.x = position.left;
-    state.orb.y = position.top;
-    applyOrbPosition();
-  }
-
-  function onOrbPointerUp(event) {
-    if (!state.orb.dragging) return;
-    const moved = state.orb.moved;
-    state.orb.dragging = false;
-    ui.orb.classList.remove('dragging');
-    try {
-      ui.orb.releasePointerCapture(event.pointerId);
-    } catch (_) {}
-    if (moved) {
-      saveOrbPosition();
-    } else {
-      togglePanel();
-    }
-    setTimeout(() => {
-      state.orb.moved = false;
-    }, 50);
-  }
-
-  function onOrbPointerCancel(event) {
-    if (!state.orb.dragging) return;
-    state.orb.dragging = false;
-    ui.orb.classList.remove('dragging');
-    try {
-      ui.orb.releasePointerCapture(event.pointerId);
-    } catch (_) {}
   }
 
   // ---------------------------------------------------------------------------

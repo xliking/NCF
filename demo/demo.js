@@ -247,7 +247,7 @@
     delete browserStore[key];
   };
   window.GM_openInTab = function () {};
-  window.GM_info = { script: { version: '1.0.6-demo' } };
+  window.GM_info = { script: { version: '1.0.7-demo' } };
 
   const mockDelay = params.has('slow') ? 2500 : 160;
 
