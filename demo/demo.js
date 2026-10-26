@@ -214,6 +214,20 @@
     parentPage('55555555-5555-4555-8555-555555555555', '写作素材', '✍️', 'page')
   ];
 
+  const initialOrbPosition = (() => {
+    const raw = params.get('orb');
+    if (!raw) return null;
+    if (raw === 'left' || raw === 'right') return { side: raw, x: null, y: 400 };
+    const [side, y] = raw.split(':');
+    if (side === 'left' || side === 'right') {
+      const value = Number(y);
+      return { side, x: null, y: Number.isFinite(value) ? value : 400 };
+    }
+    const [x, yValue] = raw.split(',').map(Number);
+    if (Number.isFinite(x) && Number.isFinite(yValue)) return { side: null, x, y: yValue };
+    return null;
+  })();
+
   const config = Object.assign({
     version: 1,
     token: showConnection ? 'ntn_demo_token' : (params.get('setup') === '2' ? 'ntn_demo_token' : ''),
@@ -230,24 +244,31 @@
     welcomeDismissed: showConnection,
     connectedAt: showConnection ? new Date(now - 86400000 * 3).toISOString() : '',
     lastUsedType: 'paragraph',
-    orbPosition: null
+    orbPosition: initialOrbPosition
   });
 
   const browserStore = {};
 
   window.GM_getValue = function (key, fallback) {
-    if (key === 'nqc.config.v1') return JSON.stringify(config);
+    if (key === 'nqc.config.v1') {
+      return Object.prototype.hasOwnProperty.call(browserStore, key) ? browserStore[key] : JSON.stringify(config);
+    }
     if (key === 'nqc.cache.v1') return JSON.stringify({ records: [], fetchedAt: 0 });
     return Object.prototype.hasOwnProperty.call(browserStore, key) ? browserStore[key] : fallback;
   };
   window.GM_setValue = function (key, value) {
     browserStore[key] = value;
+    if (key === 'nqc.config.v1') {
+      try {
+        Object.assign(config, JSON.parse(value));
+      } catch (_) {}
+    }
   };
   window.GM_deleteValue = function (key) {
     delete browserStore[key];
   };
   window.GM_openInTab = function () {};
-  window.GM_info = { script: { version: '1.0.7-demo' } };
+  window.GM_info = { script: { version: '1.0.8-demo' } };
 
   const mockDelay = params.has('slow') ? 2500 : 160;
 

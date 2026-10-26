@@ -2,7 +2,7 @@
 // @name         Notion 速记 · Quick Capture
 // @name:en      Notion Quick Capture
 // @namespace    https://github.com/xlike/notion-quick-capture
-// @version      1.0.7
+// @version      1.0.8
 // @description  网页划词一键存入 Notion（Notion Quick Capture）；悬浮速记面板，支持 23 种 Notion 区块、历史记录查看、编辑、删除与新建页面。
 // @description:en Capture selected text and quick notes into Notion with 23 native blocks, history, editing, deletion and multiple pages.
 // @author       xlike
@@ -38,7 +38,7 @@
   const APP = Object.freeze({
     name: 'Notion 速记',
     shortName: '速记',
-    version: '1.0.7',
+    version: '1.0.8',
     notionVersion: '2022-06-28',
     apiBase: 'https://api.notion.com/v1',
     storageKey: 'nqc.config.v1',
@@ -72,6 +72,18 @@
 
   const DEMO = Boolean(window.__NQC_DEMO__);
   const HOST_ID = APP.hostId;
+
+  // Floating capture button geometry. Docked buttons shrink to a slim tab and
+  // grow back on hover; dragging one away from the edge makes it float again.
+  const ORB = Object.freeze({
+    size: 56,
+    peekWidth: 18,
+    peekHeight: 48,
+    snap: 34,
+    minVisible: 18,
+    margin: 8,
+    dragThreshold: 4
+  });
 
   // ---------------------------------------------------------------------------
   // Tiny DOM helpers
@@ -1207,19 +1219,25 @@
     ui: {},
     orb: {
       side: 'right',
+      centerY: 0,
       x: 0,
       y: 0,
+      left: 0,
+      top: 0,
+      width: ORB.size,
+      height: ORB.size,
       hovered: false,
       focused: false,
       dragging: false,
-      moved: false,
-      pointerDown: false
+      pointerDown: false,
+      suppressClick: false
     }
   };
 
   let ui = state.ui;
   let selectionPillTimer = 0;
   let orbTooltipTimer = 0;
+  let orbDrag = null;
 
   // ---------------------------------------------------------------------------
   // Styles — injected into the shadow root, so host page CSS can never leak in.
@@ -1491,6 +1509,50 @@
       cursor: grab;
     }
 
+    /* Docked and idle: a slim tab that keeps just enough of the N visible. */
+    .orb.peek {
+      width: 18px;
+      height: 48px;
+      border-radius: 13px 0 0 13px;
+      box-shadow:
+        0 8px 20px -12px rgba(28, 24, 19, 0.42),
+        0 1px 4px rgba(28, 24, 19, 0.12),
+        0 1px 0 rgba(255, 255, 255, 0.12) inset;
+    }
+
+    .orb.dock-left.peek {
+      border-radius: 0 13px 13px 0;
+    }
+
+    /* Invisible hit strip so a thin docked tab is still easy to grab. */
+    .orb.peek::after {
+      content: "";
+      position: absolute;
+      top: -8px;
+      bottom: -8px;
+      width: 16px;
+      border-radius: 14px;
+    }
+
+    .orb.peek.dock-right::after {
+      left: -12px;
+    }
+
+    .orb.peek.dock-left::after {
+      right: -12px;
+    }
+
+    .orb.peek .orb-logo {
+      width: 12px;
+      height: 12px;
+      opacity: 0.86;
+    }
+
+    .orb.peek .orb-badge,
+    .orb.peek .orb-dot {
+      opacity: 0;
+    }
+
     .orb::before {
       content: "";
       position: absolute;
@@ -1508,11 +1570,28 @@
         0 1px 0 rgba(255, 255, 255, 0.18) inset;
     }
 
-    .orb:active,
-    .orb.dragging {
+    /* Edge tabs grow inward, so they should not also lift off the edge. */
+    .orb.dock-left:hover,
+    .orb.dock-right:hover {
+      transform: none;
+    }
+
+    .orb:active {
       cursor: grabbing;
       transform: scale(0.965);
       transition-duration: 90ms;
+    }
+
+    /* While dragging, position must follow the pointer without easing. */
+    .orb.dragging,
+    .orb.dragging:hover {
+      cursor: grabbing;
+      transform: scale(1.04);
+      transition: transform 90ms var(--ease-out), opacity 180ms ease;
+      box-shadow:
+        0 22px 48px -16px rgba(28, 24, 19, 0.5),
+        0 4px 12px rgba(28, 24, 19, 0.2),
+        0 1px 0 rgba(255, 255, 255, 0.18) inset;
     }
 
     .orb.hidden {
@@ -5583,10 +5662,112 @@
   // Orb position & panel placement
   // ---------------------------------------------------------------------------
 
-  function setOrbExpanded(expanded) {
+  function orbViewport() {
+    const root = document.documentElement;
+    const width = root.clientWidth || window.innerWidth || 0;
+    const height = root.clientHeight || window.innerHeight || 0;
+    return {
+      width: Math.max(width, 280),
+      height: Math.max(height, 240)
+    };
+  }
+
+  function normalizeOrbPosition(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const side = raw.side === 'left' || raw.side === 'right' ? raw.side : null;
+    const x = Number(raw.x);
+    const y = Number(raw.y);
+    if (side && Number.isFinite(y)) return { side, x: null, y };
+    if (!side && Number.isFinite(x) && Number.isFinite(y)) return { side: null, x, y };
+    return null;
+  }
+
+  function defaultOrbPosition() {
+    const viewport = orbViewport();
+    return { side: 'right', x: null, y: Math.round(viewport.height * 0.5) };
+  }
+
+  function currentOrbPosition() {
+    return normalizeOrbPosition(state.config.orbPosition) || defaultOrbPosition();
+  }
+
+  function orbIsExpanded() {
+    return Boolean(
+      state.panelOpen ||
+      state.orb.dragging ||
+      state.orb.pointerDown ||
+      state.orb.hovered ||
+      state.orb.focused
+    );
+  }
+
+  function orbHasKeyboardFocus() {
+    if (!ui.orb || ui.shadow.activeElement !== ui.orb) return false;
+    try {
+      return ui.orb.matches(':focus-visible');
+    } catch (_) {
+      return true;
+    }
+  }
+
+  function applyOrbPosition() {
     if (!ui.orb) return;
-    ui.orb.classList.toggle('expanded', Boolean(expanded));
-    ui.orb.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+    const viewport = orbViewport();
+    const position = currentOrbPosition();
+    const expanded = orbIsExpanded();
+
+    ui.orb.classList.toggle('expanded', expanded);
+    ui.orb.setAttribute('aria-expanded', state.panelOpen ? 'true' : 'false');
+
+    if (position.side) {
+      const width = expanded ? ORB.size : ORB.peekWidth;
+      const height = expanded ? ORB.size : ORB.peekHeight;
+      const centerY = clamp(
+        position.y,
+        ORB.margin + height / 2,
+        viewport.height - ORB.margin - height / 2
+      );
+      const left = position.side === 'right' ? viewport.width - width : 0;
+      const top = centerY - height / 2;
+
+      ui.orb.classList.toggle('peek', !expanded);
+      ui.orb.classList.toggle('dock-right', position.side === 'right');
+      ui.orb.classList.toggle('dock-left', position.side === 'left');
+      ui.orb.classList.remove('floating');
+      ui.orb.style.left = `${Math.round(left)}px`;
+      ui.orb.style.top = `${Math.round(top)}px`;
+
+      state.orb.side = position.side;
+      state.orb.centerY = centerY;
+      state.orb.left = left;
+      state.orb.top = top;
+      state.orb.width = width;
+      state.orb.height = height;
+      return;
+    }
+
+    const left = clamp(
+      position.x,
+      ORB.margin,
+      Math.max(ORB.margin, viewport.width - ORB.size - ORB.margin)
+    );
+    const top = clamp(
+      position.y,
+      ORB.margin,
+      Math.max(ORB.margin, viewport.height - ORB.size - ORB.margin)
+    );
+
+    ui.orb.classList.remove('peek', 'dock-right', 'dock-left');
+    ui.orb.classList.add('floating');
+    ui.orb.style.left = `${Math.round(left)}px`;
+    ui.orb.style.top = `${Math.round(top)}px`;
+
+    state.orb.side = null;
+    state.orb.left = left;
+    state.orb.top = top;
+    state.orb.width = ORB.size;
+    state.orb.height = ORB.size;
+    state.orb.centerY = top + ORB.size / 2;
   }
 
   function scheduleOrbTooltip(show) {
@@ -5596,7 +5777,7 @@
       return;
     }
     orbTooltipTimer = setTimeout(() => {
-      if (!state.config.showOrb || state.panelOpen) return;
+      if (!state.config.showOrb || state.panelOpen || state.orb.dragging) return;
       if (!ui.orb.matches(':hover') && ui.shadow.activeElement !== ui.orb) return;
       positionOrbTooltip(true);
     }, 280);
@@ -5606,7 +5787,11 @@
     if (!ui.orb) return;
     ui.orb.classList.toggle('hidden', !state.config.showOrb);
     setInert(ui.orb, !state.config.showOrb);
-    if (!state.config.showOrb) hideOrbTooltip();
+    if (!state.config.showOrb) {
+      hideOrbTooltip();
+      return;
+    }
+    applyOrbPosition();
   }
 
   function positionPanel() {
@@ -5614,14 +5799,48 @@
     if (isMobile()) {
       ui.panel.style.left = '';
       ui.panel.style.right = '';
+      ui.panel.style.top = '';
       ui.panel.style.bottom = '';
       ui.panel.style.transformOrigin = '50% calc(100% + 100px)';
       return;
     }
-    ui.panel.style.left = 'auto';
-    ui.panel.style.right = '20px';
-    ui.panel.style.bottom = '92px';
-    ui.panel.style.transformOrigin = 'calc(100% - 24px) calc(100% + 92px)';
+
+    const viewport = orbViewport();
+    const orbRect = {
+      left: state.orb.left,
+      top: state.orb.top,
+      width: state.orb.width || ORB.size,
+      height: state.orb.height || ORB.size
+    };
+    const panelRect = ui.panel.getBoundingClientRect();
+    const panelWidth = ui.panel.offsetWidth || panelRect.width || 420;
+    const panelHeight = ui.panel.offsetHeight || panelRect.height || Math.min(664, viewport.height - 124);
+    const gap = 12;
+    const margin = 16;
+
+    const orbCenter = orbRect.left + orbRect.width / 2;
+    const openOnRight = orbCenter < viewport.width / 2;
+    let left = openOnRight
+      ? orbRect.left + orbRect.width + gap
+      : orbRect.left - panelWidth - gap;
+    left = clamp(left, margin, Math.max(margin, viewport.width - panelWidth - margin));
+    const top = clamp(
+      orbRect.top + orbRect.height / 2 - panelHeight / 2,
+      margin,
+      Math.max(margin, viewport.height - panelHeight - margin)
+    );
+
+    ui.panel.style.left = `${Math.round(left)}px`;
+    ui.panel.style.right = 'auto';
+    ui.panel.style.top = `${Math.round(top)}px`;
+    ui.panel.style.bottom = 'auto';
+
+    const originY = clamp(
+      orbRect.top + orbRect.height / 2 - top,
+      44,
+      Math.max(44, panelHeight - 44)
+    );
+    ui.panel.style.transformOrigin = `${openOnRight ? '0%' : '100%'} ${Math.round(originY)}px`;
   }
 
   function positionOrbTooltip(show) {
@@ -5636,14 +5855,164 @@
     ui.orbTooltip.classList.add('show');
     const orbRect = ui.orb.getBoundingClientRect();
     const tooltipRect = ui.orbTooltip.getBoundingClientRect();
+    const viewport = orbViewport();
     let left = orbRect.left - tooltipRect.width - 9;
     let top = orbRect.top + (orbRect.height - tooltipRect.height) / 2;
     if (left < 8) {
       left = orbRect.right + 9;
     }
-    top = clamp(top, 8, window.innerHeight - tooltipRect.height - 8);
+    top = clamp(top, 8, viewport.height - tooltipRect.height - 8);
     ui.orbTooltip.style.left = `${Math.round(left)}px`;
     ui.orbTooltip.style.top = `${Math.round(top)}px`;
+  }
+
+  function dockedPositionForRect(rect) {
+    const viewport = orbViewport();
+    const leftGap = rect.left;
+    const rightGap = viewport.width - (rect.left + rect.width);
+    if (leftGap > ORB.snap && rightGap > ORB.snap) return null;
+    const side = leftGap <= rightGap ? 'left' : 'right';
+    const height = ORB.peekHeight;
+    return {
+      side,
+      x: null,
+      y: clamp(
+        rect.top + rect.height / 2,
+        ORB.margin + height / 2,
+        viewport.height - ORB.margin - height / 2
+      )
+    };
+  }
+
+  function onOrbPointerDown(event) {
+    if (!state.config.showOrb) return;
+    if (event.button !== undefined && event.button !== 0) return;
+
+    if (!ui.orb.classList.contains('expanded')) {
+      state.orb.pointerDown = true;
+      applyOrbPosition();
+    }
+
+    const rect = ui.orb.getBoundingClientRect();
+    orbDrag = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      startLeft: rect.left,
+      startTop: rect.top,
+      moved: false,
+      pointerType: event.pointerType || 'mouse'
+    };
+    state.orb.pointerDown = true;
+    hideOrbTooltip();
+    try {
+      ui.orb.setPointerCapture(event.pointerId);
+    } catch (_) {}
+  }
+
+  function onOrbPointerMove(event) {
+    if (!orbDrag || event.pointerId !== orbDrag.pointerId) return;
+    const dx = event.clientX - orbDrag.startX;
+    const dy = event.clientY - orbDrag.startY;
+
+    if (!orbDrag.moved) {
+      if (Math.hypot(dx, dy) < ORB.dragThreshold) return;
+      orbDrag.moved = true;
+      state.orb.dragging = true;
+      ui.orb.classList.add('dragging');
+      ui.orb.classList.remove('dock-left', 'dock-right', 'peek');
+      ui.orb.classList.add('floating');
+      hideOrbTooltip();
+    }
+
+    if (event.cancelable) event.preventDefault();
+
+    const viewport = orbViewport();
+    const left = clamp(
+      orbDrag.startLeft + dx,
+      ORB.minVisible - ORB.size,
+      viewport.width - ORB.minVisible
+    );
+    const top = clamp(
+      orbDrag.startTop + dy,
+      ORB.margin,
+      viewport.height - ORB.size - ORB.margin
+    );
+
+    ui.orb.style.left = `${Math.round(left)}px`;
+    ui.orb.style.top = `${Math.round(top)}px`;
+
+    state.orb.side = null;
+    state.orb.left = left;
+    state.orb.top = top;
+    state.orb.width = ORB.size;
+    state.orb.height = ORB.size;
+    state.orb.centerY = top + ORB.size / 2;
+  }
+
+  function onOrbPointerEnd(event) {
+    if (!orbDrag || event.pointerId !== orbDrag.pointerId) return;
+    const drag = orbDrag;
+    orbDrag = null;
+    state.orb.pointerDown = false;
+    try {
+      ui.orb.releasePointerCapture(event.pointerId);
+    } catch (_) {}
+
+    if (!drag.moved) {
+      // Keep the button expanded so the tap can open the panel without a
+      // shrink flash; the next outside tap (or mouseleave) collapses it.
+      return;
+    }
+
+    state.orb.dragging = false;
+    ui.orb.classList.remove('dragging');
+    state.orb.suppressClick = true;
+    setTimeout(() => {
+      state.orb.suppressClick = false;
+    }, 400);
+
+    const viewport = orbViewport();
+    // Use the logical position updated during pointermove. Reading the rect
+    // here can catch the shrink/grow transition mid-flight and snap the tab
+    // back to the wrong edge.
+    const rect = {
+      left: Number.isFinite(state.orb.left) ? state.orb.left : ui.orb.getBoundingClientRect().left,
+      top: Number.isFinite(state.orb.top) ? state.orb.top : ui.orb.getBoundingClientRect().top,
+      width: ORB.size,
+      height: ORB.size
+    };
+    const docked = dockedPositionForRect(rect);
+    const position = docked || {
+      side: null,
+      x: clamp(rect.left, ORB.margin, Math.max(ORB.margin, viewport.width - ORB.size - ORB.margin)),
+      y: clamp(rect.top, ORB.margin, Math.max(ORB.margin, viewport.height - ORB.size - ORB.margin))
+    };
+
+    if (drag.pointerType !== 'touch') {
+      state.orb.hovered = ui.orb.matches(':hover');
+      state.orb.focused = orbHasKeyboardFocus();
+    }
+
+    saveConfig({ orbPosition: position });
+    applyOrbPosition();
+    if (state.panelOpen) positionPanel();
+
+    if (drag.pointerType === 'touch') {
+      setTimeout(() => {
+        if (!state.panelOpen && !state.orb.dragging && !state.orb.hovered) applyOrbPosition();
+      }, 380);
+    }
+  }
+
+  function onOrbClick(event) {
+    if (state.orb.suppressClick) {
+      state.orb.suppressClick = false;
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    togglePanel();
   }
 
   // ---------------------------------------------------------------------------
@@ -5662,7 +6031,7 @@
     }
 
     state.panelOpen = true;
-    setOrbExpanded(true);
+    applyOrbPosition();
     setInert(ui.panel, false);
     positionPanel();
     ui.panel.classList.add('open');
@@ -5681,7 +6050,7 @@
     state.panelOpen = false;
     ui.panel.classList.remove('open');
     setInert(ui.panel, true);
-    setOrbExpanded(false);
+    applyOrbPosition();
     ui.panel.setAttribute('aria-hidden', 'true');
     closeTypeSheet();
     closeSubView();
@@ -6376,7 +6745,7 @@
     }
     if (!state.config.databaseId) {
       saveConfig({ welcomeDismissed: true });
-      toast('随时点击右侧速记按钮，继续连接 Notion', { type: 'default' });
+      toast('随时点击速记按钮，继续连接 Notion', { type: 'default' });
     }
     if (options.openPanel && state.config.databaseId) {
       setTimeout(() => openPanel('capture'), 180);
@@ -6903,10 +7272,10 @@
             <div class="settings-row">
               <span class="row-icon">${icon('logo', 14)}</span>
               <div class="row-main">
-                <div class="row-title">右侧速记按钮</div>
-                <div class="row-sub">默认收起；悬停展开，关闭后仍可用 ⌥⇧N</div>
+                <div class="row-title">悬浮速记按钮</div>
+                <div class="row-sub">可拖到任意位置；靠近左右边缘自动收起，悬停展开</div>
               </div>
-              <button class="switch${config.showOrb ? ' on' : ''}" data-action="toggle-orb" role="switch" aria-checked="${config.showOrb}" aria-label="右侧速记按钮"></button>
+              <button class="switch${config.showOrb ? ' on' : ''}" data-action="toggle-orb" role="switch" aria-checked="${config.showOrb}" aria-label="悬浮速记按钮"></button>
             </div>
           </div>
         </div>
@@ -7630,11 +7999,33 @@
       if (event.target === ui.dialogOverlay) closeDialog();
     });
 
-    ui.orb.addEventListener('click', togglePanel);
-    ui.orb.addEventListener('mouseenter', () => scheduleOrbTooltip(true));
-    ui.orb.addEventListener('mouseleave', () => scheduleOrbTooltip(false));
-    ui.orb.addEventListener('focus', () => scheduleOrbTooltip(true));
-    ui.orb.addEventListener('blur', () => scheduleOrbTooltip(false));
+    ui.orb.addEventListener('pointerdown', onOrbPointerDown);
+    ui.orb.addEventListener('pointermove', onOrbPointerMove);
+    ui.orb.addEventListener('pointerup', onOrbPointerEnd);
+    ui.orb.addEventListener('pointercancel', onOrbPointerEnd);
+    ui.orb.addEventListener('click', onOrbClick);
+    ui.orb.addEventListener('pointerenter', (event) => {
+      if (event.pointerType && event.pointerType !== 'mouse' && event.pointerType !== 'pen') return;
+      state.orb.hovered = true;
+      if (!state.orb.dragging) applyOrbPosition();
+      scheduleOrbTooltip(true);
+    });
+    ui.orb.addEventListener('pointerleave', (event) => {
+      if (event.pointerType && event.pointerType !== 'mouse' && event.pointerType !== 'pen') return;
+      state.orb.hovered = false;
+      if (!state.orb.dragging) applyOrbPosition();
+      scheduleOrbTooltip(false);
+    });
+    ui.orb.addEventListener('focus', () => {
+      state.orb.focused = orbHasKeyboardFocus();
+      applyOrbPosition();
+      scheduleOrbTooltip(true);
+    });
+    ui.orb.addEventListener('blur', () => {
+      state.orb.focused = false;
+      applyOrbPosition();
+      scheduleOrbTooltip(false);
+    });
 
     ui.root.addEventListener('input', onInput);
     ui.root.addEventListener('change', onChange);
@@ -7883,6 +8274,12 @@
     // A page click often keeps the old DOM selection alive on app-style pages.
     // Clear it explicitly so the pointerup handler cannot re-create the pill.
     clearPageSelection();
+
+    // Touch devices do not fire mouseleave, so explicitly settle a docked tab.
+    if (!state.panelOpen && !state.orb.dragging && state.orb.side) {
+      state.orb.hovered = false;
+      applyOrbPosition();
+    }
   }
 
   function onDocumentPointerUp(event) {
@@ -7908,6 +8305,7 @@
 
   function onWindowResize() {
     if (!state.mounted) return;
+    applyOrbPosition();
     if (state.panelOpen) positionPanel();
     if (state.mini.open) positionMini();
     hideSelectionPill();
