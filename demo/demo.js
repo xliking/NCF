@@ -228,6 +228,30 @@
     return null;
   })();
 
+  const aiEnabled = params.get('ai') !== 'off';
+  const aiFails = params.get('ai') === 'fail';
+  const youdaoEnabled = params.get('youdao') === '1' || params.get('youdao') === 'fail';
+  const youdaoFails = params.get('youdao') === 'fail';
+  const demoAI = {
+    translate: {
+      baseUrl: aiEnabled ? 'https://api.demo.local/v1' : '',
+      apiKey: aiEnabled ? 'sk-demo-translate' : '',
+      model: aiEnabled ? (aiFails ? 'fail-model' : 'demo-translate') : '',
+      temperature: 0.2,
+      target: 'auto',
+      priority: params.get('priority') === 'youdao' ? 'youdao' : 'model',
+      youdaoAppKey: youdaoEnabled ? 'demo-youdao-app' : '',
+      youdaoAppSecret: youdaoEnabled ? 'demo-youdao-secret' : ''
+    },
+    general: {
+      baseUrl: aiEnabled ? 'https://api.demo.local/v1' : '',
+      apiKey: aiEnabled ? 'sk-demo-chat' : '',
+      model: aiEnabled ? (aiFails ? 'fail-model' : 'demo-chat') : '',
+      temperature: 0.7,
+      systemPrompt: ''
+    }
+  };
+
   const config = Object.assign({
     version: 1,
     token: showConnection ? 'ntn_demo_token' : (params.get('setup') === '2' ? 'ntn_demo_token' : ''),
@@ -239,15 +263,21 @@
     workspaceName: showConnection ? '林一的 Notion' : '',
     botName: showConnection ? 'Notion 速记 Demo' : '',
     theme: params.get('theme') === 'dark' ? 'dark' : 'auto',
+    language: params.get('lang') === 'en' ? 'en' : 'zh',
     showOrb: true,
     selectionPopup: true,
     welcomeDismissed: showConnection,
     connectedAt: showConnection ? new Date(now - 86400000 * 3).toISOString() : '',
     lastUsedType: 'paragraph',
-    orbPosition: initialOrbPosition
+    orbPosition: initialOrbPosition,
+    ai: demoAI
   });
 
   const browserStore = {};
+
+  window.GM_setClipboard = function (text) {
+    window.__NQC_CLIPBOARD__ = String(text || '');
+  };
 
   window.GM_getValue = function (key, fallback) {
     if (key === 'nqc.config.v1') {
@@ -268,7 +298,7 @@
     delete browserStore[key];
   };
   window.GM_openInTab = function () {};
-  window.GM_info = { script: { version: '1.0.8-demo' } };
+  window.GM_info = { script: { version: '1.0.14-demo' } };
 
   const mockDelay = params.has('slow') ? 2500 : 160;
 
@@ -323,6 +353,60 @@
     const path = url.pathname;
     const method = (options.method || 'GET').toUpperCase();
     const body = bodyOf(options);
+
+    if (method === 'POST' && url.hostname === 'openapi.youdao.com' && path === '/api') {
+      const form = new URLSearchParams(String(options.data || ''));
+      const q = form.get('q') || '';
+      if (youdaoFails) {
+        responseOptions(options, 200, { errorCode: '202', query: q });
+        return;
+      }
+      if (!form.get('appKey') || !form.get('sign') || form.get('signType') !== 'v3' || !form.get('salt') || !form.get('curtime')) {
+        responseOptions(options, 200, { errorCode: '101', query: q });
+        return;
+      }
+      const translation = String(q).trim().toLowerCase() === 'hello'
+        ? '你好'
+        : (/[\u3400-\u9fff]/.test(q)
+          ? 'The value of a tool is not that it thinks for you, but that it does not interrupt your thinking.'
+          : '工具的价值，不在于它替你思考，而在于它不打断你的思考。');
+      responseOptions(options, 200, {
+        errorCode: '0',
+        query: q,
+        translation: [translation],
+        l: /[\u3400-\u9fff]/.test(q) ? 'zh-CHS2en' : 'en2zh-CHS'
+      });
+      return;
+    }
+
+    if (method === 'POST' && /\/chat\/completions$/.test(path)) {
+      if (body.model === 'fail-model') {
+        responseOptions(options, 401, { error: { message: 'Invalid API key', type: 'authentication_error' } });
+        return;
+      }
+      const messages = Array.isArray(body.messages) ? body.messages : [];
+      const system = String(messages[0]?.content || '');
+      const last = String(messages[messages.length - 1]?.content || '');
+      let content;
+      if (/connection test/i.test(system)) {
+        content = 'OK';
+      } else if (/professional translator/i.test(system)) {
+        content = String(last).trim().toLowerCase() === 'hello'
+          ? '你好'
+          : (/[\u3400-\u9fff]/.test(last)
+            ? 'The value of a tool is not that it thinks for you, but that it does not interrupt your thinking.\n\nThis line immediately made me think about what a quick-capture panel should feel like: light, fast, and never demanding attention.'
+            : '工具的价值，不在于它替你思考，而在于它不打断你的思考。\n\n这句话让我立刻想到速记面板该有的样子：轻、快、不抢注意力。');
+      } else {
+        content = `关于「${last.slice(0, 40)}」，我的理解是：\n\n- **核心判断**：真正有用的速记工具，应该把“记录”这一步压缩到几乎无感。\n- **值得注意**：如果入口需要解释，它就不够轻。\n\n> 这是 Demo 模式下的模拟回答，正式使用时由你配置的模型生成。\n\n\`\`\`js\nconst capture = (idea) => save(idea, { source: location.href });\n\`\`\``;
+      }
+      responseOptions(options, 200, {
+        id: 'chatcmpl-demo',
+        object: 'chat.completion',
+        model: body.model || 'demo-chat',
+        choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }]
+      });
+      return;
+    }
 
     if (method === 'GET' && path === '/v1/users/me') {
       responseOptions(options, 200, {
