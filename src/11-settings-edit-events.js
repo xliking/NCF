@@ -1,0 +1,3029 @@
+  // ---------------------------------------------------------------------------
+  // Internal subviews (Settings & Edit), Composer actions, Events & Boot
+  // ---------------------------------------------------------------------------
+
+  function openSubView(mode) {
+    if (!ui.subview) return;
+    state.view = mode;
+    setInert(ui.subview, false);
+    ui.subview.dataset.mode = mode === 'edit' ? 'up' : 'right';
+    ui.subview.classList.add('open');
+    ui.subview.setAttribute('aria-hidden', 'false');
+  }
+
+  function closeSubView() {
+    state.shortcutCapture = '';
+    state.settingsPage = '';
+    if (!ui.subview || !ui.subview.classList.contains('open')) return;
+    ui.subview.classList.remove('open');
+    ui.subview.setAttribute('aria-hidden', 'true');
+    setInert(ui.subview, true);
+    state.view = 'main';
+    setTimeout(() => {
+      if (!ui.subview.classList.contains('open')) ui.subview.innerHTML = '';
+    }, 380);
+    closeTypeSheet();
+  }
+
+  function openSettings() {
+    state.settingsPage = '';
+    renderSettings();
+    openSubView('settings');
+    closeMini();
+  }
+
+  function exportConfigFile() {
+    const payload = Object.assign({}, state.config, {
+      exportedAt: new Date().toISOString(),
+      appVersion: APP.version
+    });
+    delete payload.welcomeDismissed;
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `notion-quick-capture-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 3000);
+    toast(L('配置已导出，文件包含 Token 和 AI 密钥，请妥善保管。', 'Config exported. It contains tokens and AI keys; keep it safe.'), { type: 'success' });
+  }
+
+  async function importConfigFile(file) {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(L('配置文件格式不正确。', 'Invalid config file.'));
+      if (!('token' in parsed) && !('ai' in parsed) && !('blockedDomains' in parsed) && !('shortcuts' in parsed) && !('templates' in parsed) && !('saveTargets' in parsed)) {
+        throw new Error(L('这不是 Notion 速记的配置文件。', 'This is not a Notion Quick Capture config file.'));
+      }
+      storage.set(APP.storageKey, parsed);
+      toast(L('配置已导入，正在刷新…', 'Config imported. Reloading…'), { type: 'success' });
+      setTimeout(() => location.reload(), 500);
+    } catch (error) {
+      toast(error.message || L('导入失败，请检查文件。', 'Import failed. Check the file.'), { type: 'error' });
+    }
+  }
+
+  function renderSettingsKeepScroll() {
+    refreshSettingsView();
+  }
+
+  function applyTemplate(templateId) {
+    const template = (state.config.templates || []).find((item) => item.id === templateId);
+    if (!template) return;
+    const now = new Date();
+    const date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const time = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    const source = state.selection?.text || window.getSelection()?.toString().trim() || '';
+    const text = template.text
+      .replace(/\{date\}/g, date)
+      .replace(/\{time\}/g, time)
+      .replace(/\{title\}/g, document.title || '')
+      .replace(/\{url\}/g, location.href)
+      .replace(/\{selection\}/g, source);
+    state.composer.text = state.composer.text.trim() ? `${state.composer.text.replace(/\s+$/, '')}\n${text}` : text;
+    renderComposer(true);
+    scheduleDraftSave('composer');
+  }
+
+  function addTemplate(name, text) {
+    const cleanName = String(name || '').trim();
+    const cleanText = String(text || '').trim();
+    if (!cleanText) {
+      toast(L('请填写模板内容', 'Enter template content'), { type: 'error' });
+      return;
+    }
+    const templates = (state.config.templates || []).slice();
+    templates.push({ id: `tpl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, name: cleanName || L('模板', 'Template'), text: cleanText });
+    saveConfig({ templates: templates.slice(0, 30) });
+    renderComposer();
+    renderSettingsKeepScroll();
+    toast(L('模板已添加', 'Template added'), { type: 'success' });
+  }
+
+  function removeTemplate(id) {
+    const templates = (state.config.templates || []).filter((item) => item.id !== id);
+    saveConfig({ templates });
+    renderComposer();
+    renderSettingsKeepScroll();
+  }
+
+  async function switchSaveTarget(databaseId) {
+    const target = activeSaveTargets().find((item) => item.databaseId === databaseId);
+    if (!target || !state.config.token) return;
+    if (target.databaseId === state.config.databaseId) return;
+    if (!state.api) state.api = new NotionAPI(state.config.token);
+    try {
+      const database = await state.api.retrieveDatabase(target.databaseId);
+      const schema = resolveSchema(database);
+      if (!schema.complete) throw new Error(L('这个数据库缺少必要属性', 'This database is missing required properties'));
+      state.schema = schema;
+      state.database = database;
+      state.ready = true;
+      state.records = [];
+      state.recordsLoaded = false;
+      state.serverResults = null;
+      state.nextCursor = null;
+      state.hasMore = false;
+      saveConfig({
+        databaseId: target.databaseId,
+        databaseTitle: target.name || richTextToPlain(database.title) || '速记收件箱',
+        databaseUrl: database.url || ''
+      });
+      saveCache({ records: [], fetchedAt: 0, databaseId: target.databaseId });
+      if (state.view === 'settings') renderSettingsKeepScroll();
+      if (state.mini.open) updateMiniUi();
+      renderComposer();
+      refreshRecords({ silent: true }).then(() => {
+        if (state.mini.open) updateMiniUi();
+        renderComposer();
+      }).catch(() => {});
+      toast(L(`已切换到「${target.name}」`, `Switched to “${target.name}”`), { type: 'success' });
+    } catch (error) {
+      renderTargetSelects();
+      toast(error.message || L('切换保存目标失败', 'Failed to switch save target'), { type: 'error' });
+    }
+  }
+
+  async function addSaveTarget(value) {
+    const id = normalizeNotionId(value);
+    if (!id) {
+      toast(L('请粘贴数据库链接或 ID', 'Paste a database URL or ID'), { type: 'error' });
+      return;
+    }
+    if (!state.api && state.config.token) state.api = new NotionAPI(state.config.token);
+    if (!state.api) return;
+    try {
+      const database = await state.api.retrieveDatabase(id);
+      const schema = resolveSchema(database);
+      if (!schema.complete) throw new Error(L('这个数据库缺少必要属性', 'This database is missing required properties'));
+      const name = richTextToPlain(database.title) || titleOfPage(database) || L('Notion 数据库', 'Notion database');
+      const targets = (state.config.saveTargets || []).filter((item) => item.databaseId !== id);
+      targets.push({ databaseId: id, name, databaseTitle: name });
+      saveConfig({ saveTargets: targets.slice(0, 20) });
+      renderSettingsKeepScroll();
+      toast(L(`已添加保存目标「${name}」`, `Added save target “${name}”`), { type: 'success' });
+    } catch (error) {
+      toast(error.message || L('读取数据库失败', 'Failed to read database'), { type: 'error' });
+    }
+  }
+
+  function removeSaveTarget(databaseId) {
+    if (!databaseId || databaseId === state.config.databaseId) return;
+    const targets = (state.config.saveTargets || []).filter((item) => item.databaseId !== databaseId);
+    saveConfig({ saveTargets: targets });
+    renderSettingsKeepScroll();
+  }
+
+  function addBlockedDomain(value) {
+    const domain = normalizeDomain(value);
+    if (!domain) {
+      toast(L('域名格式不正确，请填写如 example.com 的域名。', 'Enter a valid domain, such as example.com.'), { type: 'error' });
+      return;
+    }
+    const domains = Array.isArray(state.config.blockedDomains) ? state.config.blockedDomains.slice() : [];
+    if (domains.includes(domain)) {
+      toast(L('这个域名已经在黑名单中。', 'This domain is already blocked.'), { type: 'error' });
+      return;
+    }
+    if (domains.length >= 200) {
+      toast(L('黑名单最多 200 个域名。', 'The blocklist supports up to 200 domains.'), { type: 'error' });
+      return;
+    }
+    domains.push(domain);
+    saveConfig({ blockedDomains: domains });
+    if (isHostBlocked(location.hostname)) hideSelectionPill();
+    if (state.view === 'settings') renderSettingsKeepScroll();
+    toast(L(`已屏蔽 ${domain}`, `Blocked ${domain}`), { type: 'success' });
+  }
+
+  function exportBlocklist() {
+    const domains = Array.isArray(state.config.blockedDomains) ? state.config.blockedDomains : [];
+    if (!domains.length) {
+      toast(L('黑名单为空', 'Blocklist is empty'), { type: 'error' });
+      return;
+    }
+    const blob = new Blob([domains.join('\n') + '\n'], { type: 'text/plain' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = 'notion-quick-capture-blocklist.txt';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 3000);
+    toast(L('黑名单已导出', 'Blocklist exported'), { type: 'success' });
+  }
+
+  async function importBlocklistFile(file) {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      let values = [];
+      try {
+        const parsed = JSON.parse(text);
+        values = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.blockedDomains) ? parsed.blockedDomains : [];
+      } catch (_) {
+        values = text.split(/\r?\n/);
+      }
+      const incoming = values.map(normalizeDomain).filter(Boolean);
+      const domains = [...new Set([...(state.config.blockedDomains || []), ...incoming])].slice(0, 200);
+      saveConfig({ blockedDomains: domains });
+      if (isHostBlocked(location.hostname)) hideSelectionPill();
+      renderSettingsKeepScroll();
+      toast(L(`已导入 ${incoming.length} 个域名`, `Imported ${incoming.length} domain${incoming.length === 1 ? '' : 's'}`), { type: 'success' });
+    } catch (error) {
+      toast(error.message || L('导入黑名单失败', 'Failed to import blocklist'), { type: 'error' });
+    }
+  }
+
+  function removeBlockedDomain(domain) {
+    const normalized = normalizeDomain(domain);
+    if (!normalized) return;
+    const domains = (Array.isArray(state.config.blockedDomains) ? state.config.blockedDomains : []).filter((item) => item !== normalized);
+    saveConfig({ blockedDomains: domains });
+    renderSettingsKeepScroll();
+    toast(L(`已移除 ${normalized}`, `Unblocked ${normalized}`), { type: 'success' });
+  }
+
+  function setBlockMode(mode) {
+    const next = mode === 'loose' ? 'loose' : 'strict';
+    if (state.config.blockMode === next) return;
+    saveConfig({ blockMode: next });
+    if (isHostBlocked(location.hostname)) hideSelectionPill();
+    renderSettingsKeepScroll();
+    toast(next === 'strict' ? L('已切换为严格模式', 'Strict mode enabled') : L('已切换为宽松模式', 'Loose mode enabled'), { type: 'success' });
+  }
+
+  function settingsPageHead(title) {
+    return `
+      <div class="subview-head">
+        <button class="back-btn" data-action="settings-page-back" aria-label="${L('返回设置', 'Back to settings')}">${icon('chevronLeft', 17)}</button>
+        <div class="subview-title">${title}</div>
+        <button class="icon-btn quiet" data-action="close-panel" title="${L('关闭', 'Close')}">${icon('close', 15)}</button>
+      </div>
+    `;
+  }
+
+  function renderBlocklistSettings() {
+    const config = state.config;
+    const blockedDomains = Array.isArray(config.blockedDomains) ? config.blockedDomains : [];
+    const blockedCurrent = isHostBlocked(location.hostname);
+    const blockMode = config.blockMode === 'loose' ? 'loose' : 'strict';
+    ui.subview.innerHTML = `
+      ${settingsPageHead(L('划词黑名单', 'Selection blocklist'))}
+      <div class="subview-body">
+        <div class="settings-help">${icon('eyeOff', 14)}<div><strong>${L('控制哪些网站不弹出划词浮窗', 'Choose where the selection popup is hidden')}</strong><p>${L('被屏蔽的页面选中文字后不会出现「存入 Notion / 翻译 / 问 AI」；悬浮速记球和完整面板不受影响。', 'On blocked pages, selecting text will not show Save / Translate / Ask AI. The floating button and full panel still work.')}</p></div></div>
+        <div class="settings-subhead">${L('屏蔽模式', 'Mode')}</div>
+        <div class="settings-card">
+          <div class="settings-row">
+            <span class="row-icon">${icon('eyeOff', 14)}</span>
+            <div class="row-main">
+              <div class="row-title">${L('匹配方式', 'Matching')}</div>
+              <div class="row-sub">${L('严格包含子域名；宽松只匹配完整域名', 'Strict includes subdomains; Loose matches exact host')}</div>
+            </div>
+            <div class="segmented" role="group" aria-label="${L('屏蔽模式', 'Blocking mode')}">
+              <button data-block-mode="strict" class="${blockMode === 'strict' ? 'active' : ''}">${L('严格', 'Strict')}</button>
+              <button data-block-mode="loose" class="${blockMode === 'loose' ? 'active' : ''}">${L('宽松', 'Loose')}</button>
+            </div>
+          </div>
+        </div>
+        <div class="settings-subhead">${L('域名列表', 'Domains')}</div>
+        <div class="settings-card">
+          <div class="blocklist-editor">
+            <div class="settings-form-field">
+              <label>${L('域名或链接', 'Domain or URL')}</label>
+              <div class="blocklist-add">
+                <input class="blocklist-input" type="text" spellcheck="false" autocomplete="off" aria-label="${L('输入要屏蔽的域名', 'Enter a domain to block')}" placeholder="${L('输入域名，如 example.com', 'Domain or URL')}" />
+                <button class="blocklist-add-btn" data-action="add-blocked-domain">${L('添加', 'Add')}</button>
+              </div>
+            </div>
+            ${blockedCurrent ? '' : `<button class="blocklist-site-btn" data-action="add-current-domain">${icon('eyeOff', 11)}${L('屏蔽当前网站', 'Block this site')}</button>`}
+            ${blockedDomains.length ? `<div class="blocklist-chips">${blockedDomains.map((domain) => `<span class="blocklist-chip"><span>${escapeHTML(domain)}</span><button data-action="remove-blocked-domain" data-domain="${escapeAttr(domain)}" title="${L('移除', 'Remove')}" aria-label="${L('移除', 'Remove')}">${icon('close', 9)}</button></span>`).join('')}</div>` : `<div class="blocklist-empty">${icon('globe', 12)}<span>${L('还没有屏蔽的域名', 'No blocked domains yet')}</span></div>`}
+            ${blockedCurrent ? `<div class="blocklist-status">${icon('eyeOff', 11)}<span>${L('当前页面已被屏蔽：', 'Current page is blocked: ')}${escapeHTML(location.hostname)}</span></div>` : ''}
+            <div class="blocklist-hint">${blockMode === 'strict' ? L('严格模式：屏蔽 a.com 后，sub.a.com 等所有子域名也不会弹出划词浮窗。', 'Strict: blocking a.com also hides the selection popup on sub.a.com and deeper.') : L('宽松模式：只屏蔽填写的完整域名，子域名不受影响。', 'Loose: only the exact domain is blocked; subdomains are not affected.')}</div>
+            <div class="blocklist-io"><button data-action="export-blocklist">${L('导出黑名单', 'Export blocklist')}</button><button data-action="import-blocklist">${L('导入黑名单', 'Import blocklist')}</button><input class="blocklist-import-file" type="file" accept=".txt,.json,text/plain,application/json" hidden /></div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderTemplateSettings() {
+    const templates = Array.isArray(state.config.templates) ? state.config.templates : [];
+    ui.subview.innerHTML = `
+      ${settingsPageHead(L('模板', 'Templates'))}
+      <div class="subview-body">
+        <div class="settings-help">${icon('page', 14)}<div><strong>${L('把常用格式保存成模板', 'Save reusable formats')}</strong><p>${L('在输入区底部选择模板即可插入。支持变量：{date} 日期、{time} 时间、{title} 网页标题、{url} 网页链接、{selection} 选中文字。', 'Pick a template at the bottom of the composer. Variables: {date}, {time}, {title}, {url}, {selection}.')}</p></div></div>
+        ${templates.length ? `<div class="settings-subhead">${L(`已保存模板 · ${templates.length}`, `Saved templates · ${templates.length}`)}</div>` : ''}
+        ${templates.length ? `<div class="settings-card">${templates.map((tpl) => `<div class="settings-row"><span class="row-icon">${icon('page', 14)}</span><div class="row-main"><div class="row-title">${escapeHTML(tpl.name)}</div><div class="row-sub template-preview">${escapeHTML(truncate(tpl.text.replace(/\s+/g, ' '), 120))}</div></div><button class="row-action" data-action="remove-template" data-id="${escapeAttr(tpl.id)}" title="${L('移除', 'Remove')}">${icon('close', 11)}</button></div>`).join('')}</div>` : `<div class="settings-empty">${icon('page', 16)}<div><strong>${L('还没有模板', 'No templates yet')}</strong><p>${L('添加一个常用格式，之后就能在输入区底部一键插入。', 'Add a reusable format and insert it from the composer with one click.')}</p></div></div>`}
+        <div class="settings-subhead">${L('新建模板', 'New template')}</div>
+        <div class="settings-card">
+          <div class="blocklist-editor">
+            <div class="settings-form-field"><label>${L('模板名称', 'Template name')}</label><input class="template-name blocklist-input" type="text" spellcheck="false" autocomplete="off" placeholder="${L('例如：今日记录', 'e.g. Daily note')}" aria-label="${L('模板名称', 'Template name')}" /></div>
+            <div class="settings-form-field"><label>${L('模板内容', 'Template content')}</label><textarea class="template-text blocklist-input" rows="3" spellcheck="false" placeholder="${L('例如：## {date}\n{selection}', 'e.g. ## {date}\n{selection}')}" aria-label="${L('模板内容', 'Template content')}"></textarea><div class="ai-hint">${L('{date} 日期 · {time} 时间 · {title} 标题 · {url} 链接 · {selection} 选中文字', '{date} date · {time} time · {title} page title · {url} link · {selection} selection')}</div></div>
+            <button class="btn-primary accent settings-form-submit" data-action="add-template">${icon('plus', 13)} ${L('添加模板', 'Add template')}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderSaveTargetSettings() {
+    const config = state.config;
+    const saveTargets = activeSaveTargets();
+    ui.subview.innerHTML = `
+      ${settingsPageHead(L('保存目标', 'Save targets'))}
+      <div class="subview-body">
+        <div class="settings-help">${icon('database', 14)}<div><strong>${L('在多个速记库之间切换', 'Switch between capture databases')}</strong><p>${L('添加多个数据库后，可直接在面板顶部或划词卡片左下角下拉切换保存位置。', 'With multiple targets configured, switch databases right from the panel header or selection card.')}</p></div></div>
+        <div class="settings-subhead">${L(`已保存目标 · ${saveTargets.length}`, `Saved targets · ${saveTargets.length}`)}</div>
+        <div class="settings-card">
+          ${saveTargets.map((target) => `<div class="settings-row"><span class="row-icon">${icon('database', 14)}</span><div class="row-main"><div class="row-title">${escapeHTML(target.name)}</div><div class="row-sub target-id">${escapeHTML(target.databaseId)}</div></div>${target.databaseId === config.databaseId ? `<span class="row-badge on">${L('当前', 'Current')}</span>` : `<button class="row-action" data-action="switch-target" data-id="${escapeAttr(target.databaseId)}">${L('切换', 'Switch')} ${icon('chevronRight', 12)}</button><button class="row-action" data-action="remove-target" data-id="${escapeAttr(target.databaseId)}" title="${L('移除', 'Remove')}">${icon('close', 11)}</button>`}</div>`).join('')}
+        </div>
+        <div class="settings-subhead">${L('添加数据库', 'Add database')}</div>
+        <div class="settings-card">
+          <div class="blocklist-editor">
+            <div class="settings-form-field"><label>${L('数据库链接或 ID', 'Database URL or ID')}</label><input class="save-target-input blocklist-input" type="text" spellcheck="false" autocomplete="off" placeholder="${L('粘贴 Notion 数据库链接或 ID', 'Paste a Notion database URL or ID')}" aria-label="${L('添加保存目标', 'Add save target')}" /></div>
+            <button class="btn-primary accent settings-form-submit" data-action="add-save-target">${icon('plus', 13)} ${L('添加保存目标', 'Add save target')}</button>
+            <div class="ai-hint">${L('数据库需要共享给当前 Notion Connection，并包含速记库所需属性。', 'The database must be shared with the current Notion connection and contain the required properties.')}</div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderSettingsCurrent() {
+    if (state.settingsPage === 'blocklist') renderBlocklistSettings();
+    else if (state.settingsPage === 'templates') renderTemplateSettings();
+    else if (state.settingsPage === 'targets') renderSaveTargetSettings();
+    else if (state.settingsPage === 'cf-core') renderCFCoreSettings();
+    else if (state.settingsPage === 'cf-mail') renderCFMailSettings();
+    else if (state.settingsPage === 'cf-cron') renderCFCronSettings();
+    else if (state.settingsPage === 'cf-sync') renderCFSyncSettings();
+    else if (state.settingsPage === 'forwarders') renderForwardersSettings();
+    else renderSettings();
+  }
+
+  function refreshSettingsView() {
+    const body = ui.subview?.querySelector('.subview-body');
+    const top = body?.scrollTop || 0;
+    renderSettingsCurrent();
+    const next = ui.subview?.querySelector('.subview-body');
+    if (next) next.scrollTop = top;
+  }
+
+  function renderSettings() {
+    if (!ui.subview) return;
+    const config = state.config;
+    const connected = Boolean(config.databaseId);
+    const blockedDomains = Array.isArray(config.blockedDomains) ? config.blockedDomains : [];
+    const blockedCurrent = isHostBlocked(location.hostname);
+    const blockMode = config.blockMode === 'loose' ? 'loose' : 'strict';
+    const queued = queueCount();
+    const saveTargets = activeSaveTargets();
+    const templates = Array.isArray(config.templates) ? config.templates : [];
+    const schemaSynced = Boolean(state.schema?.tagsName && state.schema?.favoriteName);
+
+    ui.subview.innerHTML = `
+      <div class="subview-head">
+        <button class="back-btn" data-action="close-subview" aria-label="返回">${icon('chevronLeft', 17)}</button>
+        <div class="subview-title">设置</div>
+        ${connected ? `<button class="icon-btn quiet" data-action="open-database" title="打开速记库">${icon('external', 15)}</button>` : ''}
+        <button class="icon-btn quiet" data-action="close-panel" title="关闭">${icon('close', 15)}</button>
+      </div>
+      <div class="subview-body">
+        <div class="settings-section">
+          <div class="settings-heading">连接</div>
+          <div class="settings-card">
+            <div class="settings-row">
+              <span class="row-icon">${icon('database', 14)}</span>
+              <div class="row-main">
+                <div class="row-title" data-i18n-skip>${escapeHTML(config.databaseTitle || '尚未连接速记库')}</div>
+                <div class="row-sub" data-i18n-skip>${connected ? escapeHTML(config.workspaceName || 'Notion workspace') : '连接后可将速记写入 Notion'}</div>
+              </div>
+              ${connected ? `<button class="row-action" data-action="open-database">${L('打开', 'Open')} ${icon('external', 12)}</button>` : `<button class="row-action" data-action="open-setup">${L('连接', 'Connect')} ${icon('chevronRight', 12)}</button>`}
+            </div>
+            <div class="settings-row">
+              <span class="row-icon">${icon('page', 14)}</span>
+              <div class="row-main">
+                <div class="row-title">存放位置</div>
+                <div class="row-sub" data-i18n-skip>${escapeHTML(config.parentPageTitle || '尚未选择 Notion 页面')}</div>
+              </div>
+              ${connected ? `<button class="row-action" data-action="reconnect">更换 ${icon('chevronRight', 12)}</button>` : ''}
+            </div>
+            <div class="settings-row">
+              <span class="row-icon">${icon('lock', 14)}</span>
+              <div class="row-main">
+                <div class="row-title">API Token</div>
+                <div class="row-sub">替换 Token，保留当前速记库</div>
+              </div>
+              <button class="row-action" data-action="open-token-update">更新 ${icon('chevronRight', 12)}</button>
+            </div>
+            ${connected ? `
+              <div class="settings-row">
+                <span class="row-icon">${icon('hashtag', 14)}</span>
+                <div class="row-main">
+                  <div class="row-title">${L('标签与收藏列同步', 'Tags & Favorite columns')}</div>
+                  <div class="row-sub">${schemaSynced ? L('已与 Notion 数据库双向同步', 'Synced with Notion database properties') : L('为现有速记库补充「标签」与「收藏」属性列', 'Add Tags & Favorite columns to this database')}</div>
+                </div>
+                ${schemaSynced ? `<span class="row-badge on">${L('已同步', 'Synced')}</span>` : `<button class="row-action" data-action="upgrade-schema">${L('一键添加', 'Add')} ${icon('chevronRight', 12)}</button>`}
+              </div>
+            ` : ''}
+            <div class="settings-row">
+              <span class="row-icon">${icon('plus', 14)}</span>
+              <div class="row-main">
+                <div class="row-title">新建 Notion 页面</div>
+                <div class="row-sub">在存放位置下创建空白页面</div>
+              </div>
+              <button class="row-action" data-action="new-page">新建 ${icon('chevronRight', 12)}</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-heading">AI</div>
+          <div class="settings-card">
+            <button class="settings-row button-row" data-action="open-ai-settings" data-from="settings">
+              <span class="row-icon">${icon('sparkle', 14)}</span>
+              <span class="row-main">
+                <span class="row-title">AI 设置</span>
+                <span class="row-sub">${escapeHTML(aiSettingsSummary())}</span>
+              </span>
+              <span class="row-badge${aiConfigReady('translate') && aiConfigReady('general') ? ' on' : ''}">${(aiConfigReady('translate') ? 1 : 0) + (aiConfigReady('general') ? 1 : 0)}/2</span>
+              ${icon('chevronRight', 13)}
+            </button>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-heading">外观</div>
+          <div class="settings-card">
+            <div class="settings-row">
+              <span class="row-icon">${icon('globe', 14)}</span>
+              <div class="row-main">
+                <div class="row-title">${L('语言', 'Language')}</div>
+                <div class="row-sub">${L('界面语言', 'Interface language')}</div>
+              </div>
+              <div class="segmented" role="group" aria-label="${L('界面语言', 'Interface language')}">
+                <button data-language-choice="zh" class="${config.language !== 'en' ? 'active' : ''}">中文</button>
+                <button data-language-choice="en" class="${config.language === 'en' ? 'active' : ''}">English</button>
+              </div>
+            </div>
+            <div class="settings-row">
+              <span class="row-icon">${icon('palette', 14)}</span>
+              <div class="row-main">
+                <div class="row-title">主题</div>
+                <div class="row-sub">跟随系统或手动切换</div>
+              </div>
+              <div class="segmented" role="group" aria-label="主题">
+                ${['auto', 'light', 'dark'].map((theme) => `<button data-theme-choice="${theme}" class="${config.theme === theme ? 'active' : ''}">${theme === 'auto' ? '自动' : theme === 'light' ? '浅色' : '深色'}</button>`).join('')}
+              </div>
+            </div>
+            <div class="settings-row">
+              <span class="row-icon">${icon('page', 14)}</span>
+              <div class="row-main">
+                <div class="row-title">点击空白处收起</div>
+                <div class="row-sub">点击面板外区域自动隐藏；× 始终可关闭</div>
+              </div>
+              <button class="switch${config.autoHidePanel ? ' on' : ''}" data-action="toggle-auto-hide" role="switch" aria-checked="${config.autoHidePanel}" aria-label="点击空白处收起"></button>
+            </div>
+            <div class="settings-row">
+              <span class="row-icon">${icon('quote', 14)}</span>
+              <div class="row-main">
+                <div class="row-title">划词快捷操作</div>
+                <div class="row-sub">选中网页文字时显示「存入 Notion / 翻译 / 问 AI」</div>
+              </div>
+              <button class="switch${config.selectionPopup ? ' on' : ''}" data-action="toggle-selection-popup" role="switch" aria-checked="${config.selectionPopup}" aria-label="划词快捷操作"></button>
+            </div>
+            <div class="settings-row">
+              <span class="row-icon">${icon('link', 14)}</span>
+              <div class="row-main">
+                <div class="row-title">划词保留富文本格式</div>
+                <div class="row-sub">保存选中文字时保留超链接、加粗与代码格式</div>
+              </div>
+              <button class="switch${config.richSelection !== false ? ' on' : ''}" data-action="toggle-rich-selection" role="switch" aria-checked="${config.richSelection !== false}" aria-label="划词保留富文本格式"></button>
+            </div>
+            <div class="settings-row">
+              <span class="row-icon">${icon('logo', 14)}</span>
+              <div class="row-main">
+                <div class="row-title">悬浮速记按钮</div>
+                <div class="row-sub">可拖到任意位置；靠近左右边缘自动收起，悬停展开</div>
+              </div>
+              <button class="switch${config.showOrb ? ' on' : ''}" data-action="toggle-orb" role="switch" aria-checked="${config.showOrb}" aria-label="悬浮速记按钮"></button>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-heading">${L('Cloudflare 云端增强', 'Cloudflare Companion')}</div>
+          <div class="settings-card">
+            <button class="settings-row button-row" data-action="open-cf-page" data-page="cf-core">
+              <span class="row-icon">${icon('cloud', 14)}</span>
+              <span class="row-main">
+                <span class="row-title">${L('CF Worker 连接与 R2 永久图床', 'CF Worker & R2 Image Host')}</span>
+                <span class="row-sub">${cfWorkerReady() ? L(`已连接${config.cf?.r2Enabled ? ' · R2 图床已开启' : ' · 点击开启 R2 图床'}`, `Connected${config.cf?.r2Enabled ? ' · R2 ON' : ''}`) : L('突破 5MB 限制、永久图床外链与短链分享', 'Permanent R2 image URLs & share shortlinks')}</span>
+              </span>
+              <span class="row-badge${cfWorkerReady() ? ' on' : ''}">${cfWorkerReady() ? L('已连接', 'Ready') : L('待配置', 'Setup')}</span>
+              ${icon('chevronRight', 13)}
+            </button>
+            <button class="settings-row button-row" data-action="open-cf-page" data-page="cf-mail">
+              <span class="row-icon">${icon('mail', 14)}</span>
+              <span class="row-main">
+                <span class="row-title">${L('CF 临时邮箱与验证码提取', 'CF Temp Mail & OTP')}</span>
+                <span class="row-sub">${config.cf?.mailActiveAddress ? escapeHTML(config.cf.mailActiveAddress) : L('一键生成随机邮箱，自动弹窗提示验证码', 'Generate random email & auto-popup OTP codes')}</span>
+              </span>
+              ${icon('chevronRight', 13)}
+            </button>
+            <button class="settings-row button-row" data-action="open-cf-page" data-page="cf-cron">
+              <span class="row-icon">${icon('bell', 14)}</span>
+              <span class="row-main">
+                <span class="row-title">${L('定时提醒与每日知识日报', 'Reminders & Daily Digest')}</span>
+                <span class="row-sub">${config.cf?.digestEnabled ? L(`每日日报已开启 (${config.cf.digestTime || '08:30'}) · 飞书/邮件/企微`, `Digest ON (${config.cf.digestTime || '08:30'})`) : L('飞书 / 邮件 / 企业微信提醒（知识日报默认关闭）', 'Feishu / Email / WeCom reminders (Digest OFF)')}</span>
+              </span>
+              ${config.cf?.digestEnabled ? `<span class="row-badge on">${L('日报开', 'ON')}</span>` : ''}
+              ${icon('chevronRight', 13)}
+            </button>
+            <button class="settings-row button-row" data-action="open-cf-page" data-page="cf-sync">
+              <span class="row-icon">${icon('lock', 14)}</span>
+              <span class="row-main">
+                <span class="row-title">${L('CF KV 多设备加密云同步', 'Encrypted Cloud Sync')}</span>
+                <span class="row-sub">${L('AES-GCM 口令端到端加密，跨设备一键恢复配置', 'E2EE config sync across computers')}</span>
+              </span>
+              ${icon('chevronRight', 13)}
+            </button>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-heading">${L('阅读增强与多端联动', 'Web Reading & Integrations')}</div>
+          <div class="settings-card">
+            <div class="settings-row">
+              <span class="row-icon">${icon('highlight', 14)}</span>
+              <div class="row-main">
+                <div class="row-title">${L('划词原位荧光笔高亮', 'Persistent web highlights')}</div>
+                <div class="row-sub">${L('划词保存时在原网页保留高亮标记，下次重开网页自动恢复', 'Highlight saved selections on webpage and restore on revisit')}</div>
+              </div>
+              <button class="switch${config.webHighlight !== false ? ' on' : ''}" data-action="toggle-web-highlight" role="switch" aria-checked="${config.webHighlight !== false}"></button>
+            </div>
+            <div class="settings-row">
+              <span class="row-icon">${icon('image', 14)}</span>
+              <div class="row-main">
+                <div class="row-title">${L('网页图片悬停 / Alt+点击抓图', 'Hover / Alt+Click image grabber')}</div>
+                <div class="row-sub">${L('鼠标悬停网页大图或按住 Alt 点击图片，一键转存 Notion / R2', 'Hover large images or Alt+Click to save directly')}</div>
+              </div>
+              <button class="switch${config.imageHoverGrab !== false ? ' on' : ''}" data-action="toggle-image-grab" role="switch" aria-checked="${config.imageHoverGrab !== false}"></button>
+            </div>
+            <div class="settings-row">
+              <span class="row-icon">${icon('sparkle', 14)}</span>
+              <div class="row-main">
+                <div class="row-title">${L('浏览时自动唤醒相关旧笔记', 'Related notes memory wakeup')}</div>
+                <div class="row-sub">${L('打开曾经摘录过的网页或站点时提示关联历史速记', 'Surface previously captured notes for the current site/page')}</div>
+              </div>
+              <button class="switch${config.memoryWakeup !== false ? ' on' : ''}" data-action="toggle-memory-wakeup" role="switch" aria-checked="${config.memoryWakeup !== false}"></button>
+            </div>
+            <button class="settings-row button-row" data-action="open-cf-page" data-page="forwarders">
+              <span class="row-icon">${icon('bolt', 14)}</span>
+              <span class="row-main">
+                <span class="row-title">${L('多端联动转发槽', 'Multi-Channel Forwarders')}</span>
+                <span class="row-sub">${L('Obsidian / Telegram / 飞书 / 企业微信 / AnkiConnect 制卡', 'Obsidian, Telegram, Feishu, WeCom & AnkiConnect')}</span>
+              </span>
+              ${icon('chevronRight', 13)}
+            </button>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-heading">${L('划词与效率', 'Selection & productivity')}</div>
+          <div class="settings-card">
+            <button class="settings-row button-row" data-action="open-blocklist-settings">
+              <span class="row-icon">${icon('eyeOff', 14)}</span>
+              <span class="row-main">
+                <span class="row-title">${L('划词黑名单', 'Selection blocklist')}</span>
+                <span class="row-sub">${blockedCurrent ? L(`当前网站已屏蔽 · 共 ${blockedDomains.length} 个域名`, `Current site blocked · ${blockedDomains.length} domain${blockedDomains.length === 1 ? '' : 's'}`) : L(`${blockMode === 'strict' ? '严格模式' : '宽松模式'} · ${blockedDomains.length ? `已屏蔽 ${blockedDomains.length} 个域名` : '未屏蔽任何域名'}`, `${blockMode === 'strict' ? 'Strict' : 'Loose'} · ${blockedDomains.length ? `${blockedDomains.length} blocked` : 'None blocked'}`)}</span>
+              </span>
+              ${icon('chevronRight', 13)}
+            </button>
+            <button class="settings-row button-row" data-action="open-template-settings">
+              <span class="row-icon">${icon('page', 14)}</span>
+              <span class="row-main">
+                <span class="row-title">${L('模板', 'Templates')}</span>
+                <span class="row-sub">${templates.length ? L(`已保存 ${templates.length} 个模板`, `${templates.length} saved template${templates.length === 1 ? '' : 's'}`) : L('保存常用格式与动态变量', 'Save reusable formats & variables')}</span>
+              </span>
+              ${icon('chevronRight', 13)}
+            </button>
+            <button class="settings-row button-row" data-action="open-save-target-settings">
+              <span class="row-icon">${icon('database', 14)}</span>
+              <span class="row-main">
+                <span class="row-title">${L('保存目标', 'Save targets')}</span>
+                <span class="row-sub">${escapeHTML(config.databaseTitle || L('尚未连接', 'Not connected'))} · ${L(`${saveTargets.length} 个数据库`, `${saveTargets.length} database${saveTargets.length === 1 ? '' : 's'}`)}</span>
+              </span>
+              ${icon('chevronRight', 13)}
+            </button>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-heading">${L('数据', 'Data')}</div>
+          <div class="settings-card">
+            <div class="settings-row">
+              <span class="row-icon">${icon('clock', 14)}</span>
+              <div class="row-main">
+                <div class="row-title">${L('离线队列', 'Offline queue')}</div>
+                <div class="row-sub">${queued ? L(`${queued} 条待发送`, `${queued} queued`) : L('没有待发送的速记', 'No queued notes')}</div>
+              </div>
+              ${queued ? `<button class="row-action" data-action="flush-queue">${L('重试', 'Retry')} ${icon('refresh', 12)}</button>` : ''}
+            </div>
+            <div class="settings-row">
+              <span class="row-icon">${icon('edit', 14)}</span>
+              <div class="row-main">
+                <div class="row-title">${L('草稿自动保存', 'Draft autosave')}</div>
+                <div class="row-sub">${L('输入内容会自动保存，刷新页面可恢复', 'Input is saved automatically and restored after reload')}</div>
+              </div>
+              <span class="row-badge on">${L('已开启', 'On')}</span>
+            </div>
+            <div class="settings-row">
+              <span class="row-icon">${icon('bell', 14)}</span>
+              <div class="row-main">
+                <div class="row-title">${L('桌面通知', 'Desktop notifications')}</div>
+                <div class="row-sub">${L('页面在后台时提示 AI 已完成', 'Notify when AI finishes while the page is in the background')}</div>
+              </div>
+              <button class="switch${config.desktopNotifications ? ' on' : ''}" data-action="toggle-desktop-notifications" role="switch" aria-checked="${config.desktopNotifications}" aria-label="${L('桌面通知', 'Desktop notifications')}"></button>
+            </div>
+            <div class="settings-row">
+              <span class="row-icon">${icon('sparkle', 14)}</span>
+              <div class="row-main">
+                <div class="row-title">${L('AI 流式输出', 'AI streaming')}</div>
+                <div class="row-sub">${L('逐字实时显示回答并支持随时停止', 'Stream tokens live and allow stopping anytime')}</div>
+              </div>
+              <button class="switch${config.streaming !== false ? ' on' : ''}" data-action="toggle-streaming" role="switch" aria-checked="${config.streaming !== false}" aria-label="${L('AI 流式输出', 'AI streaming')}"></button>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-heading">快捷键</div>
+          <div class="settings-card">
+            <div class="settings-row">
+              <span class="row-icon">${icon('keyboard', 14)}</span>
+              <div class="row-main">
+                <div class="row-title">打开 / 关闭速记</div>
+                <div class="row-sub">在任何网页快速唤起</div>
+              </div>
+              <span class="kbd">${formatShortcut(config.shortcuts?.panel || 'alt+shift+n')}</span>
+              <button class="row-action" data-action="capture-shortcut" data-shortcut="panel">${state.shortcutCapture === 'panel' ? L('按下快捷键…', 'Press keys…') : L('修改', 'Change')}</button>
+            </div>
+            <div class="settings-row">
+              <span class="row-icon">${icon('arrowRight', 14)}</span>
+              <div class="row-main">
+                <div class="row-title">保存并收起</div>
+                <div class="row-sub">输入框内快速提交</div>
+              </div>
+              <span class="kbd">${formatShortcut(config.shortcuts?.save || 'mod+enter')}</span>
+              <button class="row-action" data-action="capture-shortcut" data-shortcut="save">${state.shortcutCapture === 'save' ? L('按下快捷键…', 'Press keys…') : L('修改', 'Change')}</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-heading">${L('备份与恢复', 'Backup & restore')}</div>
+          <div class="settings-card">
+            <div class="settings-row">
+              <span class="row-icon">${icon('download', 14)}</span>
+              <div class="row-main">
+                <div class="row-title">${L('导出配置', 'Export config')}</div>
+                <div class="row-sub">${L('包含连接、AI、黑名单和快捷键设置', 'Includes connection, AI, blocklist and shortcut settings')}</div>
+              </div>
+              <button class="row-action" data-action="export-config">${L('导出', 'Export')} ${icon('external', 12)}</button>
+            </div>
+            <div class="settings-row">
+              <span class="row-icon">${icon('upload', 14)}</span>
+              <div class="row-main">
+                <div class="row-title">${L('导入配置', 'Import config')}</div>
+                <div class="row-sub">${L('选择之前导出的 JSON 文件；导入后会刷新', 'Choose a previously exported JSON file; the page will reload')}</div>
+              </div>
+              <button class="row-action" data-action="import-config">${L('导入', 'Import')} ${icon('chevronRight', 12)}</button>
+            </div>
+            <input class="config-import-file" type="file" accept=".json,application/json" hidden />
+            <div class="settings-note settings-card-note">${icon('lock', 10)}<span>${L('导出文件包含 Token 和 AI 密钥，请勿分享给他人。', 'Exports contain tokens and AI keys. Do not share them.')}</span></div>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div class="settings-heading">关于</div>
+          <div class="about-box">
+            <div class="about-mark">${icon('logo', 17)}</div>
+            <div class="about-copy">
+              <div class="about-name">Notion 速记</div>
+              <div class="about-version">v${APP.version} · 数据直接写入你的 Notion</div>
+            </div>
+            <a class="about-link" href="${APP.repoUrl}" target="_blank" rel="noopener" title="GitHub 仓库">${icon('external', 14)}</a>
+          </div>
+          <div class="settings-note">${icon('lock', 10)}<span>Token 与 AI Key 仅存储于本机。</span></div>
+        </div>
+
+        ${connected ? `
+          <div class="danger-zone">
+            <button class="danger-link" data-action="reconnect">${icon('refresh', 13)} 更换速记库 / 重新连接</button>
+          </div>
+        ` : ''}
+      </div>
+    `;
+  }
+
+  function editMediaGalleryInnerHTML(edit) {
+    if (!edit) return '';
+    if (Array.isArray(edit.mediaUrls) && edit.mediaUrls.length) {
+      return edit.mediaUrls.map((url, idx) => {
+        const canOpenOriginal = /^https?:\/\//i.test(url);
+        return `
+          <div class="edit-media-card">
+            <button class="edit-media-trigger" type="button" data-action="preview-edit-image" data-index="${idx}" title="${L('点击放大查看', 'Click to zoom')}" aria-label="${L('放大查看图片', 'Zoom image')}">
+              <img class="edit-media-img" src="${escapeAttr(url)}" data-raw-src="${escapeAttr(url)}" alt="${escapeAttr(edit.record?.title || L('图片预览', 'Image preview'))}" />
+            </button>
+            <div class="edit-media-actions">
+              <button class="edit-media-btn" type="button" data-action="preview-edit-image" data-index="${idx}">${icon('search', 11)}<span>${L('放大', 'Zoom')}</span></button>
+              ${canOpenOriginal ? `<button class="edit-media-btn" type="button" data-action="open-record-url" data-url="${escapeAttr(url)}">${icon('external', 11)}<span>${L('原图', 'Original')}</span></button>` : ''}
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+    if (edit.mediaLoading) {
+      return '<div class="skeleton edit-media-skeleton"></div>';
+    }
+    return '';
+  }
+
+  async function loadEditImages(editSnapshot) {
+    if (!editSnapshot?.record?.id) return;
+    const urls = await resolveRecordImages(editSnapshot.record.id);
+    if (state.edit !== editSnapshot) return;
+    editSnapshot.mediaLoading = false;
+    editSnapshot.mediaUrls = urls;
+    const gallery = ui.subview?.querySelector('.edit-media-gallery');
+    if (gallery) {
+      if (urls.length) {
+        gallery.hidden = false;
+        gallery.innerHTML = editMediaGalleryInnerHTML(editSnapshot);
+      } else {
+        gallery.hidden = true;
+        gallery.innerHTML = '';
+      }
+    }
+    // Keep any matching card in Records list synchronized as well
+    if (urls.length && ui.recordList) {
+      const slot = ui.recordList.querySelector(`.record-media-slot[data-media-record="${CSS.escape ? CSS.escape(editSnapshot.record.id) : editSnapshot.record.id}"]`);
+      if (slot && !slot.querySelector('img')) {
+        const first = urls[0];
+        slot.hidden = false;
+        slot.innerHTML = `
+          <button class="record-media-btn" type="button" data-record-action="preview-image" title="${L('点击放大图片', 'Click to zoom')}" aria-label="${L('查看图片', 'View image')}">
+            <img class="record-media-img" src="${escapeAttr(first)}" data-raw-src="${escapeAttr(first)}" loading="lazy" alt="" />
+          </button>
+        `;
+      }
+    }
+  }
+
+  function openEdit(record) {
+    if (!record) return;
+    const tags = recordTagsOf(record);
+    const favorite = recordFavoriteOf(record);
+    const initialMedia = cachedRecordImages(record);
+    const cacheEntry = state.mediaCache?.[record.id];
+    const cacheFresh = Boolean(cacheEntry && cacheEntry.expiresAt > Date.now());
+    state.edit = {
+      record,
+      typeId: record.typeId || 'paragraph',
+      text: record.content || '',
+      sourceTitle: record.sourceTitle || '',
+      sourceUrl: record.sourceUrl || '',
+      language: record.language || 'plain text',
+      checked: Boolean(record.checked),
+      tags: tags.join(', '),
+      favorite,
+      mediaUrls: initialMedia,
+      mediaLoading: record.typeId === 'image' && !initialMedia.length && !cacheFresh,
+      aiBusy: false,
+      aiError: '',
+      busy: false,
+      error: ''
+    };
+    const draft = state.drafts?.edits?.[record.id];
+    if (draft && (!draft.databaseId || draft.databaseId === state.config.databaseId) && typeof draft.text === 'string' && draft.text !== record.content) {
+      state.edit.text = draft.text;
+      state.edit.typeId = getType(draft.typeId || record.typeId).id;
+      state.edit.language = normalizeLanguage(draft.language || record.language);
+      state.edit.checked = Boolean(draft.checked);
+    }
+    renderEdit();
+    openSubView('edit');
+    if (!cacheFresh) {
+      loadEditImages(state.edit).catch(() => {});
+    }
+  }
+
+  function renderEdit() {
+    const edit = state.edit;
+    if (!edit) return;
+    const type = getType(edit.typeId);
+    const record = edit.record;
+    const sourceHost = hostnameOf(edit.sourceUrl);
+    const notionTagSynced = Boolean(state.schema?.tagsName);
+    const hasGallery = Boolean((edit.mediaUrls && edit.mediaUrls.length) || edit.mediaLoading);
+    const areaPlaceholder = type.id === 'image'
+      ? L('图片说明（或粘贴外部图片 URL）…', 'Image caption (or paste external image URL)…')
+      : (type.placeholder || '内容…');
+    ui.subview.innerHTML = `
+      <div class="subview-head">
+        <button class="back-btn" data-action="close-subview" aria-label="返回记录">${icon('chevronLeft', 17)}</button>
+        <div class="subview-title">编辑速记</div>
+        <button class="icon-btn quiet" data-action="open-edit-reminder" title="${L('设定定时提醒', 'Set reminder')}" aria-label="${L('设定定时提醒', 'Set reminder')}">${icon('bell', 14)}</button>
+        <button class="icon-btn quiet" data-action="open-share-dialog" title="${L('生成阅后即焚 / 密码分享短链', 'Share link')}" aria-label="${L('分享短链', 'Share link')}">${icon('share', 14)}</button>
+        <button class="icon-btn quiet${edit.favorite ? ' on' : ''}" data-action="toggle-edit-favorite" title="${L('收藏', 'Favorite')}" aria-label="${L('收藏', 'Favorite')}">${icon('star', 15)}</button>
+        ${record.url ? `<button class="icon-btn quiet" data-action="open-record-url" data-url="${escapeAttr(record.url)}" title="在 Notion 中打开">${icon('external', 15)}</button>` : ''}
+        <button class="icon-btn quiet" data-action="close-panel" title="关闭">${icon('close', 15)}</button>
+      </div>
+      <div class="subview-body">
+        <div class="edit-toolbar">
+          <button class="btn-secondary" data-action="open-type-sheet" data-context="edit">
+            ${icon(type.icon, 13)} ${escapeHTML(type.label)} ${icon('chevronDown', 11)}
+          </button>
+          ${type.id === 'code' ? `
+            <div class="select-wrap">
+              <select class="edit-language" aria-label="代码语言">
+                ${CODE_LANGUAGES.map(([id, label]) => `<option value="${id}" ${edit.language === id ? 'selected' : ''}>${label}</option>`).join('')}
+              </select>
+              ${icon('chevronDown', 11)}
+            </div>
+          ` : ''}
+          ${type.id === 'to_do' ? `
+            <label class="check-option">
+              <input type="checkbox" class="edit-todo-check" ${edit.checked ? 'checked' : ''} />
+              <span>已完成</span>
+            </label>
+          ` : ''}
+        </div>
+        <div class="edit-media-gallery"${hasGallery ? '' : ' hidden'}>${editMediaGalleryInnerHTML(edit)}</div>
+        ${type.input ? `
+          <textarea class="edit-area" spellcheck="false" placeholder="${escapeAttr(areaPlaceholder)}">${escapeHTML(edit.text)}</textarea>
+        ` : `
+          <div class="setup-help">${type.id === 'divider' ? '分隔线不需要文字内容。保存后会更新为新的区块。' : '目录会基于当前页面的标题自动生成。'}</div>
+        `}
+        ${sourceHost || edit.sourceTitle ? `
+          <div class="field-label">来源</div>
+          <div class="source-edit">
+            ${icon('globe', 13)}
+            <span title="${escapeAttr(edit.sourceUrl)}">${escapeHTML(edit.sourceTitle || sourceHost)}${sourceHost && edit.sourceTitle ? ` · ${escapeHTML(sourceHost)}` : ''}</span>
+            <button data-action="clear-edit-source" title="移除来源" aria-label="移除来源">${icon('close', 10)}</button>
+          </div>
+        ` : ''}
+        <div class="field-label">${L('标签', 'Tags')} <span class="field-optional">${notionTagSynced ? L('同步到 Notion', 'Synced with Notion') : L('仅保存在本机', 'Stored locally')}</span></div>
+        <input class="edit-tags" type="text" spellcheck="false" autocomplete="off" placeholder="${L('用逗号分隔，例如：灵感, 产品', 'Comma separated, e.g. idea, product')}" value="${escapeAttr(edit.tags || '')}" />
+        <div class="edit-ai-actions">
+          <button class="btn-secondary" data-action="edit-ai" data-mode="summarize" ${edit.aiBusy ? 'disabled' : ''}>${icon('sparkle', 12)} ${L('AI 总结', 'Summarize')}</button>
+          <button class="btn-secondary" data-action="edit-ai" data-mode="rewrite" ${edit.aiBusy ? 'disabled' : ''}>${icon('sparkle', 12)} ${L('AI 改写', 'Rewrite')}</button>
+          <button class="btn-secondary" data-action="edit-ai" data-mode="tags" ${edit.aiBusy ? 'disabled' : ''}>${icon('sparkle', 12)} ${L('自动标签', 'Auto-tag')}</button>
+          <button class="btn-secondary" data-action="forward-current-record" title="${L('推送到已开启的 Obsidian / TG / 飞书 / 企微 / Anki', 'Forward to enabled integrations')}">${icon('bolt', 12)} ${L('联动转发', 'Forward')}</button>
+          ${edit.aiBusy ? '<span class="spinner"></span>' : ''}
+          ${edit.aiError ? `<span class="edit-ai-error">${escapeHTML(edit.aiError)}</span>` : ''}
+        </div>
+        <div class="editor-meta">${icon('clock', 11)} ${L('创建于', 'Created')} ${escapeHTML(formatDateTime(record.createdAt))}${record.lastEditedAt ? ` · ${L('编辑于', 'Edited')} ${escapeHTML(formatRelative(record.lastEditedAt))}` : ''}</div>
+        ${edit.error ? `<div class="inline-error">${icon('warning', 13)}<div>${escapeHTML(edit.error)}</div></div>` : ''}
+      </div>
+      <div class="subview-foot">
+        <button class="btn-secondary danger" data-action="delete-current-record">${icon('trash', 13)} 删除</button>
+        <div class="flex-spacer"></div>
+        <button class="btn-secondary" data-action="close-subview">取消</button>
+        <button class="btn-primary accent" data-action="save-edit" ${edit.busy ? 'disabled' : ''}>
+          ${edit.busy ? '<span class="spinner"></span> 保存中' : `保存 ${icon('check', 13)}`}
+        </button>
+      </div>
+    `;
+    setTimeout(() => {
+      const textarea = ui.subview.querySelector('.edit-area');
+      if (textarea && state.view === 'edit') {
+        textarea.focus({ preventScroll: true });
+        textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+      }
+    }, 80);
+  }
+
+  async function runEditAI(mode) {
+    const edit = state.edit;
+    if (!edit || edit.aiBusy) return;
+    if (!aiConfigReady('general')) {
+      toast(L('请先配置常规模型', 'Set up a general model first'), {
+        type: 'error',
+        actionLabel: L('去设置', 'Open settings'),
+        onAction: () => openAISettings('chat')
+      });
+      return;
+    }
+    const source = String(edit.text || '').trim();
+    if (!source) return;
+    edit.aiBusy = true;
+    edit.aiError = '';
+    renderEdit();
+    const labels = {
+      summarize: L('总结', 'summary'),
+      rewrite: L('改写', 'rewrite'),
+      tags: L('标签', 'tags')
+    };
+    const prompts = {
+      summarize: L('请用简洁的要点总结下面这条速记，只返回总结内容。', 'Summarize the note below in concise bullet points. Return only the summary.'),
+      rewrite: L('请在不改变原意的前提下，把下面这条速记改写得更清晰、自然，只返回改写后的正文。', 'Rewrite the note below to be clearer and more natural while preserving its meaning. Return only the rewritten text.'),
+      tags: L('请为下面这条速记生成 3 到 6 个简短标签，用逗号分隔，只返回标签。', 'Generate 3 to 6 short tags for the note below, comma separated. Return only the tags.')
+    };
+    try {
+      const result = await aiRequest('general', [
+        { role: 'system', content: prompts[mode] },
+        { role: 'user', content: source }
+      ], { maxTokens: mode === 'tags' ? 80 : 1200 });
+      if (state.edit !== edit) return;
+      if (mode === 'tags') {
+        const tags = parseTags(result.replace(/[\[\]{}"']/g, ' '));
+        edit.tags = tags.join(', ');
+        setRecordMeta(edit.record.id, { tags });
+        syncRecordMetaToNotion(edit.record.id, { tags }).catch(() => {});
+        toast(L(`已生成 ${tags.length} 个标签`, `Generated ${tags.length} tag${tags.length === 1 ? '' : 's'}`), { type: 'success' });
+      } else {
+        edit.text = result;
+        scheduleDraftSave('edit');
+        toast(L(`已生成${labels[mode]}，保存后生效`, `${labels[mode]} generated; save to apply`), { type: 'success' });
+      }
+    } catch (error) {
+      if (state.edit !== edit) return;
+      edit.aiError = error.message || L('AI 操作失败', 'AI action failed');
+    } finally {
+      if (state.edit === edit) {
+        edit.aiBusy = false;
+        renderEdit();
+      }
+    }
+  }
+
+  async function saveEdit() {
+    const edit = state.edit;
+    if (!edit || edit.busy) return;
+    edit.busy = true;
+    edit.error = '';
+    renderEdit();
+    try {
+      const parsedTags = parseTags(edit.tags);
+      const fav = Boolean(edit.favorite);
+      await updateRecord(
+        edit.record,
+        edit.typeId,
+        edit.text,
+        { title: edit.sourceTitle, url: edit.sourceUrl },
+        { language: edit.language, checked: edit.checked, tags: parsedTags, favorite: fav }
+      );
+      setRecordMeta(edit.record.id, {
+        tags: parsedTags,
+        favorite: fav,
+        notionSynced: Boolean(state.schema?.tagsName || state.schema?.favoriteName)
+      });
+      clearEditDraft(edit.record.id);
+      state.edit = null;
+      closeSubView();
+      toast(L('速记已更新', 'Note updated'), { type: 'success', actionLabel: L('查看', 'View'), onAction: () => switchTab('records') });
+    } catch (error) {
+      if (!state.edit) return;
+      state.edit.busy = false;
+      state.edit.error = error.message || L('保存失败', 'Save failed');
+      renderEdit();
+    }
+  }
+
+  function toggleBulkRecord(recordId) {
+    if (!recordId) return;
+    if (state.bulkSelected.includes(recordId)) {
+      state.bulkSelected = state.bulkSelected.filter((id) => id !== recordId);
+    } else {
+      state.bulkSelected = state.bulkSelected.concat(recordId);
+    }
+    renderRecords();
+  }
+
+  async function bulkDeleteSelected() {
+    const ids = state.bulkSelected.slice();
+    const records = [...state.records, ...(state.serverResults || [])].filter(
+      (record, index, all) => ids.includes(record.id) && all.findIndex((item) => item.id === record.id) === index
+    );
+    if (!records.length) {
+      toast(L('先选择要删除的速记', 'Select notes to delete first'), { type: 'error' });
+      return;
+    }
+    showDialog({
+      type: 'confirm',
+      title: L(`删除 ${records.length} 条速记？`, `Delete ${records.length} note${records.length === 1 ? '' : 's'}?`),
+      copy: L('它们会被移到 Notion 回收站，可以在 Notion 中恢复。', 'They will be moved to Notion Trash and can be restored there.'),
+      confirmLabel: L('删除', 'Delete'),
+      danger: true,
+      onConfirm: async () => {
+        let deleted = 0;
+        let cursor = 0;
+        const concurrency = Math.min(3, records.length);
+        const worker = async () => {
+          while (cursor < records.length) {
+            const item = records[cursor++];
+            try {
+              await deleteRecord(item, { silent: true });
+              deleted += 1;
+            } catch (_) {}
+          }
+        };
+        await Promise.all(Array.from({ length: concurrency }, () => worker()));
+        state.bulkSelected = [];
+        state.bulkMode = false;
+        saveCache({
+          records: state.records.slice(0, 60),
+          fetchedAt: Date.now(),
+          databaseId: state.config.databaseId
+        });
+        renderRecords();
+        updateConnectionUi();
+        toast(L(`已删除 ${deleted} 条速记`, `Deleted ${deleted} note${deleted === 1 ? '' : 's'}`), { type: 'success' });
+      }
+    });
+  }
+
+  function requestDeleteRecord(record) {
+    if (!record) return;
+    deleteRecordWithUndo(record);
+  }
+
+  // ---------------------------------------------------------------------------
+  // New page & Token update dialogs
+  // ---------------------------------------------------------------------------
+
+  function openNewPageDialog() {
+    if (!state.config.parentPageId) {
+      toast(L('请先连接 Notion 速记库', 'Connect Notion first'), { type: 'error' });
+      openSetup(1);
+      return;
+    }
+    showDialog({
+      type: 'new-page',
+      titleValue: '',
+      error: '',
+      busy: false
+    });
+  }
+
+  function openTokenUpdateDialog() {
+    if (!state.config.databaseId) {
+      toast(L('请先连接 Notion 速记库', 'Connect Notion first'), { type: 'error' });
+      return;
+    }
+    showDialog({
+      type: 'update-token',
+      token: '',
+      busy: false,
+      error: ''
+    });
+  }
+
+  async function updateToken() {
+    const dialog = state.dialog;
+    if (!dialog || dialog.type !== 'update-token' || dialog.busy) return;
+    const token = String(dialog.token || '').replace(/^Bearer\s+/i, '').trim();
+    if (!token) {
+      dialog.error = L('请粘贴新的 Notion API Token。', 'Paste the new Notion API token.');
+      renderDialog();
+      return;
+    }
+    dialog.busy = true;
+    dialog.error = '';
+    renderDialog();
+    try {
+      const api = new NotionAPI(token);
+      const me = await api.me();
+      const database = await api.retrieveDatabase(state.config.databaseId);
+      const schema = resolveSchema(database);
+      state.api = api;
+      state.database = database;
+      state.schema = schema;
+      state.ready = true;
+      state.recordsError = '';
+      saveConfig({
+        token,
+        workspaceName: me.bot?.workspace_name || me.workspace_name || state.config.workspaceName || '',
+        botName: me.name || state.config.botName || ''
+      });
+      closeDialog();
+      toast(L('API Token 已更新，速记库保持不变', 'API token updated'), { type: 'success' });
+      refreshRecords({ silent: true });
+    } catch (error) {
+      dialog.busy = false;
+      dialog.error = error.message || L('Token 验证失败，请检查后重试。', 'Token verification failed.');
+      renderDialog();
+    }
+  }
+
+  async function createNewPage() {
+    const dialog = state.dialog;
+    if (!dialog || dialog.type !== 'new-page' || dialog.busy) return;
+    const input = ui.dialogCard.querySelector('.dialog-page-title');
+    const title = (input?.value || '').trim();
+    dialog.titleValue = title;
+    if (!title) {
+      dialog.error = L('给页面起一个标题吧。', 'Enter a page title.');
+      renderDialog();
+      return;
+    }
+    dialog.busy = true;
+    dialog.error = '';
+    renderDialog();
+    try {
+      if (!state.api) state.api = new NotionAPI(state.config.token);
+      const page = await state.api.createPage({
+        parent: { type: 'page_id', page_id: state.config.parentPageId },
+        icon: { type: 'emoji', emoji: '📄' },
+        properties: {
+          title: { title: plainRichText(title).map((item) => ({ type: 'text', text: item.text })) }
+        }
+      });
+      closeDialog();
+      toast(L('页面已创建', 'Page created'), { type: 'success' });
+      openExternal(page.url || '');
+    } catch (error) {
+      dialog.busy = false;
+      dialog.error = error.message || L('创建页面失败', 'Failed to create page');
+      renderDialog();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Composer actions (including Paste / Drag-and-Drop Image Upload & Append Mode)
+  // ---------------------------------------------------------------------------
+
+  function clearComposerImage() {
+    if (state.composer.filePreviewUrl) {
+      try { URL.revokeObjectURL(state.composer.filePreviewUrl); } catch (_) {}
+    }
+    state.composer.file = null;
+    state.composer.filePreviewUrl = '';
+    if (ui.imageFileInput) ui.imageFileInput.value = '';
+  }
+
+  function attachComposerImage(file, options = {}) {
+    if (!file) return false;
+    if (!/^image\//.test(file.type || '')) {
+      toast(L('请选择图片文件', 'Choose an image file'), { type: 'error' });
+      return false;
+    }
+    if (file.size > 20 * 1024 * 1024) {
+      toast(L('图片不能超过 20 MB', 'Image must be under 20 MB'), { type: 'error' });
+      return false;
+    }
+    let normalizedFile = file;
+    if (!file.name || file.name === 'image.png' || file.name === 'blob') {
+      const ext = (file.type.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '') || 'png';
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      try {
+        normalizedFile = new File([file], `screenshot-${stamp}.${ext}`, { type: file.type });
+      } catch (_) {
+        normalizedFile = file;
+      }
+    }
+    clearComposerImage();
+    state.composer.file = normalizedFile;
+    try {
+      state.composer.filePreviewUrl = URL.createObjectURL(normalizedFile);
+    } catch (_) {
+      state.composer.filePreviewUrl = '';
+    }
+    state.composer.type = 'image';
+    renderComposer();
+    if (options.announce) {
+      toast(L(`已添加图片「${truncate(normalizedFile.name, 24)}」`, `Attached “${truncate(normalizedFile.name, 24)}”`), { type: 'success' });
+    }
+    return true;
+  }
+
+  function updateComposerInputState() {
+    if (!ui.composerInput) return;
+    const type = getType(state.composer.type);
+    const hasFile = type.id === 'image' && Boolean(state.composer.file);
+    const empty = !state.composer.text.trim() && !hasFile && type.input;
+    ui.composerSave.disabled = empty || state.composer.busy;
+    updateCharCount();
+  }
+
+  function setComposerType(typeId) {
+    const type = getType(typeId);
+    state.composer.type = type.id;
+    if (type.id !== 'image') clearComposerImage();
+    if (type.id !== 'code' && !state.composer.language) state.composer.language = 'plain text';
+    saveConfig({ lastUsedType: type.id });
+    renderComposer();
+    closeTypeSheet();
+    if (state.panelOpen) {
+      setTimeout(() => ui.composerInput?.focus({ preventScroll: true }), 80);
+    }
+  }
+
+  function setComposerContent(text, options = {}) {
+    state.composer.text = String(text || '');
+    if (options.type) state.composer.type = getType(options.type).id;
+    if (options.source !== undefined) state.composer.source = options.source;
+    if (options.tags !== undefined) state.composer.tags = String(options.tags || '');
+    renderComposer(true);
+    if (state.panelOpen) {
+      setTimeout(() => {
+        ui.composerInput.focus({ preventScroll: true });
+        const length = ui.composerInput.value.length;
+        ui.composerInput.setSelectionRange(length, length);
+      }, 100);
+    }
+  }
+
+  function autoGrow(element, min, max) {
+    if (!element) return;
+    element.style.height = 'auto';
+    const height = clamp(element.scrollHeight + 2, min, max);
+    element.style.height = `${height}px`;
+  }
+
+  async function saveComposer() {
+    const composer = state.composer;
+    if (composer.busy) return;
+    const type = getType(composer.type);
+    if (type.input && !composer.text.trim() && !(type.id === 'image' && composer.file)) {
+      ui.composerInput.focus();
+      return;
+    }
+    const appendTarget = composer.appendMode ? findAppendTarget(composer.source?.url || location.href) : null;
+    const tags = parseTags(composer.tags);
+    composer.busy = true;
+    renderComposer();
+    try {
+      const record = appendTarget
+        ? await appendToRecord(appendTarget, type.id, composer.text, {
+            language: composer.language,
+            checked: composer.checked,
+            file: composer.file,
+            tags
+          })
+        : await createRecord(type.id, composer.text, composer.source, {
+            language: composer.language,
+            checked: composer.checked,
+            file: composer.file,
+            tags
+          });
+      const pendingReminderAt = composer.reminderAt;
+      composer.text = '';
+      composer.tags = '';
+      composer.source = null;
+      composer.checked = false;
+      composer.reminderAt = 0;
+      composer.reminderLabel = '';
+      clearComposerImage();
+      composer.busy = false;
+      clearComposerDraft();
+      renderComposer(true);
+      updateComposerInputState();
+      if (pendingReminderAt && pendingReminderAt > Date.now() && typeof scheduleCFReminderForRecord === 'function') {
+        scheduleCFReminderForRecord(record, pendingReminderAt).catch((err) => {
+          toast(err.message || L('创建云端定时提醒失败', 'Failed to schedule reminder'), { type: 'error' });
+        });
+      }
+      if (state.panelOpen) setTimeout(() => ui.composerInput.focus(), 100);
+      toast(
+        appendTarget
+          ? L(`已追加到「${truncate(record.title || '速记', 24)}」`, `Appended to “${truncate(record.title || 'note', 24)}”`)
+          : L(`已存入「${truncate(record.title || '速记', 24)}」`, `Saved “${truncate(record.title || 'note', 24)}”`),
+        {
+          type: 'success',
+          actionLabel: L('查看记录', 'View notes'),
+          onAction: () => switchTab('records')
+        }
+      );
+    } catch (error) {
+      composer.busy = false;
+      if (queueableError(error) && state.config.databaseId && composer.text.trim() && !composer.file) {
+        enqueueRecord({
+          databaseId: state.config.databaseId,
+          mode: appendTarget ? 'append' : 'create',
+          targetRecordId: appendTarget?.id || '',
+          typeId: type.id,
+          text: composer.text,
+          source: composer.source,
+          options: { language: composer.language, checked: composer.checked, tags }
+        }, error);
+        composer.text = '';
+        composer.tags = '';
+        composer.source = null;
+        composer.checked = false;
+        clearComposerDraft();
+        renderComposer(true);
+        toast(L('网络异常，已加入待发送队列', 'Network issue. Added to the send queue.'), {
+          type: 'success',
+          actionLabel: L('查看队列', 'View queue'),
+          onAction: () => openSettings()
+        });
+        return;
+      }
+      renderComposer();
+      toast(error.message || L('保存到 Notion 失败', 'Failed to save to Notion'), { type: 'error' });
+    }
+  }
+
+  async function saveMini() {
+    const mini = state.mini;
+    if (mini.busy) return;
+    const type = getType(mini.type);
+    if (type.input && !mini.text.trim()) {
+      ui.miniTextarea.focus();
+      return;
+    }
+    const appendTarget = mini.appendMode ? findAppendTarget(mini.source?.url || location.href) : null;
+    const tags = parseTags(mini.tags);
+    mini.busy = true;
+    mini.error = '';
+    ui.miniError.hidden = true;
+    updateMiniUi();
+    try {
+      const record = appendTarget
+        ? await appendToRecord(appendTarget, type.id, mini.text, { language: 'plain text', tags })
+        : await createRecord(type.id, mini.text, mini.source, { language: 'plain text', tags });
+      if (typeof recordWebHighlightFromSelection === 'function') {
+        recordWebHighlightFromSelection({
+          exactText: state.selection?.text || mini.text,
+          note: mini.text,
+          recordId: record.id
+        });
+      }
+      mini.busy = false;
+      mini.text = '';
+      mini.tags = '';
+      closeMini();
+      toast(
+        appendTarget
+          ? L(`已追加到「${truncate(record.title || '速记', 24)}」`, `Appended to “${truncate(record.title || 'note', 24)}”`)
+          : L(`已存入「${truncate(record.title || '速记', 24)}」`, `Saved “${truncate(record.title || 'note', 24)}”`),
+        {
+          type: 'success',
+          actionLabel: L('查看', 'View'),
+          onAction: () => {
+            openPanel('records');
+          }
+        }
+      );
+    } catch (error) {
+      mini.busy = false;
+      if (queueableError(error) && state.config.databaseId && mini.text.trim()) {
+        enqueueRecord({
+          databaseId: state.config.databaseId,
+          mode: appendTarget ? 'append' : 'create',
+          targetRecordId: appendTarget?.id || '',
+          typeId: type.id,
+          text: mini.text,
+          source: mini.source,
+          options: { language: 'plain text', tags }
+        }, error);
+        mini.text = '';
+        mini.tags = '';
+        mini.error = '';
+        closeMini();
+        toast(L('网络异常，已加入待发送队列', 'Network issue. Added to the send queue.'), {
+          type: 'success',
+          actionLabel: L('查看队列', 'View queue'),
+          onAction: () => openSettings()
+        });
+        return;
+      }
+      mini.error = error.message || L('保存失败', 'Save failed');
+      ui.miniError.textContent = mini.error;
+      ui.miniError.hidden = false;
+      updateMiniUi();
+    }
+  }
+
+  function openMiniMoreTypes() {
+    const payload = {
+      text: state.mini.text,
+      tags: state.mini.tags,
+      source: state.mini.source,
+      type: state.mini.type,
+      appendMode: state.mini.appendMode
+    };
+    closeMini();
+    hideSelectionPill();
+    openPanel('capture');
+    state.composer.appendMode = Boolean(payload.appendMode);
+    setComposerContent(payload.text, { type: payload.type, source: payload.source, tags: payload.tags });
+    setTimeout(() => openTypeSheet('composer'), 360);
+  }
+
+  function attachCurrentSource() {
+    if (state.composer.source) {
+      state.composer.source = null;
+    } else {
+      state.composer.source = currentPageSource();
+    }
+    renderComposer();
+    if (state.panelOpen) ui.composerInput.focus();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Central action dispatch
+  // ---------------------------------------------------------------------------
+
+  function handleAction(action, element) {
+    if (!action) return;
+
+    switch (action) {
+      case 'close-panel':
+        closePanel();
+        break;
+      case 'open-settings':
+        openSettings();
+        break;
+      case 'open-blocklist-settings':
+        state.settingsPage = 'blocklist';
+        renderBlocklistSettings();
+        openSubView('settings');
+        break;
+      case 'open-template-settings':
+        state.settingsPage = 'templates';
+        renderTemplateSettings();
+        openSubView('settings');
+        break;
+      case 'open-save-target-settings':
+        state.settingsPage = 'targets';
+        renderSaveTargetSettings();
+        openSubView('settings');
+        break;
+      case 'settings-page-back':
+        state.settingsPage = '';
+        renderSettings();
+        break;
+      case 'upgrade-schema':
+        upgradeDatabaseSchema();
+        break;
+      case 'open-ai-chat':
+        openAIChat();
+        break;
+      case 'translate-selection':
+        if (!state.selection?.text) break;
+        if (state.selectionTranslate.active) closeSelectionTranslation();
+        else startSelectionTranslation();
+        break;
+      case 'inline-translate-close':
+        closeSelectionTranslation();
+        break;
+      case 'inline-translate-retry':
+        startSelectionTranslation();
+        break;
+      case 'inline-translate-copy':
+        copyAIOutput(state.selectionTranslate.text, '译文已复制');
+        break;
+      case 'inline-translate-panel': {
+        const selection = state.selection;
+        if (!selection?.text) break;
+        const seeded = {
+          target: state.selectionTranslate.target,
+          text: state.selectionTranslate.text,
+          error: state.selectionTranslate.error
+        };
+        hideSelectionPill();
+        openAIWorkspace('translate', selection, { translation: seeded });
+        break;
+      }
+      case 'inline-translate-settings':
+        hideSelectionPill();
+        openAISettings('settings');
+        break;
+      case 'ask-selection':
+        if (state.selection?.text) {
+          hideSelectionPill();
+          openAIWorkspace('ask', state.selection);
+        }
+        break;
+      case 'open-ai-settings':
+        openAISettings(element.dataset.from === 'settings' ? 'settings' : 'chat');
+        break;
+      case 'open-ai-model':
+        openAIModelForm(element.dataset.kind);
+        break;
+      case 'ai-back':
+        backFromAI();
+        break;
+      case 'ai-mode':
+        setAIMode(element.dataset.mode);
+        break;
+      case 'ai-target':
+        setAITarget(element.dataset.target);
+        break;
+      case 'ai-translate':
+        runTranslation();
+        break;
+      case 'ai-send':
+        aiSendQuestion();
+        break;
+      case 'ai-stop':
+        stopAIRequest();
+        break;
+      case 'ai-prompt':
+        aiSendQuestion(element.dataset.prompt);
+        break;
+      case 'ai-retry':
+        aiRunAnswer();
+        break;
+      case 'ai-copy-context':
+        copyAIOutput(state.ai.context?.text || '', '原文已复制');
+        break;
+      case 'ai-clear-context':
+        state.ai.context = null;
+        renderAIView();
+        break;
+      case 'ai-copy-translation':
+        copyAIOutput(state.ai.translation.text, '译文已复制');
+        break;
+      case 'ai-save-translation':
+        saveAIToNotion(state.ai.translation.text);
+        break;
+      case 'ai-copy-message': {
+        const index = Number(element.dataset.index);
+        const message = state.ai.messages[index];
+        if (message?.role === 'assistant') copyAIOutput(message.content, '回答已复制');
+        break;
+      }
+      case 'ai-save-message': {
+        const index = Number(element.dataset.index);
+        const message = state.ai.messages[index];
+        if (message?.role === 'assistant') saveAIToNotion(message.content);
+        break;
+      }
+      case 'ai-toggle-key':
+        state.ai.keyVisible = !state.ai.keyVisible;
+        renderAIModelForm({ preserveScroll: true });
+        break;
+      case 'ai-toggle-youdao-secret':
+        state.ai.youdaoSecretVisible = !state.ai.youdaoSecretVisible;
+        renderAIModelForm({ preserveScroll: true });
+        break;
+      case 'ai-priority': {
+        const priority = element.dataset.priority === 'youdao' ? 'youdao' : 'model';
+        if (!state.ai.draft || state.ai.configKind !== 'translate') break;
+        state.ai.draft.priority = priority;
+        state.ai.testResults = [];
+        state.ai.formError = '';
+        element.closest('.ai-segment')?.querySelectorAll('button').forEach((button) => {
+          const active = button === element;
+          button.classList.toggle('active', active);
+          button.setAttribute('aria-pressed', String(active));
+        });
+        element.closest('.ai-form')?.querySelectorAll('.ai-test-result').forEach((node) => node.remove());
+        break;
+      }
+      case 'ai-test':
+        testAIModelConfig();
+        break;
+      case 'ai-save-model':
+        saveAIModel();
+        break;
+      case 'open-database': {
+        if (!state.config.databaseId) {
+          openSetup(1);
+          break;
+        }
+        const url = state.config.databaseUrl || `https://www.notion.so/${state.config.databaseId.replace(/-/g, '')}`;
+        openExternal(url);
+        break;
+      }
+      case 'new-page':
+        openNewPageDialog();
+        break;
+      case 'add-template': {
+        const name = ui.subview?.querySelector('.template-name')?.value || '';
+        const text = ui.subview?.querySelector('.template-text')?.value || '';
+        addTemplate(name, text);
+        break;
+      }
+      case 'remove-template':
+        removeTemplate(element.dataset.id || '');
+        break;
+      case 'switch-target':
+        switchSaveTarget(element.dataset.id || '');
+        break;
+      case 'remove-target':
+        removeSaveTarget(element.dataset.id || '');
+        break;
+      case 'add-save-target': {
+        const input = ui.subview?.querySelector('.save-target-input');
+        addSaveTarget(input?.value || '');
+        break;
+      }
+      case 'add-current-domain':
+        addBlockedDomain(location.hostname);
+        break;
+      case 'pick-image-file':
+        ui.imageFileInput?.click();
+        break;
+      case 'clear-image-file':
+        clearComposerImage();
+        renderComposer();
+        break;
+      case 'toggle-composer-append':
+        state.composer.appendMode = !state.composer.appendMode;
+        state.appendPreference = state.composer.appendMode;
+        renderComposer();
+        break;
+      case 'toggle-mini-append':
+        state.mini.appendMode = !state.mini.appendMode;
+        state.appendPreference = state.mini.appendMode;
+        updateMiniUi();
+        break;
+      case 'edit-ai':
+        runEditAI(element.dataset.mode || 'summarize');
+        break;
+      case 'toggle-edit-favorite':
+        if (state.edit) {
+          state.edit.favorite = !state.edit.favorite;
+          setRecordMeta(state.edit.record.id, { favorite: state.edit.favorite, tags: parseTags(state.edit.tags) });
+          syncRecordMetaToNotion(state.edit.record.id, { favorite: state.edit.favorite }).catch(() => {});
+          renderEdit();
+        }
+        break;
+      case 'capture-shortcut':
+        state.shortcutCapture = element.dataset.shortcut === 'save' ? 'save' : 'panel';
+        renderSettingsKeepScroll();
+        toast(L('请按下新的快捷键，Esc 取消', 'Press the new shortcut. Esc cancels.'), { type: 'success' });
+        break;
+      case 'export-config':
+        exportConfigFile();
+        break;
+      case 'import-config':
+        ui.subview?.querySelector('.config-import-file')?.click();
+        break;
+      case 'toggle-desktop-notifications':
+        toggleDesktopNotifications();
+        break;
+      case 'toggle-streaming':
+        saveConfig({ streaming: state.config.streaming === false });
+        renderSettingsKeepScroll();
+        break;
+      case 'toggle-rich-selection':
+        saveConfig({ richSelection: state.config.richSelection === false });
+        renderSettingsKeepScroll();
+        break;
+      case 'flush-queue':
+        flushQueue().catch((error) => toast(error.message || L('发送失败', 'Send failed'), { type: 'error' }));
+        break;
+      case 'add-blocked-domain': {
+        const input = ui.subview?.querySelector('.blocklist-input');
+        addBlockedDomain(input?.value || '');
+        break;
+      }
+      case 'remove-blocked-domain':
+        removeBlockedDomain(element.dataset.domain || '');
+        break;
+      case 'export-blocklist':
+        exportBlocklist();
+        break;
+      case 'import-blocklist':
+        ui.subview?.querySelector('.blocklist-import-file')?.click();
+        break;
+      case 'open-token-update':
+        openTokenUpdateDialog();
+        break;
+      case 'update-token':
+        updateToken();
+        break;
+      case 'open-setup':
+        state.setup.token = state.config.token || state.setup.token;
+        openSetup(state.config.token ? 2 : 1);
+        break;
+      case 'close-setup':
+        closeSetup();
+        break;
+      case 'setup-next':
+        state.setup.step = 2;
+        state.setup.error = '';
+        renderSetup();
+        break;
+      case 'setup-back':
+        state.setup.step = Math.max(1, state.setup.step - 1);
+        state.setup.error = '';
+        renderSetup();
+        break;
+      case 'toggle-token':
+        state.setup.tokenVisible = !state.setup.tokenVisible;
+        renderSetup();
+        break;
+      case 'verify-token':
+        verifySetupToken();
+        break;
+      case 'setup-refresh-pages':
+        loadSetupPages();
+        break;
+      case 'use-custom-page':
+        useCustomSetupPage();
+        break;
+      case 'complete-setup':
+        completeSetup();
+        break;
+      case 'finish-setup':
+        finishSetup();
+        break;
+      case 'close-subview':
+        closeSubView();
+        break;
+      case 'reconnect':
+        showDialog({
+          type: 'confirm',
+          title: '更换速记库？',
+          copy: '不会删除现有速记。你可以重新选择存放页面，并创建新的速记库。',
+          confirmLabel: '继续',
+          danger: false,
+          onConfirm: () => {
+            state.setup.token = state.config.token || state.setup.token;
+            state.setup.databaseName = state.config.databaseTitle || '速记收件箱';
+            openSetup(2);
+          }
+        });
+        break;
+      case 'open-type-sheet':
+        openTypeSheet(element.dataset.context || 'composer');
+        break;
+      case 'close-type-sheet':
+        closeTypeSheet();
+        break;
+      case 'select-type':
+        if (state.typeContext === 'edit' && state.edit) {
+          state.edit.typeId = getType(element.dataset.type).id;
+          if (state.edit.typeId === 'code' && !state.edit.language) state.edit.language = 'plain text';
+          closeTypeSheet();
+          renderEdit();
+        } else {
+          setComposerType(element.dataset.type);
+        }
+        break;
+      case 'select-composer-type':
+        setComposerType(element.dataset.type);
+        break;
+      case 'select-mini-type':
+        state.mini.type = getType(element.dataset.type).id;
+        updateMiniUi();
+        break;
+      case 'mini-more-types':
+        openMiniMoreTypes();
+        break;
+      case 'open-mini':
+        openMini();
+        break;
+      case 'close-mini':
+        closeMini();
+        break;
+      case 'save-composer':
+        saveComposer();
+        break;
+      case 'save-mini':
+        saveMini();
+        break;
+      case 'attach-source':
+        attachCurrentSource();
+        break;
+      case 'clear-source':
+        state.composer.source = null;
+        renderComposer();
+        break;
+      case 'clear-edit-source':
+        if (state.edit) {
+          state.edit.sourceTitle = '';
+          state.edit.sourceUrl = '';
+          renderEdit();
+        }
+        break;
+      case 'save-edit':
+        saveEdit();
+        break;
+      case 'delete-current-record':
+        if (state.edit) requestDeleteRecord(state.edit.record);
+        break;
+      case 'open-record-url':
+        openExternal(element.dataset.url);
+        break;
+      case 'preview-edit-image':
+        if (state.edit?.mediaUrls?.length) {
+          openLightbox(state.edit.mediaUrls, Number(element.dataset.index) || 0, state.edit.record?.title || '');
+        }
+        break;
+      case 'close-lightbox':
+        closeLightbox();
+        break;
+      case 'lightbox-prev':
+        stepLightbox(-1);
+        break;
+      case 'lightbox-next':
+        stepLightbox(1);
+        break;
+      case 'lightbox-open-original':
+        openExternal(element.dataset.url);
+        break;
+      case 'toggle-selection-popup':
+        saveConfig({ selectionPopup: !state.config.selectionPopup });
+        renderSettings();
+        break;
+      case 'toggle-auto-hide':
+        saveConfig({ autoHidePanel: !state.config.autoHidePanel });
+        renderSettings();
+        break;
+      case 'toggle-orb':
+        saveConfig({ showOrb: !state.config.showOrb });
+        updateOrbVisibility();
+        renderSettings();
+        break;
+      case 'refresh-records':
+        refreshRecords({ silent: false });
+        break;
+      case 'retry-records':
+        state.recordsError = '';
+        ensureReady({ refresh: true }).catch(() => {});
+        break;
+      case 'load-more':
+        loadMoreRecords();
+        break;
+      case 'toggle-bulk':
+        state.bulkMode = !state.bulkMode;
+        state.bulkSelected = [];
+        renderRecords();
+        break;
+      case 'bulk-cancel':
+        state.bulkMode = false;
+        state.bulkSelected = [];
+        renderRecords();
+        break;
+      case 'bulk-delete':
+        bulkDeleteSelected();
+        break;
+      case 'clear-search':
+        state.search = '';
+        state.serverSearchSeq += 1;
+        state.serverResults = null;
+        state.serverSearching = false;
+        ui.recordsSearch.value = '';
+        ui.searchClear.classList.remove('on');
+        renderRecords();
+        break;
+      case 'clear-filters':
+        state.search = '';
+        state.filter = 'all';
+        ui.recordsSearch.value = '';
+        ui.searchClear.classList.remove('on');
+        renderRecords();
+        break;
+      case 'goto-records':
+        switchTab('records');
+        break;
+      case 'goto-capture':
+        switchTab('capture');
+        setTimeout(() => ui.composerInput?.focus(), 100);
+        break;
+      case 'close-dialog':
+        closeDialog();
+        break;
+      case 'confirm-dialog': {
+        const dialog = state.dialog;
+        if (!dialog) break;
+        const callback = dialog.onConfirm;
+        closeDialog();
+        if (callback) {
+          Promise.resolve()
+            .then(callback)
+            .catch((error) => toast(error.message || L('操作失败', 'Operation failed'), { type: 'error' }));
+        }
+        break;
+      }
+      case 'create-page':
+        createNewPage();
+        break;
+      case 'open-mini-more':
+        openMiniMoreTypes();
+        break;
+      // [#1] CF Free Workers AI Preset
+      case 'apply-cf-ai-preset':
+        applyCFWorkersAIPreset();
+        break;
+      // [#12] Ask My Notion Notes & Citation Jump
+      case 'toggle-ask-notes': {
+        const activeAskInput = ui.subview?.querySelector('.ai-ask-input');
+        if (activeAskInput) state.ai.question = activeAskInput.value;
+        saveConfig({ askWithNotes: !state.config.askWithNotes });
+        renderAIView();
+        break;
+      }
+      case 'open-cited-note': {
+        const rec = findRecordById(element.dataset.id || '');
+        if (rec) {
+          if (!state.panelOpen) openPanel('records');
+          openEdit(rec);
+        }
+        break;
+      }
+      // [#3, #4, #5, #6, #8, #9] Cloudflare Companion Actions
+      case 'open-cf-page':
+        openCFSettingsPage(element.dataset.page || 'cf-core');
+        break;
+      case 'open-temp-mail':
+        openTempMailView();
+        break;
+      case 'upload-r2-copy-md':
+        uploadComposerImageToR2AndCopyMd();
+        break;
+      case 'toggle-cf-r2': {
+        const nextR2 = !state.config.cf?.r2Enabled;
+        const workerUrl = String(ui.subview?.querySelector('.cf-worker-url')?.value ?? state.config.cf?.workerUrl ?? '').trim();
+        const workerToken = String(ui.subview?.querySelector('.cf-worker-token')?.value ?? state.config.cf?.workerToken ?? '').trim();
+        const r2PublicBase = String(ui.subview?.querySelector('.cf-r2-base')?.value ?? state.config.cf?.r2PublicBase ?? '').trim();
+        saveConfig({ cf: Object.assign({}, state.config.cf, { r2Enabled: nextR2, workerUrl, workerToken, r2PublicBase }) });
+        refreshSettingsView();
+        break;
+      }
+      case 'save-cf-core': {
+        const workerUrl = String(ui.subview?.querySelector('.cf-worker-url')?.value || '').trim();
+        const workerToken = String(ui.subview?.querySelector('.cf-worker-token')?.value || '').trim();
+        const r2PublicBase = String(ui.subview?.querySelector('.cf-r2-base')?.value || '').trim();
+        saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2PublicBase }) });
+        renderComposer();
+        refreshSettingsView();
+        toast(L('Cloudflare Worker 配置已保存', 'Cloudflare Worker config saved'), { type: 'success' });
+        break;
+      }
+      case 'test-cf-worker': {
+        const workerUrl = String(ui.subview?.querySelector('.cf-worker-url')?.value || state.config.cf?.workerUrl || '').trim();
+        const workerToken = String(ui.subview?.querySelector('.cf-worker-token')?.value || state.config.cf?.workerToken || '').trim();
+        state.cfRuntime.testingWorker = true;
+        state.cfRuntime.workerStatus = '';
+        refreshSettingsView();
+        cfWorkerRequest('GET', '/api/ping', undefined, { workerUrl, workerToken })
+          .then((res) => {
+            const caps = res.capabilities || {};
+            state.cfRuntime.workerStatus = `连接成功 · KV:${caps.kv ? '已绑定' : '未绑定'} · R2:${caps.r2 ? '已绑定' : '未绑定'} · AI:${caps.ai ? '已绑定' : '未绑定'}`;
+            toast(L('Cloudflare Worker 连接正常', 'CF Worker connected!'), { type: 'success' });
+          })
+          .catch((err) => {
+            state.cfRuntime.workerStatus = `连接失败：${err.message}`;
+            toast(err.message, { type: 'error' });
+          })
+          .finally(() => {
+            state.cfRuntime.testingWorker = false;
+            refreshSettingsView();
+          });
+        break;
+      }
+      case 'cf-mail-generate':
+        generateTempEmail();
+        break;
+      case 'cf-mail-fill':
+        fillTempMailIntoPage();
+        break;
+      case 'cf-mail-refresh':
+        refreshTempMailInbox({ silent: false });
+        break;
+      case 'cf-mail-clear':
+        clearTempMailInbox();
+        break;
+      case 'cf-mail-copy-addr':
+        if (state.config.cf?.mailActiveAddress) {
+          copyText(state.config.cf.mailActiveAddress);
+          toast(L('邮箱地址已复制', 'Email address copied'), { type: 'success' });
+        }
+        break;
+      case 'cf-mail-copy-code':
+        if (element.dataset.code) {
+          copyText(element.dataset.code);
+          toast(L(`验证码 ${element.dataset.code} 已复制`, 'OTP code copied'), { type: 'success' });
+        }
+        break;
+      case 'cf-mail-save-notion':
+        saveMailMessageToNotion(element.dataset.id || '');
+        break;
+      case 'toggle-cf-mail-poll': {
+        const nextPoll = state.config.cf?.mailAutoPoll === false;
+        saveConfig({ cf: Object.assign({}, state.config.cf, { mailAutoPoll: nextPoll }) });
+        startTempMailAutoPoll();
+        refreshSettingsView();
+        break;
+      }
+      case 'open-reminder-dialog':
+        openReminderDialog('composer');
+        break;
+      case 'open-edit-reminder':
+        openReminderDialog('edit');
+        break;
+      case 'pick-reminder-preset': {
+        const ctx = element.dataset.context || 'composer';
+        const { ts, label } = computePresetReminder(element.dataset.preset || '30m');
+        closeDialog();
+        if (!ts) break;
+        if (ctx === 'edit' && state.edit?.record) {
+          scheduleCFReminderForRecord(state.edit.record, ts)
+            .then(() => toast(L(`已设定提醒：${label}`, `Reminder scheduled: ${label}`), { type: 'success' }))
+            .catch((err) => toast(err.message, { type: 'error' }));
+        } else {
+          state.composer.reminderAt = ts;
+          state.composer.reminderLabel = label;
+          renderComposer();
+          toast(L(`将在保存后推送提醒（${label}）`, `Reminder set: ${label}`), { type: 'success' });
+        }
+        break;
+      }
+      case 'clear-composer-reminder':
+        state.composer.reminderAt = 0;
+        state.composer.reminderLabel = '';
+        closeDialog();
+        renderComposer();
+        break;
+      case 'toggle-cf-digest': {
+        const draftPatch = collectCFCronFormPatch() || state.config.cf;
+        const nextEnabled = !draftPatch.digestEnabled;
+        const updatedCf = Object.assign({}, draftPatch, { digestEnabled: nextEnabled });
+        saveConfig({ cf: updatedCf });
+        refreshSettingsView();
+        if (cfWorkerReady()) {
+          syncDigestConfigToWorker(updatedCf, { silent: true })
+            .then(() => toast(nextEnabled ? L('已开启每日知识日报自动推送', 'Daily digest enabled') : L('已关闭每日知识日报推送', 'Daily digest disabled'), { type: 'success' }))
+            .catch((err) => toast(err.message, { type: 'error' }));
+        }
+        break;
+      }
+      case 'toggle-cf-ch': {
+        const chKey = element.dataset.ch;
+        if (!chKey) break;
+        const draftPatch = collectCFCronFormPatch() || state.config.cf;
+        draftPatch.notifyChannels = Object.assign({}, draftPatch.notifyChannels, {
+          [chKey]: !draftPatch.notifyChannels?.[chKey]
+        });
+        saveConfig({ cf: draftPatch });
+        refreshSettingsView();
+        break;
+      }
+      case 'save-cf-cron': {
+        const draftPatch = collectCFCronFormPatch();
+        if (draftPatch) saveConfig({ cf: draftPatch });
+        refreshSettingsView();
+        syncDigestConfigToWorker(draftPatch)
+          .then((ok) => {
+            if (ok) toast(L('提醒与日报配置已同步至 Cloudflare 云端', 'Synced reminder & digest settings to CF'), { type: 'success' });
+          })
+          .catch((err) => toast(err.message, { type: 'error' }));
+        break;
+      }
+      case 'test-cf-notify': {
+        const draftPatch = collectCFCronFormPatch();
+        if (draftPatch) saveConfig({ cf: draftPatch });
+        cfWorkerRequest('POST', '/api/notify/test', { channels: (draftPatch || state.config.cf)?.notifyChannels || {} })
+          .then((res) => toast(L(`测试推送已发出：${(res.sent || []).join(', ')}`, 'Test notification sent!'), { type: 'success' }))
+          .catch((err) => toast(err.message, { type: 'error' }));
+        break;
+      }
+      case 'cf-digest-run-now': {
+        const draftPatch = collectCFCronFormPatch();
+        if (draftPatch) saveConfig({ cf: draftPatch });
+        triggerDigestRunNow();
+        break;
+      }
+      case 'cf-sync-push':
+        pushEncryptedConfigToCloud();
+        break;
+      case 'cf-sync-pull':
+        pullEncryptedConfigFromCloud();
+        break;
+      case 'open-share-dialog':
+        if (state.edit?.record) openShareRecordDialog(state.edit.record);
+        break;
+      // [#13, #16, #18, #20, #22] Reading, Grabber, Linux.do & Forwarders
+      case 'toggle-memory-drawer':
+        state.memoryDrawerOpen = !state.memoryDrawerOpen;
+        refreshPageContextBanners();
+        break;
+      case 'toggle-memory-wakeup':
+        saveConfig({ memoryWakeup: state.config.memoryWakeup === false });
+        refreshSettingsView();
+        break;
+      case 'toggle-image-grab':
+        saveConfig({ imageHoverGrab: state.config.imageHoverGrab === false });
+        if (state.config.imageHoverGrab === false) hideImgGrabPill();
+        refreshSettingsView();
+        break;
+      case 'toggle-web-highlight':
+        saveConfig({ webHighlight: state.config.webHighlight === false });
+        if (state.config.webHighlight !== false) restorePageHighlights();
+        refreshSettingsView();
+        break;
+      case 'set-mini-hl': {
+        const col = element.dataset.color || 'yellow';
+        if (col === 'off') {
+          state.mini.highlightOnSave = false;
+        } else {
+          state.mini.highlightOnSave = true;
+          state.mini.highlightColor = col;
+          saveConfig({ highlightColor: col });
+        }
+        updateMiniUi();
+        break;
+      }
+      case 'remove-web-hl':
+        removeWebHighlightById(element.dataset.id || '');
+        break;
+      case 'save-reading-bookmark':
+        saveReadingProgressBookmark();
+        break;
+      case 'jump-reading-bookmark':
+        jumpToReadingBookmark();
+        break;
+      case 'clear-reading-bookmark':
+        clearReadingBookmark();
+        break;
+      case 'linuxdo-save-op':
+        archiveLinuxDoTopic('op');
+        break;
+      case 'linuxdo-save-full':
+        archiveLinuxDoTopic('full');
+        break;
+      case 'grab-img-notion':
+        if (hoveredPageImg) grabWebImage(hoveredPageImg, 'notion');
+        break;
+      case 'grab-img-r2':
+        if (hoveredPageImg) grabWebImage(hoveredPageImg, 'r2');
+        break;
+      case 'toggle-fwd-switch': {
+        const k = element.dataset.key;
+        if (!k) break;
+        const nextFwd = collectForwardersFormPatch();
+        nextFwd[k] = !nextFwd[k];
+        saveConfig({ forwarders: nextFwd });
+        refreshSettingsView();
+        break;
+      }
+      case 'save-forwarders': {
+        const nextFwd = collectForwardersFormPatch();
+        saveConfig({ forwarders: nextFwd });
+        refreshSettingsView();
+        toast(L('联动转发配置已保存', 'Forwarder settings saved'), { type: 'success' });
+        break;
+      }
+      case 'test-forwarder': {
+        const ch = element.dataset.channel || '';
+        const nextFwd = collectForwardersFormPatch();
+        saveConfig({ forwarders: nextFwd });
+        const sample = {
+          title: 'Notion 速记转发测试',
+          content: '这是一条来自「Notion 速记 · Quick Capture」的多端联动连通测试消息。',
+          sourceUrl: location.href,
+          tags: ['测试']
+        };
+        dispatchForwardersForRecord(sample, { onlyChannel: ch, overrideFwd: nextFwd })
+          .then((res) => {
+            if (res.errList.length) toast(res.errList[0], { type: 'error' });
+            else toast(L(`${res.okList.join(', ')} 测试发送成功！`, 'Test forwarded!'), { type: 'success' });
+          })
+          .catch((err) => toast(err.message, { type: 'error' }));
+        break;
+      }
+      case 'forward-current-record':
+        if (state.edit?.record) {
+          const recToFwd = Object.assign({}, state.edit.record, {
+            content: state.edit.text,
+            tags: parseTags(state.edit.tags)
+          });
+          dispatchForwardersForRecord(recToFwd)
+            .then((res) => {
+              if (res.okList.length) {
+                toast(L(`已转发至：${res.okList.join(' / ')}`, `Forwarded to ${res.okList.join(', ')}`), { type: 'success' });
+              }
+              if (res.errList.length) {
+                toast(res.errList[0], { type: 'error' });
+              }
+            })
+            .catch((err) => toast(err.message, { type: 'error' }));
+        }
+        break;
+      case 'inline-translate-anki':
+        if (state.selectionTranslate.source && state.selectionTranslate.text) {
+          sendToAnkiConnect(
+            state.selectionTranslate.source,
+            `${state.selectionTranslate.text}\n\n来源：${location.href}`,
+            ['划词翻译']
+          )
+            .then(() => toast(L('已制卡并添加到桌面 Anki！', 'Card added to Anki!'), { type: 'success' }))
+            .catch((err) => toast(err.message, { type: 'error' }));
+        }
+        break;
+      case 'ai-translate-anki':
+        if (state.ai.source && state.ai.translation.text) {
+          sendToAnkiConnect(
+            state.ai.source,
+            `${state.ai.translation.text}\n\n来源：${location.href}`,
+            ['AI翻译']
+          )
+            .then(() => toast(L('已制卡并添加到桌面 Anki！', 'Card added to Anki!'), { type: 'success' }))
+            .catch((err) => toast(err.message, { type: 'error' }));
+        }
+        break;
+      default:
+        break;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Event wiring
+  // ---------------------------------------------------------------------------
+
+  function bindEvents() {
+    ui.root.addEventListener('click', (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target) return;
+
+      const actionElement = target.closest('[data-action]');
+      if (actionElement) {
+        event.preventDefault();
+        event.stopPropagation();
+        handleAction(actionElement.dataset.action, actionElement, event);
+        return;
+      }
+
+      const recordAction = target.closest('[data-record-action]');
+      if (recordAction) {
+        event.preventDefault();
+        event.stopPropagation();
+        const recordElement = recordAction.closest('[data-record-id]');
+        const record = recordElement ? findRecordById(recordElement.dataset.recordId) : null;
+        if (!record) return;
+        const kind = recordAction.dataset.recordAction;
+        if (kind === 'open') {
+          openExternal(record.url);
+        } else if (kind === 'edit') {
+          openEdit(record);
+        } else if (kind === 'delete') {
+          requestDeleteRecord(record);
+        } else if (kind === 'toggle-todo') {
+          toggleRecordTodo(record);
+        } else if (kind === 'preview-image') {
+          const cached = cachedRecordImages(record);
+          if (cached.length) {
+            openLightbox(cached, 0, record.title || '');
+          } else {
+            resolveRecordImages(record.id).then((urls) => {
+              if (urls.length) openLightbox(urls, 0, record.title || '');
+              else openEdit(record);
+            }).catch(() => openEdit(record));
+          }
+        } else if (kind === 'favorite') {
+          const nextFav = !recordFavoriteOf(record);
+          setRecordMeta(record.id, { favorite: nextFav });
+          state.records = state.records.map((item) => item.id === record.id ? Object.assign({}, item, { favorite: nextFav }) : item);
+          if (Array.isArray(state.serverResults)) {
+            state.serverResults = state.serverResults.map((item) => item.id === record.id ? Object.assign({}, item, { favorite: nextFav }) : item);
+          }
+          renderRecords();
+          syncRecordMetaToNotion(record.id, { favorite: nextFav }).catch(() => {});
+          toast(nextFav ? L('已收藏', 'Added to favorites') : L('已取消收藏', 'Removed from favorites'), { type: 'success' });
+        }
+        return;
+      }
+
+      // Allow clicking checkbox inside bulk mode without triggering openEdit
+      if (target.closest('.record-select')) {
+        return;
+      }
+
+      const recordElement = target.closest('.record');
+      if (recordElement) {
+        const record = findRecordById(recordElement.dataset.recordId);
+        if (record) {
+          if (state.bulkMode) {
+            toggleBulkRecord(record.id);
+            return;
+          }
+          openEdit(record);
+        }
+        return;
+      }
+
+      const pageOption = target.closest('.page-option');
+      if (pageOption) {
+        const page = state.setup.pages.find((item) => item.id === pageOption.dataset.pageId);
+        if (page) {
+          state.setup.selectedPage = page;
+          state.setup.selectedPageTitle = titleOfPage(page) || 'Notion 页面';
+          state.setup.error = '';
+          renderSetup();
+        }
+        return;
+      }
+
+      const tab = target.closest('[data-tab]');
+      if (tab) {
+        switchTab(tab.dataset.tab);
+        return;
+      }
+
+      const filter = target.closest('[data-filter]');
+      if (filter) {
+        state.filter = filter.dataset.filter;
+        renderRecords();
+        return;
+      }
+
+      const languageChoice = target.closest('[data-language-choice]');
+      if (languageChoice) {
+        setLanguage(languageChoice.dataset.languageChoice);
+        return;
+      }
+
+      const blockModeChoice = target.closest('[data-block-mode]');
+      if (blockModeChoice) {
+        setBlockMode(blockModeChoice.dataset.blockMode);
+        return;
+      }
+
+      const themeChoice = target.closest('[data-theme-choice]');
+      if (themeChoice) {
+        saveConfig({ theme: themeChoice.dataset.themeChoice });
+        applyTheme();
+        renderSettings();
+        return;
+      }
+    });
+
+    ui.typeSheet.addEventListener('click', (event) => {
+      if (event.target === ui.typeSheet) {
+        event.preventDefault();
+        closeTypeSheet();
+      }
+    });
+
+    ui.setupOverlay.addEventListener('click', (event) => {
+      if (event.target === ui.setupOverlay) {
+        closeSetup();
+      }
+    });
+
+    ui.dialogOverlay.addEventListener('click', (event) => {
+      if (event.target === ui.dialogOverlay) closeDialog();
+    });
+
+    if (ui.lightboxOverlay) {
+      ui.lightboxOverlay.addEventListener('click', (event) => {
+        if (event.target === ui.lightboxOverlay || event.target.classList?.contains('lightbox-stage')) {
+          closeLightbox();
+        }
+      });
+    }
+
+    // CSP fallback: if a host page blocks external Notion S3 image URLs via img-src,
+    // fetch the image via GM_xmlhttpRequest as a Blob and swap in an ObjectURL.
+    ui.root.addEventListener('error', (event) => {
+      const img = event.target;
+      if (!img || img.tagName !== 'IMG') return;
+      const rawSrc = img.dataset?.rawSrc;
+      if (!rawSrc || img.dataset.blobTried || rawSrc.startsWith('blob:')) return;
+      img.dataset.blobTried = '1';
+      fetchImageBlobUrl(rawSrc).then((blobUrl) => {
+        if (blobUrl && img.isConnected !== false) {
+          img.src = blobUrl;
+        }
+      }).catch(() => {});
+    }, true);
+
+    // Paste image directly into composer (Cmd/Ctrl + V)
+    ui.root.addEventListener('paste', (event) => {
+      if (!state.panelOpen || state.tab !== 'capture' || state.view !== 'main') return;
+      const items = Array.from(event.clipboardData?.items || []);
+      const imageItem = items.find((item) => item.kind === 'file' && /^image\//.test(item.type || ''));
+      if (!imageItem) return;
+      const file = imageItem.getAsFile();
+      if (!file) return;
+      event.preventDefault();
+      attachComposerImage(file, { announce: true });
+    });
+
+    // Drag & drop image directly onto composer
+    if (ui.composer) {
+      let dragDepth = 0;
+      ui.composer.addEventListener('dragenter', (event) => {
+        if (!Array.from(event.dataTransfer?.types || []).includes('Files')) return;
+        event.preventDefault();
+        dragDepth += 1;
+        ui.composer.classList.add('drag-over');
+      });
+      ui.composer.addEventListener('dragover', (event) => {
+        if (!Array.from(event.dataTransfer?.types || []).includes('Files')) return;
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+        ui.composer.classList.add('drag-over');
+      });
+      ui.composer.addEventListener('dragleave', () => {
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (dragDepth === 0) ui.composer.classList.remove('drag-over');
+      });
+      ui.composer.addEventListener('drop', (event) => {
+        dragDepth = 0;
+        ui.composer.classList.remove('drag-over');
+        const files = Array.from(event.dataTransfer?.files || []);
+        const imageFile = files.find((item) => /^image\//.test(item.type || '')) || files[0];
+        if (!imageFile) return;
+        event.preventDefault();
+        event.stopPropagation();
+        attachComposerImage(imageFile, { announce: true });
+      });
+    }
+
+    ui.orb.addEventListener('pointerdown', onOrbPointerDown);
+    ui.orb.addEventListener('pointermove', onOrbPointerMove);
+    ui.orb.addEventListener('pointerup', onOrbPointerEnd);
+    ui.orb.addEventListener('pointercancel', onOrbPointerEnd);
+    ui.orb.addEventListener('click', onOrbClick);
+    ui.orb.addEventListener('pointerenter', (event) => {
+      if (event.pointerType && event.pointerType !== 'mouse' && event.pointerType !== 'pen') return;
+      state.orb.hovered = true;
+      if (!state.orb.dragging) applyOrbPosition();
+      scheduleOrbTooltip(true);
+    });
+    ui.orb.addEventListener('pointerleave', (event) => {
+      if (event.pointerType && event.pointerType !== 'mouse' && event.pointerType !== 'pen') return;
+      state.orb.hovered = false;
+      if (!state.orb.dragging) applyOrbPosition();
+      scheduleOrbTooltip(false);
+    });
+    ui.orb.addEventListener('focus', () => {
+      state.orb.focused = orbHasKeyboardFocus();
+      applyOrbPosition();
+      scheduleOrbTooltip(true);
+    });
+    ui.orb.addEventListener('blur', () => {
+      state.orb.focused = false;
+      applyOrbPosition();
+      scheduleOrbTooltip(false);
+    });
+
+    ui.root.addEventListener('input', onInput);
+    ui.root.addEventListener('change', onChange);
+    ui.root.addEventListener('keydown', onRootKeyDown);
+
+    document.addEventListener('keydown', onGlobalKeyDown, true);
+    window.addEventListener('online', () => flushQueue().catch(() => {}));
+    const flushDrafts = () => {
+      saveDraftNow('composer');
+      if (state.edit) saveDraftNow('edit');
+    };
+    window.addEventListener('pagehide', flushDrafts);
+    window.addEventListener('beforeunload', flushDrafts);
+    document.addEventListener('pointerdown', onDocumentPointerDown, true);
+    document.addEventListener('pointerup', onDocumentPointerUp, true);
+    document.addEventListener('pointercancel', settleSelectionPointer, true);
+    window.addEventListener('blur', settleSelectionPointer);
+    document.addEventListener('keyup', onDocumentKeyUp, true);
+    document.addEventListener('selectionchange', onDocumentSelectionChange, true);
+    window.addEventListener('resize', onWindowResize, { passive: true });
+    window.addEventListener('scroll', onWindowScroll, true);
+
+    try {
+      const media = window.matchMedia('(prefers-color-scheme: dark)');
+      media.addEventListener('change', () => {
+        if (state.config.theme === 'auto') {
+          applyTheme();
+          if (state.view === 'settings') refreshSettingsView();
+        }
+      });
+    } catch (_) {}
+  }
+
+  function onInput(event) {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+
+    if (target === ui.composerInput) {
+      state.composer.text = target.value;
+      updateComposerInputState();
+      scheduleDraftSave('composer');
+      return;
+    }
+
+    if (target === ui.composerTagsInput) {
+      state.composer.tags = target.value;
+      scheduleDraftSave('composer');
+      return;
+    }
+
+    if (target === ui.miniTextarea) {
+      state.mini.text = target.value;
+      autoGrow(target, 82, 168);
+      updateMiniUi();
+      return;
+    }
+
+    if (target === ui.miniTagsInput) {
+      state.mini.tags = target.value;
+      return;
+    }
+
+    if (target === ui.recordsSearch) {
+      state.search = target.value;
+      ui.searchClear.classList.toggle('on', Boolean(state.search));
+      renderRecords();
+      scheduleServerSearch();
+      return;
+    }
+
+    if (target.classList.contains('ai-ask-input')) {
+      state.ai.question = target.value;
+      autoGrow(target, 40, 118);
+      return;
+    }
+
+    if (target.classList.contains('ai-source-input')) {
+      state.ai.source = target.value;
+      autoGrow(target, 88, 220);
+      return;
+    }
+
+    if (state.ai.view === 'model' && state.ai.draft && target.classList.contains('ai-field')) {
+      const field = target.classList.contains('ai-field-base') ? 'baseUrl'
+        : target.classList.contains('ai-field-key') ? 'apiKey'
+          : target.classList.contains('ai-field-model') ? 'model'
+            : target.classList.contains('ai-field-temp') ? 'temperature'
+              : target.classList.contains('ai-field-prompt') ? 'systemPrompt'
+                : target.classList.contains('ai-field-target') ? 'target'
+                  : target.classList.contains('ai-field-youdao-key') ? 'youdaoAppKey'
+                    : target.classList.contains('ai-field-youdao-secret') ? 'youdaoAppSecret'
+                      : '';
+      if (field) {
+        state.ai.draft[field] = target.value;
+        state.ai.formError = '';
+        state.ai.testStatus = '';
+        state.ai.testError = '';
+        state.ai.testResults = [];
+        target.closest('.ai-form')?.querySelectorAll('.ai-test-result').forEach((node) => node.remove());
+        const block = target.closest('.ai-provider-block');
+        if (block) {
+          const provider = block.dataset.provider;
+          const ready = provider === 'youdao'
+            ? translationYoudaoReady(state.ai.draft)
+            : translationModelReady(state.ai.draft);
+          const attempt = provider === 'youdao'
+            ? Boolean(state.ai.draft.youdaoAppKey || state.ai.draft.youdaoAppSecret)
+            : Boolean(String(state.ai.draft.baseUrl || '').trim() || String(state.ai.draft.model || '').trim());
+          const badge = block.querySelector('.ai-provider-state');
+          if (badge) {
+            badge.textContent = ready ? '已配置' : attempt ? '待完善' : '可选';
+            badge.classList.toggle('on', ready);
+          }
+        }
+      }
+      return;
+    }
+
+    if (target.classList.contains('edit-area') && state.edit) {
+      state.edit.text = target.value;
+      scheduleDraftSave('edit');
+      return;
+    }
+
+    if (target.classList.contains('edit-tags') && state.edit) {
+      state.edit.tags = target.value;
+      return;
+    }
+
+    if (target.classList.contains('setup-token')) {
+      state.setup.token = target.value;
+      return;
+    }
+
+    if (target.classList.contains('setup-page-search')) {
+      state.setup.search = target.value;
+      renderSetupPageList();
+      return;
+    }
+
+    if (target.classList.contains('setup-custom-input')) {
+      state.setup.customPageInput = target.value;
+      return;
+    }
+
+    if (target.classList.contains('setup-db-name')) {
+      state.setup.databaseName = target.value;
+      return;
+    }
+
+    if (target.classList.contains('dialog-page-title') && state.dialog) {
+      state.dialog.titleValue = target.value;
+      state.dialog.error = '';
+      const error = ui.dialogCard.querySelector('.inline-error');
+      if (error) error.hidden = true;
+      return;
+    }
+
+    if (target.classList.contains('dialog-token') && state.dialog) {
+      state.dialog.token = target.value;
+      state.dialog.error = '';
+    }
+  }
+
+  function onChange(event) {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+
+    if (target.matches('[data-record-check]')) {
+      toggleBulkRecord(target.dataset.recordId);
+      return;
+    }
+
+    if (target === ui.headTargetSelect || target === ui.miniTargetSelect) {
+      if (target.value) switchSaveTarget(target.value);
+      return;
+    }
+
+    if (target.classList.contains('composer-template')) {
+      const id = target.value;
+      target.value = '';
+      if (id) applyTemplate(id);
+      return;
+    }
+
+    if (target.classList.contains('image-file-input')) {
+      const file = target.files?.[0] || null;
+      target.value = '';
+      if (file) attachComposerImage(file);
+      return;
+    }
+
+    if (target.classList.contains('blocklist-import-file')) {
+      const file = target.files?.[0];
+      target.value = '';
+      importBlocklistFile(file);
+      return;
+    }
+
+    if (target.classList.contains('config-import-file')) {
+      const file = target.files?.[0];
+      target.value = '';
+      importConfigFile(file);
+      return;
+    }
+
+    if (target === ui.codeLanguage) {
+      state.composer.language = target.value;
+      scheduleDraftSave('composer');
+      return;
+    }
+
+    if (target === ui.todoCheck) {
+      state.composer.checked = target.checked;
+      scheduleDraftSave('composer');
+      return;
+    }
+
+    if (target.classList.contains('ai-field-target') && state.ai.draft) {
+      state.ai.draft.target = target.value;
+      state.ai.formError = '';
+      return;
+    }
+
+    if (target.classList.contains('edit-language') && state.edit) {
+      state.edit.language = target.value;
+      scheduleDraftSave('edit');
+      return;
+    }
+
+    if (target.classList.contains('edit-todo-check') && state.edit) {
+      state.edit.checked = target.checked;
+      scheduleDraftSave('edit');
+    }
+  }
+
+  function normalizeShortcut(value, fallback) {
+    const raw = String(value || '').trim().toLowerCase();
+    if (!raw) return fallback;
+    const parts = raw.split('+').map((part) => part.trim()).filter(Boolean);
+    const allowed = new Set(['mod', 'alt', 'shift', 'enter', 'space', 'escape']);
+    if (!parts.length) return fallback;
+    for (const part of parts) {
+      if (!allowed.has(part) && !/^[a-z0-9]$/.test(part) && !/^f\d{1,2}$/.test(part)) return fallback;
+    }
+    return parts.join('+');
+  }
+
+  function eventShortcut(event) {
+    const key = event.key;
+    if (['Control', 'Meta', 'Alt', 'Shift'].includes(key)) return '';
+    const parts = [];
+    if (event.metaKey || event.ctrlKey) parts.push('mod');
+    if (event.altKey) parts.push('alt');
+    if (event.shiftKey) parts.push('shift');
+    if (key === ' ') parts.push('space');
+    else if (key === 'Escape') parts.push('escape');
+    else parts.push(key.toLowerCase());
+    return parts.join('+');
+  }
+
+  function matchesShortcut(event, combo) {
+    return Boolean(combo) && eventShortcut(event) === combo;
+  }
+
+  function formatShortcut(combo) {
+    const mac = /Mac|iPhone|iPad/.test(navigator.platform || '');
+    return String(combo || '')
+      .split('+')
+      .map((part) => {
+        if (part === 'mod') return mac ? '⌘' : 'Ctrl';
+        if (part === 'alt') return mac ? '⌥' : 'Alt';
+        if (part === 'shift') return '⇧';
+        if (part === 'enter') return '↵';
+        if (part === 'space') return 'Space';
+        return part.length === 1 ? part.toUpperCase() : part;
+      })
+      .join(mac ? ' ' : ' + ');
+  }
+
+  function isSubmitShortcut(event) {
+    return matchesShortcut(event, state.config.shortcuts?.save || 'mod+enter');
+  }
+
+  function onRootKeyDown(event) {
+    if (event.target instanceof Element) {
+      if (event.target.classList.contains('ai-ask-input') && event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        event.stopPropagation();
+        aiSendQuestion();
+        return;
+      }
+      if (isSubmitShortcut(event) && event.target.classList.contains('ai-source-input')) {
+        event.preventDefault();
+        event.stopPropagation();
+        runTranslation();
+        return;
+      }
+      if (isSubmitShortcut(event) && event.target.classList.contains('ai-field')) {
+        event.preventDefault();
+        event.stopPropagation();
+        saveAIModel();
+        return;
+      }
+    }
+
+    if (isSubmitShortcut(event)) {
+      if (event.target === ui.composerInput || event.target === ui.composerTagsInput) {
+        event.preventDefault();
+        event.stopPropagation();
+        saveComposer();
+        return;
+      }
+      if (event.target === ui.miniTextarea || event.target === ui.miniTagsInput) {
+        event.preventDefault();
+        event.stopPropagation();
+        saveMini();
+        return;
+      }
+      if (event.target instanceof Element && (event.target.classList.contains('edit-area') || event.target.classList.contains('edit-tags'))) {
+        event.preventDefault();
+        event.stopPropagation();
+        saveEdit();
+        return;
+      }
+    }
+
+    if (event.key === 'Enter' && event.target instanceof Element) {
+      if (event.target === ui.composerTagsInput) {
+        event.preventDefault();
+        saveComposer();
+        return;
+      }
+      if (event.target === ui.miniTagsInput) {
+        event.preventDefault();
+        saveMini();
+        return;
+      }
+      if (event.target.classList.contains('blocklist-input') && !event.target.classList.contains('template-text') && !event.target.classList.contains('template-name') && !event.target.classList.contains('save-target-input')) {
+        event.preventDefault();
+        addBlockedDomain(event.target.value);
+        return;
+      }
+      if (event.target.classList.contains('save-target-input')) {
+        event.preventDefault();
+        addSaveTarget(event.target.value);
+        return;
+      }
+      if (event.target.classList.contains('setup-token')) {
+        event.preventDefault();
+        verifySetupToken();
+        return;
+      }
+      if (event.target.classList.contains('setup-custom-input')) {
+        event.preventDefault();
+        useCustomSetupPage();
+        return;
+      }
+      if (event.target.classList.contains('setup-db-name') && state.setup.selectedPage) {
+        event.preventDefault();
+        completeSetup();
+        return;
+      }
+      if (event.target.classList.contains('dialog-page-title') && state.dialog?.type === 'new-page') {
+        event.preventDefault();
+        createNewPage();
+        return;
+      }
+      if (event.target.classList.contains('dialog-token') && state.dialog?.type === 'update-token') {
+        event.preventDefault();
+        updateToken();
+        return;
+      }
+    }
+
+    if (event.target instanceof Element && event.target.classList.contains('record')) {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        const record = findRecordById(event.target.dataset.recordId);
+        if (record) openEdit(record);
+      }
+    }
+  }
+
+  function onGlobalKeyDown(event) {
+    if (state.shortcutCapture) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === 'Escape') {
+        state.shortcutCapture = '';
+        renderSettingsKeepScroll();
+        return;
+      }
+      const combo = eventShortcut(event);
+      if (!combo) return;
+      const key = state.shortcutCapture;
+      state.shortcutCapture = '';
+      saveConfig({ shortcuts: Object.assign({}, state.config.shortcuts, { [key]: combo }) });
+      renderSettingsKeepScroll();
+      toast(L(`快捷键已设为 ${formatShortcut(combo)}`, `Shortcut set to ${formatShortcut(combo)}`), { type: 'success' });
+      return;
+    }
+    if (matchesShortcut(event, state.config.shortcuts?.panel || 'alt+shift+n')) {
+      event.preventDefault();
+      togglePanel();
+      return;
+    }
+
+    if (event.key === 'Tab') {
+      if (ui.typeSheet.classList.contains('open')) {
+        trapFocus(ui.typeSheet, event);
+        return;
+      }
+      if (state.dialog) {
+        trapFocus(ui.dialogCard, event);
+        return;
+      }
+      if (state.setup.open) {
+        trapFocus(ui.setupCard, event);
+        return;
+      }
+    }
+
+    if (state.lightbox?.open) {
+      if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        stepLightbox(-1);
+        return;
+      }
+      if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        stepLightbox(1);
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeLightbox();
+        return;
+      }
+    }
+
+    if (event.key !== 'Escape') return;
+
+    if (ui.typeSheet.classList.contains('open')) {
+      event.preventDefault();
+      closeTypeSheet();
+      return;
+    }
+    if (state.dialog) {
+      event.preventDefault();
+      closeDialog();
+      return;
+    }
+    if (state.setup.open) {
+      event.preventDefault();
+      closeSetup();
+      return;
+    }
+    if (state.view === 'ai') {
+      event.preventDefault();
+      backFromAI();
+      return;
+    }
+    if (ui.subview.classList.contains('open')) {
+      event.preventDefault();
+      closeSubView();
+      return;
+    }
+    if (state.mini.open) {
+      event.preventDefault();
+      closeMini();
+      return;
+    }
+    if (state.selectionTranslate.active && ui.selectPill.classList.contains('open')) {
+      event.preventDefault();
+      closeSelectionTranslation();
+      return;
+    }
+    if (ui.selectPill.classList.contains('open')) {
+      event.preventDefault();
+      hideSelectionPill();
+      return;
+    }
+    if (state.panelOpen) {
+      event.preventDefault();
+      closePanel();
+    }
+  }
+
+  function onDocumentPointerDown(event) {
+    const path = event.composedPath?.() || [];
+    if (path.includes(ui.host)) {
+      state.selectionPointerActive = true;
+      state.selectionGuardUntil = Date.now() + 600;
+      return;
+    }
+    state.selectionPointerActive = false;
+    state.selectionGuardUntil = 0;
+    if (event.button !== undefined && event.button !== 0) return;
+
+    if (state.panelOpen && state.config.autoHidePanel) {
+      closePanel();
+    }
+    if (state.mini.open) closeMini();
+
+    // Only dismiss & clear selection if our selection pill was actually open;
+    // never interfere with host page editors or quote-reply buttons otherwise.
+    if (ui.selectPill?.classList.contains('open')) {
+      hideSelectionPill();
+      clearPageSelection();
+    }
+
+    if (!state.panelOpen && !state.orb.dragging && state.orb.side) {
+      state.orb.hovered = false;
+      applyOrbPosition();
+    }
+  }
+
+  function settleSelectionPointer() {
+    if (!state.selectionPointerActive) return;
+    state.selectionPointerActive = false;
+    state.selectionGuardUntil = Date.now() + 400;
+  }
+
+  function onDocumentPointerUp(event) {
+    settleSelectionPointer();
+    const path = event.composedPath?.() || [];
+    if (path.includes(ui.host)) return;
+    if (event.button !== undefined && event.button !== 0) return;
+    onSelectionCandidate(event);
+  }
+
+  function onDocumentKeyUp(event) {
+    if (!event.shiftKey && event.key !== 'Shift') return;
+    const path = event.composedPath?.() || [];
+    if (path.includes(ui.host)) return;
+    onSelectionCandidate(event);
+  }
+
+  function onDocumentSelectionChange() {
+    if (state.selectionPointerActive || Date.now() < state.selectionGuardUntil) return;
+    if (!ui.selectPill?.classList.contains('open')) return;
+    const selection = window.getSelection();
+    if (!selection || selection.isCollapsed || !selection.toString().trim()) {
+      hideSelectionPill();
+    }
+  }
+
+  function onWindowResize() {
+    if (!state.mounted) return;
+    applyOrbPosition();
+    if (state.panelOpen) positionPanel();
+    if (state.mini.open) positionMini();
+    hideSelectionPill();
+  }
+
+  function onWindowScroll(event) {
+    const path = event.composedPath?.() || [];
+    if (path.includes(ui.host)) return;
+    hideSelectionUi();
+    hideImgGrabPill();
+  }

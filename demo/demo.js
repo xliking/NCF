@@ -1,18 +1,20 @@
 /* Local demo harness for notion-quick-capture.user.js.
-   It mocks the tiny slice of the Notion API that the userscript uses, so the
-   complete interface can be reviewed without a token. */
+   It mocks the Notion API, OpenAI-compatible streaming/non-streaming chat,
+   and Youdao NMT endpoints so every v1.0.20 feature works offline. */
 (function () {
   'use strict';
 
   const params = new URLSearchParams(window.location.search);
   const showConnection = !params.has('setup');
+  const legacySchema = params.get('legacy_schema') === '1';
   const now = Date.now();
   const DB_ID = '11111111-1111-4111-8111-111111111111';
+  const DB2_ID = '66666666-6666-4666-8666-666666666666';
   const PARENT_ID = '22222222-2222-4222-8222-222222222222';
 
   const tx = (content) => [{ type: 'text', text: { content } }];
 
-  const dbProperties = {
+  const baseProperties = {
     '标题': { id: 'title', name: '标题', type: 'title', title: {} },
     '内容': { id: 'content', name: '内容', type: 'rich_text', rich_text: {} },
     '类型': { id: 'type', name: '类型', type: 'select', select: { options: [] } },
@@ -23,17 +25,35 @@
     '语言': { id: 'language', name: '语言', type: 'select', select: { options: [] } }
   };
 
-  const database = {
-    object: 'database',
-    id: DB_ID,
-    url: 'https://www.notion.so/11111111111141118111111111111111',
-    title: tx('速记收件箱'),
-    icon: { type: 'emoji', emoji: '⚡️' },
-    properties: dbProperties,
-    parent: { type: 'page_id', page_id: PARENT_ID },
-    created_time: new Date(now - 86400000 * 40).toISOString(),
-    last_edited_time: new Date(now - 60000).toISOString()
-  };
+  if (!legacySchema) {
+    baseProperties['标签'] = { id: 'tags', name: '标签', type: 'multi_select', multi_select: { options: [] } };
+    baseProperties['收藏'] = { id: 'favorite', name: '收藏', type: 'checkbox', checkbox: {} };
+  }
+
+  const databases = new Map([
+    [DB_ID, {
+      object: 'database',
+      id: DB_ID,
+      url: 'https://www.notion.so/11111111111141118111111111111111',
+      title: tx('速记收件箱'),
+      icon: { type: 'emoji', emoji: '⚡️' },
+      properties: Object.assign({}, baseProperties),
+      parent: { type: 'page_id', page_id: PARENT_ID },
+      created_time: new Date(now - 86400000 * 40).toISOString(),
+      last_edited_time: new Date(now - 60000).toISOString()
+    }],
+    [DB2_ID, {
+      object: 'database',
+      id: DB2_ID,
+      url: 'https://www.notion.so/66666666666646668666666666666666',
+      title: tx('稍后阅读与灵感'),
+      icon: { type: 'emoji', emoji: '🌿' },
+      properties: Object.assign({}, baseProperties),
+      parent: { type: 'page_id', page_id: PARENT_ID },
+      created_time: new Date(now - 86400000 * 20).toISOString(),
+      last_edited_time: new Date(now - 120000).toISOString()
+    }]
+  ]);
 
   const state = {
     records: [],
@@ -41,7 +61,7 @@
     parentPages: []
   };
 
-  function blockForType(typeLabel, content, id) {
+  function blockForType(typeLabel, content, id, checked = false) {
     const map = {
       '文本': 'paragraph',
       '标题 1': 'heading_1',
@@ -73,7 +93,7 @@
     if (type === 'table_of_contents') return Object.assign(base, { table_of_contents: {} });
     if (type === 'equation') return Object.assign(base, { equation: { expression: content } });
     if (type === 'code') return Object.assign(base, { code: { rich_text: tx(content), language: 'javascript', caption: [] } });
-    if (type === 'to_do') return Object.assign(base, { to_do: { rich_text: tx(content), checked: false } });
+    if (type === 'to_do') return Object.assign(base, { to_do: { rich_text: tx(content), checked: Boolean(checked) } });
     if (type === 'callout') return Object.assign(base, { callout: { rich_text: tx(content), icon: { type: 'emoji', emoji: '💡' }, color: 'gray_background' } });
     if (type === 'quote') return Object.assign(base, { quote: { rich_text: tx(content) } });
     if (type === 'bookmark') return Object.assign(base, { bookmark: { url: content.split('\n')[0], caption: [] } });
@@ -84,6 +104,29 @@
   function makeRecord(config) {
     const createdAt = new Date(now - config.minutesAgo * 60000).toISOString();
     const id = config.id;
+    const dbId = config.databaseId || DB_ID;
+    const properties = {
+      '标题': { id: 'title', type: 'title', title: tx(config.title) },
+      '内容': { id: 'content', type: 'rich_text', rich_text: tx(config.content) },
+      '类型': { id: 'type', type: 'select', select: { name: config.type } },
+      '链接': { id: 'link', type: 'url', url: config.url || null },
+      '来源': { id: 'source', type: 'rich_text', rich_text: tx(config.source || '') },
+      '创建时间': { id: 'created', type: 'created_time', created_time: createdAt },
+      '完成': { id: 'done', type: 'checkbox', checkbox: Boolean(config.checked) },
+      '语言': { id: 'language', type: 'select', select: { name: config.language || 'plain text' } }
+    };
+    if (!legacySchema) {
+      properties['标签'] = {
+        id: 'tags',
+        type: 'multi_select',
+        multi_select: (config.tags || []).map((name) => ({ name }))
+      };
+      properties['收藏'] = {
+        id: 'favorite',
+        type: 'checkbox',
+        checkbox: Boolean(config.favorite)
+      };
+    }
     const page = {
       object: 'page',
       id,
@@ -92,20 +135,11 @@
       archived: false,
       url: `https://www.notion.so/${id.replace(/-/g, '')}`,
       icon: { type: 'emoji', emoji: config.emoji },
-      parent: { type: 'database_id', database_id: DB_ID },
-      properties: {
-        '标题': { id: 'title', type: 'title', title: tx(config.title) },
-        '内容': { id: 'content', type: 'rich_text', rich_text: tx(config.content) },
-        '类型': { id: 'type', type: 'select', select: { name: config.type } },
-        '链接': { id: 'link', type: 'url', url: config.url || null },
-        '来源': { id: 'source', type: 'rich_text', rich_text: tx(config.source || '') },
-        '创建时间': { id: 'created', type: 'created_time', created_time: createdAt },
-        '完成': { id: 'done', type: 'checkbox', checkbox: Boolean(config.checked) },
-        '语言': { id: 'language', type: 'select', select: { name: config.language || 'plain text' } }
-      }
+      parent: { type: 'database_id', database_id: dbId },
+      properties
     };
     state.records.push(page);
-    state.blocks.set(id, [blockForType(config.type, config.content, `${id}-b1`)]);
+    state.blocks.set(id, [blockForType(config.type, config.content, `${id}-b1`, config.checked)]);
     return page;
   }
 
@@ -115,8 +149,10 @@
     type: '引用',
     emoji: '💬',
     minutesAgo: 3,
+    favorite: true,
+    tags: ['设计', '阅读'],
     source: 'Marginalia · 把慢下来的想法留在手边',
-    url: 'http://127.0.0.1:8765/demo/',
+    url: window.location.origin + window.location.pathname,
     content: '“工具的价值，不在于它替你思考，而在于它不打断你的思考。”\n\n读到这句时，立刻想到了速记面板应该有的样子：轻、快、不抢注意力。'
   });
   makeRecord({
@@ -124,7 +160,8 @@
     title: '发布前检查清单',
     type: '待办事项',
     emoji: '✅',
-    checked: true,
+    checked: false,
+    tags: ['待办', '发布'],
     minutesAgo: 38,
     source: 'Notion 速记 · 产品计划',
     content: '检查暗色模式对比度\n跑一遍移动端布局\n补充第一次使用引导\n更新 README 截图'
@@ -135,6 +172,7 @@
     type: '代码',
     emoji: '💻',
     minutesAgo: 128,
+    tags: ['动画'],
     source: 'Apple Design · Fluid Interfaces',
     language: 'javascript',
     content: 'const project = (v, d = 0.998) =>\n  (v / 1000) * d / (1 - d);\n\n// 先投影出落点，再用当前速度接住\nconst target = nearestSnap(current + project(velocity));'
@@ -184,6 +222,19 @@
     minutesAgo: 7200,
     source: 'Are.na',
     content: 'https://images.unsplash.com/photo-1512314889357-e157c22f938d\n一张有纸张、铅笔和自然光的书桌。'
+  });
+  makeRecord({
+    id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa9',
+    databaseId: DB2_ID,
+    title: 'As We May Think · Vannevar Bush',
+    type: '引用',
+    emoji: '🌿',
+    minutesAgo: 120,
+    tags: ['Memex', '经典'],
+    favorite: true,
+    source: 'The Atlantic',
+    url: 'https://www.theatlantic.com/magazine/archive/1945/07/as-we-may-think/303881/',
+    content: 'A memex is a device in which an individual stores all his books, records, and communications, and which is mechanized so that it may be consulted with exceeding speed and flexibility.'
   });
 
   state.records.sort((a, b) => new Date(b.created_time) - new Date(a.created_time));
@@ -252,6 +303,7 @@
     }
   };
 
+  const singleTarget = params.get('targets') === '1';
   const config = Object.assign({
     version: 1,
     token: showConnection ? 'ntn_demo_token' : (params.get('setup') === '2' ? 'ntn_demo_token' : ''),
@@ -259,13 +311,22 @@
     parentPageTitle: showConnection ? '阅读与灵感' : '',
     databaseId: showConnection ? DB_ID : '',
     databaseTitle: showConnection ? '速记收件箱' : '速记收件箱',
-    databaseUrl: showConnection ? database.url : '',
+    databaseUrl: showConnection ? databases.get(DB_ID).url : '',
     workspaceName: showConnection ? '林一的 Notion' : '',
     botName: showConnection ? 'Notion 速记 Demo' : '',
     theme: params.get('theme') === 'dark' ? 'dark' : 'auto',
     language: params.get('lang') === 'en' ? 'en' : 'zh',
     showOrb: true,
     selectionPopup: true,
+    richSelection: true,
+    saveTargets: showConnection
+      ? (singleTarget
+          ? [{ databaseId: DB_ID, name: '速记收件箱', databaseTitle: '速记收件箱' }]
+          : [
+              { databaseId: DB_ID, name: '速记收件箱', databaseTitle: '速记收件箱' },
+              { databaseId: DB2_ID, name: '稍后阅读与灵感', databaseTitle: '稍后阅读与灵感' }
+            ])
+      : [],
     welcomeDismissed: showConnection,
     connectedAt: showConnection ? new Date(now - 86400000 * 3).toISOString() : '',
     lastUsedType: 'paragraph',
@@ -274,6 +335,8 @@
   });
 
   const browserStore = {};
+  const valueListeners = new Map();
+  let listenerSeq = 0;
 
   window.GM_setClipboard = function (text) {
     window.__NQC_CLIPBOARD__ = String(text || '');
@@ -283,27 +346,57 @@
     if (key === 'nqc.config.v1') {
       return Object.prototype.hasOwnProperty.call(browserStore, key) ? browserStore[key] : JSON.stringify(config);
     }
-    if (key === 'nqc.cache.v1') return JSON.stringify({ records: [], fetchedAt: 0 });
+    if (key === 'nqc.cache.v1') {
+      return Object.prototype.hasOwnProperty.call(browserStore, key)
+        ? browserStore[key]
+        : JSON.stringify({ records: [], fetchedAt: 0 });
+    }
     return Object.prototype.hasOwnProperty.call(browserStore, key) ? browserStore[key] : fallback;
   };
   window.GM_setValue = function (key, value) {
+    const oldVal = browserStore[key];
     browserStore[key] = value;
     if (key === 'nqc.config.v1') {
       try {
         Object.assign(config, JSON.parse(value));
       } catch (_) {}
     }
+    const callbacks = valueListeners.get(key) || [];
+    for (const cb of callbacks) {
+      try { cb(key, oldVal, value, false); } catch (_) {}
+    }
+  };
+  window.GM_addValueChangeListener = function (key, callback) {
+    const list = valueListeners.get(key) || [];
+    list.push(callback);
+    valueListeners.set(key, list);
+    return ++listenerSeq;
+  };
+  window.__NQC_SIMULATE_REMOTE_STORAGE__ = function (key, value) {
+    const oldVal = browserStore[key];
+    const serialized = typeof value === 'string' ? value : JSON.stringify(value);
+    browserStore[key] = serialized;
+    const callbacks = valueListeners.get(key) || [];
+    for (const cb of callbacks) {
+      cb(key, oldVal, serialized, true);
+    }
   };
   window.GM_deleteValue = function (key) {
     delete browserStore[key];
   };
-  window.GM_openInTab = function () {};
-  window.GM_info = { script: { version: '1.0.14-demo' } };
+  window.GM_openInTab = function (url) {
+    window.__NQC_LAST_OPENED_URL__ = url;
+  };
+  window.GM_info = { script: { version: '1.0.20-demo' } };
+  window.__NQC_MENUS__ = {};
+  window.GM_registerMenuCommand = function (name, callback) {
+    window.__NQC_MENUS__[name] = callback;
+  };
 
-  const mockDelay = params.has('slow') ? 2500 : 160;
+  const mockDelay = params.has('slow') ? 2500 : 120;
 
   function responseOptions(options, status, data) {
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       options.onload?.({
         status,
         responseHeaders: 'content-type: application/json\r\n',
@@ -311,6 +404,12 @@
         finalUrl: options.url
       });
     }, mockDelay);
+    return {
+      abort() {
+        clearTimeout(timer);
+        options.onabort?.();
+      }
+    };
   }
 
   function bodyOf(options) {
@@ -320,6 +419,21 @@
     } catch (_) {
       return {};
     }
+  }
+
+  function normalizeMockBlock(child, id) {
+    const copy = Object.assign({ object: 'block' }, child, { id });
+    if (copy.type === 'image' && copy.image?.type === 'file_upload') {
+      copy.image = {
+        type: 'file',
+        file: {
+          url: 'https://images.unsplash.com/photo-1517842645767-c639042777db?auto=format&fit=crop&w=900&q=80',
+          expiry_time: new Date(Date.now() + 3600000).toISOString()
+        },
+        caption: copy.image.caption || []
+      };
+    }
+    return copy;
   }
 
   function makePage(body) {
@@ -341,12 +455,57 @@
       const children = Array.isArray(body.children) && body.children.length
         ? body.children
         : [blockForType('文本', 'Demo 内容')];
-      state.blocks.set(page.id, children.map((child, index) => Object.assign({}, child, { id: `${id}-b${index + 1}` })));
+      state.blocks.set(page.id, children.map((child, index) => normalizeMockBlock(child, `${id}-b${index + 1}`)));
     } else {
       state.parentPages.unshift(page);
     }
     return page;
   }
+
+  const mockCloud = {
+    syncSlots: new Map(),
+    shares: new Map(),
+    reminders: [],
+    digestConfig: { enabled: false, pushTime: '08:30' },
+    mailboxes: new Map(),
+    forwarded: [],
+    ankiNotes: []
+  };
+
+  const nativeFetch = window.fetch ? window.fetch.bind(window) : null;
+  window.fetch = function (url, options) {
+    if (String(url).startsWith('https://upload.demo.local/')) {
+      return Promise.resolve(new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }));
+    }
+    if (/\/t\/\d+\.json$/i.test(String(url))) {
+      return Promise.resolve(new Response(JSON.stringify({
+        id: 889900,
+        title: '大 Vibe coding 时代，如何打造趁手的个人知识流？',
+        tags: ['人工智能', '效率工具'],
+        views: 2480,
+        like_count: 168,
+        post_stream: {
+          posts: [
+            {
+              post_number: 1,
+              username: 'xlike',
+              name: '林一',
+              created_at: '2026-11-16T08:30:00.000Z',
+              cooked: '<p>真正好用的工具应该<strong>随叫随到</strong>，并且把收集、检索、回顾串成闭环。</p><pre><code class="lang-js">const flow = ["capture", "connect", "review"];</code></pre>'
+            },
+            {
+              post_number: 2,
+              username: 'geek_dev',
+              created_at: '2026-11-16T09:00:00.000Z',
+              actions_summary: [{ id: 2, count: 42 }],
+              cooked: '<p>非常认同！配合 Cloudflare R2 图床和临时邮箱更是绝配。</p>'
+            }
+          ]
+        }
+      }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    }
+    return nativeFetch ? nativeFetch(url, options) : Promise.reject(new Error('fetch unavailable'));
+  };
 
   window.GM_xmlhttpRequest = function (options) {
     const url = new URL(options.url, location.href);
@@ -354,35 +513,170 @@
     const method = (options.method || 'GET').toUpperCase();
     const body = bodyOf(options);
 
+    // Mock CF Companion Worker (`cf.demo.local`)
+    if (url.hostname === 'cf.demo.local') {
+      const auth = options.headers?.Authorization || options.headers?.authorization || '';
+      if (path.startsWith('/api/') && !/^Bearer\s+\S+/.test(auth)) {
+        return responseOptions(options, 401, { ok: false, error: 'Unauthorized' });
+      }
+      if (path === '/api/ping') {
+        return responseOptions(options, 200, { ok: true, capabilities: { kv: true, r2: true, ai: true, mailDomain: 'mail.demo.local' } });
+      }
+      if (path === '/api/r2/upload' && method === 'POST') {
+        const key = `2026/11/${Date.now()}-demo.png`;
+        const pubUrl = `https://cf.demo.local/r2/${key}`;
+        return responseOptions(options, 200, { ok: true, key, url: pubUrl, markdown: `![demo](${pubUrl})` });
+      }
+      if (path === '/api/mail/address' && method === 'POST') {
+        const domain = body.domain || 'mail.demo.local';
+        const addr = `${body.prefix || 'nqc-test'}@${domain}`;
+        mockCloud.mailboxes.set(addr, [
+          {
+            id: `msg-${Date.now()}`,
+            to: addr,
+            from: 'Linux.do <noreply@linux.do>',
+            subject: '您的登录验证码是 684920',
+            text: '您好，您的安全验证码为 684920，请在 10 分钟内完成验证。',
+            code: '684920',
+            verifyUrl: 'https://linux.do/u/confirm-email/demo-token',
+            receivedAt: Date.now()
+          }
+        ]);
+        return responseOptions(options, 200, { ok: true, address: addr });
+      }
+      if (path === '/api/mail/messages' && method === 'GET') {
+        const addr = url.searchParams.get('address') || '';
+        return responseOptions(options, 200, { ok: true, address: addr, messages: mockCloud.mailboxes.get(addr) || [] });
+      }
+      if (path === '/api/mail/messages' && method === 'DELETE') {
+        const addr = url.searchParams.get('address') || '';
+        mockCloud.mailboxes.set(addr, []);
+        return responseOptions(options, 200, { ok: true, messages: [] });
+      }
+      if (path === '/api/reminders' && method === 'POST') {
+        const rem = Object.assign({ id: `rem-${Date.now()}` }, body);
+        mockCloud.reminders.push(rem);
+        return responseOptions(options, 200, { ok: true, reminder: rem });
+      }
+      if (path === '/api/notify/test' && method === 'POST') {
+        const ch = body.channels || {};
+        const sent = [ch.feishuEnabled && 'feishu', ch.wecomEnabled && 'wecom', ch.emailEnabled && 'email'].filter(Boolean);
+        return responseOptions(options, 200, { ok: true, sent });
+      }
+      if (path === '/api/digest/config' && method === 'PUT') {
+        mockCloud.digestConfig = Object.assign({}, mockCloud.digestConfig, body);
+        return responseOptions(options, 200, { ok: true, enabled: Boolean(mockCloud.digestConfig.enabled), pushTime: mockCloud.digestConfig.pushTime });
+      }
+      if (path === '/api/digest/run' && method === 'POST') {
+        return responseOptions(options, 200, { ok: true, skipped: false, sent: ['feishu', 'email'], recentCount: 2, randomCount: 3 });
+      }
+      const syncSlotMatch = path.match(/^\/api\/sync\/([^/]+)$/);
+      if (syncSlotMatch) {
+        if (method === 'PUT') {
+          mockCloud.syncSlots.set(syncSlotMatch[1], body);
+          return responseOptions(options, 200, { ok: true, updatedAt: Date.now() });
+        }
+        if (method === 'GET') {
+          const stored = mockCloud.syncSlots.get(syncSlotMatch[1]);
+          if (!stored) return responseOptions(options, 404, { ok: false, error: 'Slot empty' });
+          return responseOptions(options, 200, { ok: true, payload: stored });
+        }
+      }
+      if (path === '/api/share' && method === 'POST') {
+        const id = `sh${Date.now().toString(36)}`;
+        mockCloud.shares.set(id, body);
+        return responseOptions(options, 200, { ok: true, id, url: `https://cf.demo.local/s/${id}`, burnAfterRead: Boolean(body.burnAfterRead) });
+      }
+    }
+
+    // Mock Forwarders: AnkiConnect, Obsidian REST, Feishu, WeCom, Telegram
+    if (url.hostname === '127.0.0.1' && url.port === '8765' && method === 'POST') {
+      mockCloud.ankiNotes.push(body?.params?.note);
+      return responseOptions(options, 200, { result: Date.now(), error: null });
+    }
+    if (url.hostname === '127.0.0.1' && url.port === '27123' && method === 'PUT') {
+      mockCloud.forwarded.push({ channel: 'obsidian', path, body: options.data });
+      return responseOptions(options, 200, { ok: true });
+    }
+    if (url.hostname === 'open.feishu.cn' && method === 'POST') {
+      mockCloud.forwarded.push({ channel: 'feishu', body });
+      return responseOptions(options, 200, { code: 0, msg: 'success' });
+    }
+    if (url.hostname === 'qyapi.weixin.qq.com' && method === 'POST') {
+      mockCloud.forwarded.push({ channel: 'wecom', body });
+      return responseOptions(options, 200, { errcode: 0, errmsg: 'ok' });
+    }
+    if (url.hostname === 'api.telegram.org' && method === 'POST') {
+      mockCloud.forwarded.push({ channel: 'telegram', body });
+      return responseOptions(options, 200, { ok: true, result: { message_id: 1 } });
+    }
+    // Mock binary image fetch for #16 Web Image Grabber
+    if (options.responseType === 'blob' && /\.(png|jpg|jpeg|webp)/i.test(path)) {
+      const timer = setTimeout(() => {
+        options.onload?.({
+          status: 200,
+          response: new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }),
+          finalUrl: options.url
+        });
+      }, 40);
+      return { abort: () => clearTimeout(timer) };
+    }
+
     if (method === 'POST' && url.hostname === 'openapi.youdao.com' && path === '/api') {
       const form = new URLSearchParams(String(options.data || ''));
       const q = form.get('q') || '';
       if (youdaoFails) {
-        responseOptions(options, 200, { errorCode: '202', query: q });
-        return;
+        return responseOptions(options, 200, { errorCode: '202', query: q });
       }
       if (!form.get('appKey') || !form.get('sign') || form.get('signType') !== 'v3' || !form.get('salt') || !form.get('curtime')) {
-        responseOptions(options, 200, { errorCode: '101', query: q });
-        return;
+        return responseOptions(options, 200, { errorCode: '101', query: q });
       }
       const translation = String(q).trim().toLowerCase() === 'hello'
         ? '你好'
         : (/[\u3400-\u9fff]/.test(q)
           ? 'The value of a tool is not that it thinks for you, but that it does not interrupt your thinking.'
           : '工具的价值，不在于它替你思考，而在于它不打断你的思考。');
-      responseOptions(options, 200, {
+      return responseOptions(options, 200, {
         errorCode: '0',
         query: q,
         translation: [translation],
         l: /[\u3400-\u9fff]/.test(q) ? 'zh-CHS2en' : 'en2zh-CHS'
       });
-      return;
+    }
+
+    if (method === 'POST' && path === '/v1/file_uploads') {
+      const uploadId = `file-upload-${Date.now()}`;
+      return responseOptions(options, 200, {
+        object: 'file_upload',
+        id: uploadId,
+        upload_url: `https://api.notion.com/v1/file_uploads/${uploadId}/send`,
+        status: 'pending'
+      });
+    }
+
+    const fileSendMatch = path.match(/^\/v1\/file_uploads\/([^/]+)\/send$/);
+    if (method === 'POST' && fileSendMatch) {
+      const hdrs = options.headers || {};
+      const auth = hdrs.Authorization || hdrs.authorization || '';
+      const version = hdrs['Notion-Version'] || hdrs['notion-version'] || '';
+      if (!/^Bearer\s+\S+/.test(auth) || !version) {
+        return responseOptions(options, 401, {
+          object: 'error',
+          status: 401,
+          code: 'unauthorized',
+          message: 'API token is invalid.'
+        });
+      }
+      return responseOptions(options, 200, {
+        object: 'file_upload',
+        id: fileSendMatch[1],
+        status: 'uploaded'
+      });
     }
 
     if (method === 'POST' && /\/chat\/completions$/.test(path)) {
       if (body.model === 'fail-model') {
-        responseOptions(options, 401, { error: { message: 'Invalid API key', type: 'authentication_error' } });
-        return;
+        return responseOptions(options, 401, { error: { message: 'Invalid API key', type: 'authentication_error' } });
       }
       const messages = Array.isArray(body.messages) ? body.messages : [];
       const system = String(messages[0]?.content || '');
@@ -390,6 +684,12 @@
       let content;
       if (/connection test/i.test(system)) {
         content = 'OK';
+      } else if (/short tags for the note|简短标签/i.test(system)) {
+        content = '写作, 灵感, 产品';
+      } else if (/Summarize the note|总结下面这条速记/i.test(system)) {
+        content = '真正有用的速记工具应该把记录压缩到几乎无感，同时不打断阅读与思考。';
+      } else if (/Rewrite the note|改写得更清晰/i.test(system)) {
+        content = '好的速记工具应该足够轻，让记录几乎不打断阅读和思考。';
       } else if (/professional translator/i.test(system)) {
         content = String(last).trim().toLowerCase() === 'hello'
           ? '你好'
@@ -397,69 +697,132 @@
             ? 'The value of a tool is not that it thinks for you, but that it does not interrupt your thinking.\n\nThis line immediately made me think about what a quick-capture panel should feel like: light, fast, and never demanding attention.'
             : '工具的价值，不在于它替你思考，而在于它不打断你的思考。\n\n这句话让我立刻想到速记面板该有的样子：轻、快、不抢注意力。');
       } else {
-        content = `关于「${last.slice(0, 40)}」，我的理解是：\n\n- **核心判断**：真正有用的速记工具，应该把“记录”这一步压缩到几乎无感。\n- **值得注意**：如果入口需要解释，它就不够轻。\n\n> 这是 Demo 模式下的模拟回答，正式使用时由你配置的模型生成。\n\n\`\`\`js\nconst capture = (idea) => save(idea, { source: location.href });\n\`\`\``;
+        content = `### 关于「${last.slice(0, 32)}」\n\n- **核心判断**：真正有用的速记工具，应该把“记录”压缩到几乎无感。\n- **连续摘录**：同一篇文章的摘录可以直接追加到同一页。\n\n> 这是 Demo 模式下的流式模拟回答。\n\n\`\`\`js\nconst capture = (idea) => save(idea, { source: location.href });\n\`\`\``;
       }
-      responseOptions(options, 200, {
+
+      if (body.stream) {
+        const stepDelay = params.has('slow') ? 70 : 16;
+        const tokens = content.match(/.{1,3}/gs) || [content];
+        let index = 0;
+        let responseText = '';
+        let aborted = false;
+        const timer = setInterval(() => {
+          if (aborted) {
+            clearInterval(timer);
+            return;
+          }
+          if (index >= tokens.length) {
+            clearInterval(timer);
+            responseText += 'data: [DONE]\n\n';
+            options.onprogress?.({ status: 200, responseText });
+            options.onload?.({
+              status: 200,
+              responseHeaders: 'content-type: text/event-stream\r\n',
+              responseText,
+              finalUrl: options.url
+            });
+            return;
+          }
+          responseText += `data: ${JSON.stringify({ choices: [{ delta: { content: tokens[index++] } }] })}\n\n`;
+          options.onprogress?.({ status: 200, responseText });
+        }, stepDelay);
+        return {
+          abort() {
+            if (aborted) return;
+            aborted = true;
+            clearInterval(timer);
+            options.onabort?.();
+          }
+        };
+      }
+
+      return responseOptions(options, 200, {
         id: 'chatcmpl-demo',
         object: 'chat.completion',
         model: body.model || 'demo-chat',
         choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }]
       });
-      return;
     }
 
     if (method === 'GET' && path === '/v1/users/me') {
-      responseOptions(options, 200, {
+      return responseOptions(options, 200, {
         object: 'bot',
         id: 'bot-demo',
         name: 'Notion 速记 Demo',
         bot: { owner: { type: 'workspace', workspace: true }, workspace_name: '林一的 Notion' }
       });
-      return;
     }
 
-    if (method === 'GET' && path.startsWith('/v1/databases/') && path.split('/').length === 4) {
+    if (path.startsWith('/v1/databases/') && path.split('/').length === 4) {
       const id = path.split('/').pop();
-      responseOptions(options, 200, Object.assign({}, database, {
-        id,
-        properties: database.properties
-      }));
-      return;
+      const db = databases.get(id) || Object.assign({}, databases.get(DB_ID), { id });
+      if (method === 'GET') {
+        return responseOptions(options, 200, db);
+      }
+      if (method === 'PATCH') {
+        const mergedProps = Object.assign({}, db.properties);
+        for (const [propName, descriptor] of Object.entries(body.properties || {})) {
+          const type = Object.keys(descriptor)[0] || 'rich_text';
+          mergedProps[propName] = Object.assign({ id: propName, name: propName, type }, descriptor);
+        }
+        const updatedDb = Object.assign({}, db, { properties: mergedProps, last_edited_time: new Date().toISOString() });
+        databases.set(id, updatedDb);
+        return responseOptions(options, 200, updatedDb);
+      }
     }
 
-    if (method === 'POST' && path === `/v1/databases/${DB_ID}/query`) {
-      responseOptions(options, 200, {
+    if (method === 'POST' && /^\/v1\/databases\/[^/]+\/query$/.test(path)) {
+      const dbId = path.split('/')[3];
+      let results = state.records.filter((page) => !page.archived && (!page.parent?.database_id || page.parent.database_id === dbId));
+      const filters = body.filter?.or || (body.filter ? [body.filter] : []);
+      const queries = filters.map((filter) => filter.title?.contains || filter.rich_text?.contains || filter.multi_select?.contains).filter(Boolean);
+      if (queries.length) {
+        const needle = String(queries[0]).toLowerCase();
+        results = results.filter((page) => {
+          const props = page.properties || {};
+          const text = Object.values(props).map((prop) => {
+            if (prop.type === 'title') return (prop.title || []).map((part) => part.plain_text || part.text?.content || '').join('');
+            if (prop.type === 'rich_text') return (prop.rich_text || []).map((part) => part.plain_text || part.text?.content || '').join('');
+            if (prop.type === 'multi_select') return (prop.multi_select || []).map((opt) => opt.name || '').join(' ');
+            return '';
+          }).join(' ').toLowerCase();
+          return text.includes(needle);
+        });
+      }
+      return responseOptions(options, 200, {
         object: 'list',
-        results: state.records.filter((page) => !page.archived),
+        results,
         next_cursor: null,
         has_more: false
       });
-      return;
     }
 
     if (method === 'POST' && path === '/v1/pages') {
-      responseOptions(options, 200, makePage(body));
-      return;
+      return responseOptions(options, 200, makePage(body));
     }
 
     const pageMatch = path.match(/^\/v1\/pages\/([^/]+)$/);
     if (pageMatch && method === 'GET') {
       const page = state.records.concat(state.parentPages).find((item) => item.id === pageMatch[1]);
-      responseOptions(options, page ? 200 : 404, page || { object: 'error', code: 'object_not_found', message: 'Not found' });
-      return;
+      return responseOptions(options, page ? 200 : 404, page || { object: 'error', code: 'object_not_found', message: 'Not found' });
     }
 
     if (pageMatch && method === 'PATCH') {
       const page = state.records.concat(state.parentPages).find((item) => item.id === pageMatch[1]);
       if (!page) {
-        responseOptions(options, 404, { object: 'error', code: 'object_not_found', message: 'Not found' });
-        return;
+        return responseOptions(options, 404, { object: 'error', code: 'object_not_found', message: 'Not found' });
       }
-      if (body.archived) page.archived = true;
-      if (body.properties) page.properties = body.properties;
+      if (typeof body.archived === 'boolean') page.archived = body.archived;
+      if (body.properties) {
+        const nextProps = Object.assign({}, page.properties);
+        for (const [key, val] of Object.entries(body.properties)) {
+          const type = val.type || Object.keys(val).find((k) => k !== 'id') || nextProps[key]?.type;
+          nextProps[key] = Object.assign({}, nextProps[key] || {}, val, type ? { type } : {});
+        }
+        page.properties = nextProps;
+      }
       page.last_edited_time = new Date().toISOString();
-      responseOptions(options, 200, page);
-      return;
+      return responseOptions(options, 200, page);
     }
 
     const blockMatch = path.match(/^\/v1\/blocks\/([^/]+)(\/children)?$/);
@@ -469,69 +832,78 @@
       if (method === 'GET' && childrenMatch) {
         const parentRecord = state.records.find((item) => item.id === blockId);
         const blocks = parentRecord ? state.blocks.get(blockId) || [] : [];
-        responseOptions(options, 200, {
+        return responseOptions(options, 200, {
           object: 'list',
           results: blocks.filter((block) => !block.archived),
           next_cursor: null,
           has_more: false
         });
-        return;
       }
       if (method === 'PATCH' && childrenMatch) {
-        const newBlocks = (body.children || []).map((block, index) => Object.assign({}, block, {
-          id: `new-block-${Date.now()}-${index}`
-        }));
+        const newBlocks = (body.children || []).map((block, index) => normalizeMockBlock(block, `new-block-${Date.now()}-${index}`));
         const existing = state.blocks.get(blockId) || [];
         state.blocks.set(blockId, existing.concat(newBlocks));
-        responseOptions(options, 200, {
+        return responseOptions(options, 200, {
           object: 'list',
           results: newBlocks,
           next_cursor: null,
           has_more: false
         });
-        return;
       }
       if (method === 'PATCH') {
         const record = state.records.find((item) => (state.blocks.get(item.id) || []).some((block) => block.id === blockId));
         if (record) {
           const blocks = state.blocks.get(record.id) || [];
-          state.blocks.set(record.id, blocks.map((block) => block.id === blockId ? Object.assign({}, block, body) : block));
+          state.blocks.set(record.id, blocks.map((block) => {
+            if (block.id !== blockId) return block;
+            const merged = Object.assign({}, block, body);
+            if (body.image && block.image) {
+              merged.image = Object.assign({}, block.image, body.image);
+            }
+            return merged;
+          }));
         }
-        responseOptions(options, 200, { object: 'block', id: blockId });
-        return;
+        return responseOptions(options, 200, { object: 'block', id: blockId });
       }
       if (method === 'DELETE') {
         for (const [pageId, blocks] of state.blocks.entries()) {
           state.blocks.set(pageId, blocks.map((block) => block.id === blockId ? Object.assign({}, block, { archived: true }) : block));
         }
-        responseOptions(options, 200, { object: 'block', id: blockId, archived: true });
-        return;
+        return responseOptions(options, 200, { object: 'block', id: blockId, archived: true });
       }
     }
 
     if (method === 'POST' && path === '/v1/search') {
-      responseOptions(options, 200, {
+      return responseOptions(options, 200, {
         object: 'list',
         results: state.parentPages,
         next_cursor: null,
         has_more: false
       });
-      return;
     }
 
     if (method === 'POST' && path === '/v1/databases') {
-      responseOptions(options, 200, Object.assign({}, database, {
-        id: '99999999-9999-4999-8999-999999999999',
-        title: body.title || database.title,
-        properties: body.properties || database.properties
-      }));
-      return;
+      const newId = '99999999-9999-4999-8999-999999999999';
+      const createdProps = {};
+      for (const [key, desc] of Object.entries(body.properties || baseProperties)) {
+        const type = desc.type || Object.keys(desc)[0] || 'rich_text';
+        createdProps[key] = Object.assign({ id: key, name: key, type }, desc);
+      }
+      const newDb = Object.assign({}, databases.get(DB_ID), {
+        id: newId,
+        title: body.title || databases.get(DB_ID).title,
+        properties: createdProps
+      });
+      databases.set(newId, newDb);
+      return responseOptions(options, 200, newDb);
     }
 
-    responseOptions(options, 404, {
+    return responseOptions(options, 404, {
       object: 'error',
       code: 'object_not_found',
       message: `Demo mock does not handle ${method} ${path}`
     });
   };
+
+  window.__NQC_MOCK__ = { state, databases, mockCloud };
 })();

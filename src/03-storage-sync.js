@@ -1,0 +1,475 @@
+  // ---------------------------------------------------------------------------
+  // Storage & Multi-tab Synchronization
+  // ---------------------------------------------------------------------------
+
+  const storage = {
+    get(key, fallback) {
+      try {
+        if (typeof GM_getValue === 'function') {
+          const value = GM_getValue(key, null);
+          if (value == null) return fallback;
+          return typeof value === 'string' ? JSON.parse(value) : value;
+        }
+        const raw = localStorage.getItem(`nqc:${key}`);
+        return raw ? JSON.parse(raw) : fallback;
+      } catch (_) {
+        return fallback;
+      }
+    },
+    set(key, value) {
+      try {
+        const serialized = JSON.stringify(value);
+        if (typeof GM_setValue === 'function') {
+          GM_setValue(key, serialized);
+          return;
+        }
+        localStorage.setItem(`nqc:${key}`, serialized);
+      } catch (_) {
+        // Storage can be unavailable in private windows; the app still works
+        // for the current page.
+      }
+    },
+    remove(key) {
+      try {
+        if (typeof GM_deleteValue === 'function') {
+          GM_deleteValue(key);
+          return;
+        }
+        localStorage.removeItem(`nqc:${key}`);
+      } catch (_) {}
+    }
+  };
+
+  function normalizeAIConfig(raw) {
+    const source = raw && typeof raw === 'object' ? raw : {};
+    const merge = (kind) => {
+      const value = source[kind] && typeof source[kind] === 'object' ? source[kind] : {};
+      return Object.assign({}, AI_DEFAULTS[kind], value);
+    };
+    return { translate: merge('translate'), general: merge('general') };
+  }
+
+  function copyAIConfig(source) {
+    const ai = source || AI_DEFAULTS;
+    return {
+      translate: Object.assign({}, AI_DEFAULTS.translate, ai.translate || {}),
+      general: Object.assign({}, AI_DEFAULTS.general, ai.general || {})
+    };
+  }
+
+  function normalizeConfigObject(saved) {
+    const config = Object.assign({}, DEFAULT_CONFIG, saved || {});
+    config.ai = normalizeAIConfig(saved?.ai);
+    const domains = Array.isArray(saved?.blockedDomains)
+      ? saved.blockedDomains.map(normalizeDomain).filter(Boolean)
+      : [];
+    config.blockedDomains = [...new Set(domains)].slice(0, 200);
+    config.blockMode = saved?.blockMode === 'loose' ? 'loose' : 'strict';
+    config.richSelection = saved?.richSelection !== false;
+    const shortcuts = saved?.shortcuts && typeof saved.shortcuts === 'object' ? saved.shortcuts : {};
+    config.shortcuts = {
+      panel: normalizeShortcut(shortcuts.panel, DEFAULT_CONFIG.shortcuts.panel),
+      save: normalizeShortcut(shortcuts.save, DEFAULT_CONFIG.shortcuts.save)
+    };
+    config.saveTargets = Array.isArray(saved?.saveTargets)
+      ? saved.saveTargets.filter((item) => item && item.databaseId).map((item) => ({
+        databaseId: String(item.databaseId),
+        name: String(item.name || item.databaseTitle || 'Notion 数据库'),
+        databaseTitle: String(item.databaseTitle || item.name || '速记收件箱')
+      })).slice(0, 20)
+      : [];
+    if (config.databaseId && !config.saveTargets.some((item) => item.databaseId === config.databaseId)) {
+      config.saveTargets.unshift({
+        databaseId: config.databaseId,
+        name: config.databaseTitle || '速记收件箱',
+        databaseTitle: config.databaseTitle || '速记收件箱'
+      });
+    }
+    config.templates = Array.isArray(saved?.templates)
+      ? saved.templates.filter((item) => item && item.text).map((item) => ({
+        id: String(item.id || `tpl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`),
+        name: String(item.name || '模板'),
+        text: String(item.text)
+      })).slice(0, 30)
+      : [];
+    const savedCf = saved?.cf && typeof saved.cf === 'object' ? saved.cf : {};
+    const savedNotify = savedCf.notifyChannels && typeof savedCf.notifyChannels === 'object' ? savedCf.notifyChannels : {};
+    config.cf = Object.assign({}, CF_DEFAULTS, savedCf, {
+      digestEnabled: Boolean(savedCf.digestEnabled), // Explicit opt-in only
+      r2Enabled: Boolean(savedCf.r2Enabled),
+      mailAutoPoll: savedCf.mailAutoPoll !== false,
+      notifyChannels: Object.assign({}, CF_NOTIFY_DEFAULTS, savedNotify)
+    });
+    const savedFwd = saved?.forwarders && typeof saved.forwarders === 'object' ? saved.forwarders : {};
+    config.forwarders = Object.assign({}, FORWARDER_DEFAULTS, savedFwd);
+    config.memoryWakeup = saved?.memoryWakeup !== false;
+    config.imageHoverGrab = saved?.imageHoverGrab !== false;
+    config.webHighlight = saved?.webHighlight !== false;
+    config.highlightColor = ['yellow', 'green', 'blue', 'pink'].includes(saved?.highlightColor) ? saved.highlightColor : 'yellow';
+    config.askWithNotes = Boolean(saved?.askWithNotes);
+    return config;
+  }
+
+  function loadConfig() {
+    return normalizeConfigObject(storage.get(APP.storageKey, {}));
+  }
+
+  let suppressStorageSync = false;
+
+  function saveConfig(patch) {
+    // Merge against latest stored config first so concurrent edits in other
+    // tabs (e.g. adding a template or blocklist entry) are never overwritten.
+    const latestStored = storage.get(APP.storageKey, null);
+    const base = latestStored && typeof latestStored === 'object'
+      ? normalizeConfigObject(latestStored)
+      : state.config;
+    state.config = normalizeConfigObject(Object.assign({}, base, state.config, patch || {}));
+    suppressStorageSync = true;
+    try {
+      storage.set(APP.storageKey, state.config);
+    } finally {
+      suppressStorageSync = false;
+    }
+    applyTheme();
+    updateConnectionUi();
+  }
+
+  function loadCache() {
+    const cache = storage.get(APP.cacheKey, {});
+    return Object.assign({ records: [], fetchedAt: 0 }, cache || {});
+  }
+
+  function saveCache(patch) {
+    state.cache = Object.assign({}, state.cache, patch || {});
+    suppressStorageSync = true;
+    try {
+      storage.set(APP.cacheKey, state.cache);
+    } finally {
+      suppressStorageSync = false;
+    }
+  }
+
+  function loadExtras() {
+    const drafts = storage.get(APP.draftKey, {});
+    const queue = storage.get(APP.queueKey, []);
+    const meta = storage.get(APP.metaKey, {});
+    const pageStore = storage.get(APP.highlightsKey, {});
+    state.drafts = drafts && typeof drafts === 'object' ? drafts : {};
+    state.queue = Array.isArray(queue) ? queue.filter((item) => item && item.text && item.databaseId) : [];
+    state.meta = meta && typeof meta === 'object' ? meta : {};
+    state.pageStore = pageStore && typeof pageStore === 'object' ? pageStore : {};
+  }
+
+  function persistPageStore() {
+    const latest = storage.get(APP.highlightsKey, {});
+    const merged = Object.assign({}, latest && typeof latest === 'object' ? latest : {}, state.pageStore || {});
+    // Keep at most 180 recent page entries to prevent storage bloat
+    const entries = Object.entries(merged)
+      .filter(([, val]) => val && ((Array.isArray(val.highlights) && val.highlights.length) || val.bookmark))
+      .sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0))
+      .slice(0, 180);
+    state.pageStore = Object.fromEntries(entries);
+    suppressStorageSync = true;
+    try {
+      storage.set(APP.highlightsKey, state.pageStore);
+    } finally {
+      suppressStorageSync = false;
+    }
+  }
+
+  function persistDrafts() {
+    const latest = storage.get(APP.draftKey, {});
+    const merged = Object.assign({}, latest && typeof latest === 'object' ? latest : {}, state.drafts || {});
+    if (!state.drafts?.composer) delete merged.composer;
+    merged.edits = Object.assign(
+      {},
+      latest?.edits && typeof latest.edits === 'object' ? latest.edits : {},
+      state.drafts?.edits && typeof state.drafts.edits === 'object' ? state.drafts.edits : {}
+    );
+    state.drafts = merged;
+    suppressStorageSync = true;
+    try {
+      storage.set(APP.draftKey, state.drafts);
+    } finally {
+      suppressStorageSync = false;
+    }
+  }
+
+  function persistQueue() {
+    suppressStorageSync = true;
+    try {
+      storage.set(APP.queueKey, state.queue || []);
+    } finally {
+      suppressStorageSync = false;
+    }
+    updateConnectionUi();
+  }
+
+  function persistMeta() {
+    const latest = storage.get(APP.metaKey, {});
+    const base = latest && typeof latest === 'object' ? latest : {};
+    const merged = Object.assign({}, base);
+    for (const [id, entry] of Object.entries(state.meta || {})) {
+      const prev = merged[id];
+      if (!prev || (entry?.updatedAt || 0) >= (prev?.updatedAt || 0)) {
+        merged[id] = entry;
+      }
+    }
+    state.meta = merged;
+    suppressStorageSync = true;
+    try {
+      storage.set(APP.metaKey, state.meta);
+    } finally {
+      suppressStorageSync = false;
+    }
+  }
+
+  function handleExternalStorageChange(key, rawNewValue) {
+    if (suppressStorageSync || !state.mounted) return;
+    let parsed = null;
+    try {
+      parsed = typeof rawNewValue === 'string' ? JSON.parse(rawNewValue) : rawNewValue;
+    } catch (_) {
+      return;
+    }
+    if (!parsed) return;
+
+    if (key === APP.storageKey) {
+      const prevDb = state.config.databaseId;
+      const prevToken = state.config.token;
+      const prevLang = state.config.language;
+      state.config = normalizeConfigObject(parsed);
+      if (state.config.token !== prevToken) {
+        state.api = state.config.token ? new NotionAPI(state.config.token) : null;
+        state.ready = false;
+      }
+      if (state.config.databaseId !== prevDb) {
+        state.ready = false;
+        state.schema = null;
+        state.recordsLoaded = false;
+      }
+      applyTheme();
+      updateOrbVisibility();
+      updateConnectionUi();
+      renderComposer();
+      if (isHostBlocked(location.hostname)) hideSelectionPill();
+      if (state.view === 'settings') refreshSettingsView();
+      if (state.config.language !== prevLang) applyLanguageDom();
+      return;
+    }
+
+    if (key === APP.metaKey && typeof parsed === 'object') {
+      state.meta = parsed;
+      if (ui.recordList) renderRecords();
+      return;
+    }
+
+    if (key === APP.queueKey && Array.isArray(parsed)) {
+      state.queue = parsed.filter((item) => item && item.text && item.databaseId);
+      updateConnectionUi();
+      if (state.view === 'settings') refreshSettingsView();
+      return;
+    }
+
+    if (key === APP.cacheKey && typeof parsed === 'object') {
+      state.cache = Object.assign({ records: [], fetchedAt: 0 }, parsed);
+      if (Array.isArray(parsed.records) && (!parsed.databaseId || parsed.databaseId === state.config.databaseId)) {
+        state.records = parsed.records.slice();
+        if (ui.recordList) renderRecords();
+        updateConnectionUi();
+      }
+      return;
+    }
+
+    if (key === APP.highlightsKey && typeof parsed === 'object') {
+      state.pageStore = parsed;
+      if (typeof restorePageHighlights === 'function') restorePageHighlights();
+      if (typeof refreshPageContextBanners === 'function') refreshPageContextBanners();
+    }
+  }
+
+  function setupStorageSync() {
+    const keys = [APP.storageKey, APP.metaKey, APP.queueKey, APP.cacheKey, APP.highlightsKey];
+    if (typeof GM_addValueChangeListener === 'function') {
+      for (const key of keys) {
+        try {
+          GM_addValueChangeListener(key, (_name, _oldVal, newVal, remote) => {
+            if (remote !== false) handleExternalStorageChange(key, newVal);
+          });
+        } catch (_) {}
+      }
+    }
+    window.addEventListener('storage', (event) => {
+      if (!event.key || !event.key.startsWith('nqc:')) return;
+      handleExternalStorageChange(event.key.slice(4), event.newValue);
+    });
+  }
+
+  function metaFor(recordId) {
+    const value = state.meta?.[recordId];
+    return {
+      favorite: Boolean(value?.favorite),
+      tags: Array.isArray(value?.tags) ? value.tags.filter(Boolean) : []
+    };
+  }
+
+  function setRecordMeta(recordId, patch) {
+    if (!recordId) return;
+    const current = metaFor(recordId);
+    state.meta[recordId] = Object.assign({}, current, patch || {}, { updatedAt: Date.now() });
+    persistMeta();
+  }
+
+  function parseTags(value) {
+    return [...new Set(
+      String(value || '')
+        .split(/[,，;\n]/)
+        .map((tag) => tag.replace(/^[#\s-]+|[.。]+$/g, '').trim())
+        .filter((tag) => tag && tag.length <= 30)
+    )].slice(0, 12);
+  }
+
+  let draftTimer = 0;
+  function scheduleDraftSave(kind) {
+    clearTimeout(draftTimer);
+    draftTimer = setTimeout(() => saveDraftNow(kind), 420);
+  }
+
+  function saveDraftNow(kind) {
+    const databaseId = state.config.databaseId || '';
+    if (kind === 'composer') {
+      const composer = state.composer;
+      const hasContent = Boolean(composer.text.trim() || composer.tags.trim() || composer.source || composer.type !== 'paragraph');
+      if (!hasContent) {
+        if (state.drafts.composer) {
+          delete state.drafts.composer;
+          persistDrafts();
+        }
+        return;
+      }
+      state.drafts.composer = {
+        databaseId,
+        text: composer.text,
+        tags: composer.tags || '',
+        type: composer.type,
+        source: composer.source || null,
+        language: composer.language,
+        checked: composer.checked,
+        updatedAt: Date.now()
+      };
+      persistDrafts();
+      return;
+    }
+    if (kind === 'edit' && state.edit?.record?.id) {
+      const edit = state.edit;
+      state.drafts.edits = state.drafts.edits && typeof state.drafts.edits === 'object' ? state.drafts.edits : {};
+      state.drafts.edits[edit.record.id] = {
+        databaseId,
+        text: edit.text,
+        typeId: edit.typeId,
+        checked: edit.checked,
+        language: edit.language,
+        updatedAt: Date.now()
+      };
+      persistDrafts();
+    }
+  }
+
+  function clearComposerDraft() {
+    if (!state.drafts.composer) return;
+    delete state.drafts.composer;
+    persistDrafts();
+  }
+
+  function clearEditDraft(recordId) {
+    if (!recordId || !state.drafts.edits?.[recordId]) return;
+    const latest = storage.get(APP.draftKey, {});
+    if (latest?.edits?.[recordId]) {
+      delete latest.edits[recordId];
+      storage.set(APP.draftKey, latest);
+    }
+    delete state.drafts.edits[recordId];
+  }
+
+  function restoreComposerDraft() {
+    const draft = state.drafts?.composer;
+    if (!draft || (!draft.text?.trim() && !draft.tags?.trim())) return false;
+    if (draft.databaseId && draft.databaseId !== state.config.databaseId) return false;
+    state.composer.text = String(draft.text || '');
+    state.composer.tags = String(draft.tags || '');
+    state.composer.type = getType(draft.type).id;
+    state.composer.source = draft.source || null;
+    state.composer.language = normalizeLanguage(draft.language || 'plain text');
+    state.composer.checked = Boolean(draft.checked);
+    return true;
+  }
+
+  function queueCount(databaseId = state.config.databaseId) {
+    return (state.queue || []).filter((item) => !databaseId || item.databaseId === databaseId).length;
+  }
+
+  function queueableError(error) {
+    const status = Number(error?.status);
+    if (!status) return true;
+    return status === 408 || status === 429 || status >= 500;
+  }
+
+  function enqueueRecord(item, error) {
+    const entry = {
+      id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      databaseId: item.databaseId || state.config.databaseId,
+      mode: item.mode === 'append' ? 'append' : 'create',
+      targetRecordId: item.targetRecordId || '',
+      typeId: item.typeId || 'paragraph',
+      text: String(item.text || ''),
+      source: item.source || null,
+      options: item.options || {},
+      createdAt: new Date().toISOString(),
+      attempts: 0,
+      lastError: error?.message || ''
+    };
+    if (!entry.databaseId || !entry.text.trim()) return false;
+    const latest = storage.get(APP.queueKey, []);
+    state.queue = (Array.isArray(latest) ? latest : state.queue || []).concat(entry);
+    persistQueue();
+    return true;
+  }
+
+  async function flushQueue(options = {}) {
+    if (state.queueFlushing || !state.api || !state.config.databaseId) return;
+    const pending = (state.queue || []).filter((item) => item.databaseId === state.config.databaseId);
+    if (!pending.length) return;
+    state.queueFlushing = true;
+    let sent = 0;
+    let failed = 0;
+    try {
+      for (const item of pending) {
+        try {
+          if (item.mode === 'append' && item.targetRecordId) {
+            const target = findRecordById(item.targetRecordId) || { id: item.targetRecordId, content: '', title: '' };
+            await appendToRecord(target, item.typeId, item.text, Object.assign({}, item.options, { fromQueue: true }));
+          } else {
+            await createRecord(item.typeId, item.text, item.source, Object.assign({}, item.options, { fromQueue: true }));
+          }
+          state.queue = state.queue.filter((entry) => entry.id !== item.id);
+          sent += 1;
+          persistQueue();
+        } catch (error) {
+          failed += 1;
+          item.attempts = (item.attempts || 0) + 1;
+          item.lastError = error?.message || '';
+          persistQueue();
+          if (!queueableError(error)) break;
+        }
+      }
+    } finally {
+      state.queueFlushing = false;
+      updateConnectionUi();
+      renderRecords();
+    }
+    if (sent && !options.silent) {
+      toast(L(`已发送 ${sent} 条离线速记`, `Sent ${sent} queued note${sent === 1 ? '' : 's'}`), { type: 'success' });
+    } else if (failed && !options.silent) {
+      toast(L(`还有 ${queueCount()} 条待发送，稍后自动重试`, `${queueCount()} note${queueCount() === 1 ? '' : 's'} still queued`), { type: 'error' });
+    }
+  }

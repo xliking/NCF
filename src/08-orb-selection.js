@@ -1,0 +1,884 @@
+  // ---------------------------------------------------------------------------
+  // Orb position, Panel open/close, Rich Selection Capture, Type Sheet & Dialogs
+  // ---------------------------------------------------------------------------
+
+  function orbViewport() {
+    const root = document.documentElement;
+    const width = root.clientWidth || window.innerWidth || 0;
+    const height = root.clientHeight || window.innerHeight || 0;
+    return {
+      width: Math.max(width, 280),
+      height: Math.max(height, 240)
+    };
+  }
+
+  function normalizeOrbPosition(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const side = raw.side === 'left' || raw.side === 'right' ? raw.side : null;
+    const x = Number(raw.x);
+    const y = Number(raw.y);
+    if (side && Number.isFinite(y)) return { side, x: null, y };
+    if (!side && Number.isFinite(x) && Number.isFinite(y)) return { side: null, x, y };
+    return null;
+  }
+
+  function defaultOrbPosition() {
+    const viewport = orbViewport();
+    return { side: 'right', x: null, y: Math.round(viewport.height * 0.5) };
+  }
+
+  function currentOrbPosition() {
+    return normalizeOrbPosition(state.config.orbPosition) || defaultOrbPosition();
+  }
+
+  function orbIsExpanded() {
+    return Boolean(
+      state.panelOpen ||
+      state.orb.dragging ||
+      state.orb.pointerDown ||
+      state.orb.hovered ||
+      state.orb.focused
+    );
+  }
+
+  function orbHasKeyboardFocus() {
+    if (!ui.orb || ui.shadow.activeElement !== ui.orb) return false;
+    try {
+      return ui.orb.matches(':focus-visible');
+    } catch (_) {
+      return true;
+    }
+  }
+
+  function applyOrbPosition() {
+    if (!ui.orb) return;
+    const viewport = orbViewport();
+    const position = currentOrbPosition();
+    const expanded = orbIsExpanded();
+
+    ui.orb.classList.toggle('expanded', expanded);
+    ui.orb.setAttribute('aria-expanded', state.panelOpen ? 'true' : 'false');
+
+    if (position.side) {
+      const width = expanded ? ORB.size : ORB.peekWidth;
+      const height = expanded ? ORB.size : ORB.peekHeight;
+      const centerY = clamp(
+        position.y,
+        ORB.margin + height / 2,
+        viewport.height - ORB.margin - height / 2
+      );
+      const left = position.side === 'right' ? viewport.width - width : 0;
+      const top = centerY - height / 2;
+
+      ui.orb.classList.toggle('peek', !expanded);
+      ui.orb.classList.toggle('dock-right', position.side === 'right');
+      ui.orb.classList.toggle('dock-left', position.side === 'left');
+      ui.orb.classList.remove('floating');
+      ui.orb.style.left = `${Math.round(left)}px`;
+      ui.orb.style.top = `${Math.round(top)}px`;
+
+      state.orb.side = position.side;
+      state.orb.centerY = centerY;
+      state.orb.left = left;
+      state.orb.top = top;
+      state.orb.width = width;
+      state.orb.height = height;
+      return;
+    }
+
+    const left = clamp(
+      position.x,
+      ORB.margin,
+      Math.max(ORB.margin, viewport.width - ORB.size - ORB.margin)
+    );
+    const top = clamp(
+      position.y,
+      ORB.margin,
+      Math.max(ORB.margin, viewport.height - ORB.size - ORB.margin)
+    );
+
+    ui.orb.classList.remove('peek', 'dock-right', 'dock-left');
+    ui.orb.classList.add('floating');
+    ui.orb.style.left = `${Math.round(left)}px`;
+    ui.orb.style.top = `${Math.round(top)}px`;
+
+    state.orb.side = null;
+    state.orb.left = left;
+    state.orb.top = top;
+    state.orb.width = ORB.size;
+    state.orb.height = ORB.size;
+    state.orb.centerY = top + ORB.size / 2;
+  }
+
+  function scheduleOrbTooltip(show) {
+    clearTimeout(orbTooltipTimer);
+    if (!show) {
+      positionOrbTooltip(false);
+      return;
+    }
+    orbTooltipTimer = setTimeout(() => {
+      if (!state.config.showOrb || state.panelOpen || state.orb.dragging) return;
+      if (!ui.orb.matches(':hover') && ui.shadow.activeElement !== ui.orb) return;
+      positionOrbTooltip(true);
+    }, 280);
+  }
+
+  function updateOrbVisibility() {
+    if (!ui.orb) return;
+    ui.orb.classList.toggle('hidden', !state.config.showOrb);
+    setInert(ui.orb, !state.config.showOrb);
+    if (!state.config.showOrb) {
+      hideOrbTooltip();
+      return;
+    }
+    applyOrbPosition();
+  }
+
+  function positionPanel() {
+    if (!ui.panel) return;
+    if (isMobile()) {
+      ui.panel.style.left = '';
+      ui.panel.style.right = '';
+      ui.panel.style.top = '';
+      ui.panel.style.bottom = '';
+      ui.panel.style.transformOrigin = '50% calc(100% + 100px)';
+      return;
+    }
+
+    const viewport = orbViewport();
+    const orbRect = {
+      left: state.orb.left,
+      top: state.orb.top,
+      width: state.orb.width || ORB.size,
+      height: state.orb.height || ORB.size
+    };
+    const panelRect = ui.panel.getBoundingClientRect();
+    const panelWidth = ui.panel.offsetWidth || panelRect.width || 420;
+    const panelHeight = ui.panel.offsetHeight || panelRect.height || Math.min(664, viewport.height - 124);
+    const gap = 12;
+    const margin = 16;
+
+    const orbCenter = orbRect.left + orbRect.width / 2;
+    const openOnRight = orbCenter < viewport.width / 2;
+    let left = openOnRight
+      ? orbRect.left + orbRect.width + gap
+      : orbRect.left - panelWidth - gap;
+    left = clamp(left, margin, Math.max(margin, viewport.width - panelWidth - margin));
+    const top = clamp(
+      orbRect.top + orbRect.height / 2 - panelHeight / 2,
+      margin,
+      Math.max(margin, viewport.height - panelHeight - margin)
+    );
+
+    ui.panel.style.left = `${Math.round(left)}px`;
+    ui.panel.style.right = 'auto';
+    ui.panel.style.top = `${Math.round(top)}px`;
+    ui.panel.style.bottom = 'auto';
+
+    const originY = clamp(
+      orbRect.top + orbRect.height / 2 - top,
+      44,
+      Math.max(44, panelHeight - 44)
+    );
+    ui.panel.style.transformOrigin = `${openOnRight ? '0%' : '100%'} ${Math.round(originY)}px`;
+  }
+
+  function positionOrbTooltip(show) {
+    if (!ui.orbTooltip) return;
+    if (!show) {
+      ui.orbTooltip.classList.remove('show');
+      return;
+    }
+    const shortcutLabel = formatShortcut(state.config.shortcuts?.panel || 'alt+shift+n');
+    ui.orbTooltip.textContent = state.config.databaseId
+      ? `${state.config.databaseTitle || L('Notion 速记', 'Notion Quick Capture')} · ${shortcutLabel}`
+      : L('连接 Notion，开始速记', 'Connect Notion to start capturing');
+    ui.orbTooltip.classList.add('show');
+    const orbRect = ui.orb.getBoundingClientRect();
+    const tooltipRect = ui.orbTooltip.getBoundingClientRect();
+    const viewport = orbViewport();
+    let left = orbRect.left - tooltipRect.width - 9;
+    let top = orbRect.top + (orbRect.height - tooltipRect.height) / 2;
+    if (left < 8) {
+      left = orbRect.right + 9;
+    }
+    top = clamp(top, 8, viewport.height - tooltipRect.height - 8);
+    ui.orbTooltip.style.left = `${Math.round(left)}px`;
+    ui.orbTooltip.style.top = `${Math.round(top)}px`;
+  }
+
+  function dockedPositionForRect(rect) {
+    const viewport = orbViewport();
+    const leftGap = rect.left;
+    const rightGap = viewport.width - (rect.left + rect.width);
+    if (leftGap > ORB.snap && rightGap > ORB.snap) return null;
+    const side = leftGap <= rightGap ? 'left' : 'right';
+    const height = ORB.peekHeight;
+    return {
+      side,
+      x: null,
+      y: clamp(
+        rect.top + rect.height / 2,
+        ORB.margin + height / 2,
+        viewport.height - ORB.margin - height / 2
+      )
+    };
+  }
+
+  function onOrbPointerDown(event) {
+    if (!state.config.showOrb) return;
+    if (event.button !== undefined && event.button !== 0) return;
+
+    if (!ui.orb.classList.contains('expanded')) {
+      state.orb.pointerDown = true;
+      applyOrbPosition();
+    }
+
+    const rect = ui.orb.getBoundingClientRect();
+    orbDrag = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      startLeft: rect.left,
+      startTop: rect.top,
+      moved: false,
+      pointerType: event.pointerType || 'mouse'
+    };
+    state.orb.pointerDown = true;
+    hideOrbTooltip();
+    try {
+      ui.orb.setPointerCapture(event.pointerId);
+    } catch (_) {}
+  }
+
+  function onOrbPointerMove(event) {
+    if (!orbDrag || event.pointerId !== orbDrag.pointerId) return;
+    const dx = event.clientX - orbDrag.startX;
+    const dy = event.clientY - orbDrag.startY;
+
+    if (!orbDrag.moved) {
+      if (Math.hypot(dx, dy) < ORB.dragThreshold) return;
+      orbDrag.moved = true;
+      state.orb.dragging = true;
+      ui.orb.classList.add('dragging');
+      ui.orb.classList.remove('dock-left', 'dock-right', 'peek');
+      ui.orb.classList.add('floating');
+      hideOrbTooltip();
+    }
+
+    if (event.cancelable) event.preventDefault();
+
+    const viewport = orbViewport();
+    const left = clamp(
+      orbDrag.startLeft + dx,
+      ORB.minVisible - ORB.size,
+      viewport.width - ORB.minVisible
+    );
+    const top = clamp(
+      orbDrag.startTop + dy,
+      ORB.margin,
+      viewport.height - ORB.size - ORB.margin
+    );
+
+    ui.orb.style.left = `${Math.round(left)}px`;
+    ui.orb.style.top = `${Math.round(top)}px`;
+
+    state.orb.side = null;
+    state.orb.left = left;
+    state.orb.top = top;
+    state.orb.width = ORB.size;
+    state.orb.height = ORB.size;
+    state.orb.centerY = top + ORB.size / 2;
+  }
+
+  function onOrbPointerEnd(event) {
+    if (!orbDrag || event.pointerId !== orbDrag.pointerId) return;
+    const drag = orbDrag;
+    orbDrag = null;
+    state.orb.pointerDown = false;
+    try {
+      ui.orb.releasePointerCapture(event.pointerId);
+    } catch (_) {}
+
+    if (!drag.moved) {
+      return;
+    }
+
+    state.orb.dragging = false;
+    ui.orb.classList.remove('dragging');
+    state.orb.suppressClick = true;
+    setTimeout(() => {
+      state.orb.suppressClick = false;
+    }, 400);
+
+    const viewport = orbViewport();
+    const rect = {
+      left: Number.isFinite(state.orb.left) ? state.orb.left : ui.orb.getBoundingClientRect().left,
+      top: Number.isFinite(state.orb.top) ? state.orb.top : ui.orb.getBoundingClientRect().top,
+      width: ORB.size,
+      height: ORB.size
+    };
+    const docked = dockedPositionForRect(rect);
+    const position = docked || {
+      side: null,
+      x: clamp(rect.left, ORB.margin, Math.max(ORB.margin, viewport.width - ORB.size - ORB.margin)),
+      y: clamp(rect.top, ORB.margin, Math.max(ORB.margin, viewport.height - ORB.size - ORB.margin))
+    };
+
+    if (drag.pointerType !== 'touch') {
+      state.orb.hovered = ui.orb.matches(':hover');
+      state.orb.focused = orbHasKeyboardFocus();
+    }
+
+    saveConfig({ orbPosition: position });
+    applyOrbPosition();
+    if (state.panelOpen) positionPanel();
+
+    if (drag.pointerType === 'touch') {
+      setTimeout(() => {
+        if (!state.panelOpen && !state.orb.dragging && !state.orb.hovered) applyOrbPosition();
+      }, 380);
+    }
+  }
+
+  function onOrbClick(event) {
+    if (state.orb.suppressClick) {
+      state.orb.suppressClick = false;
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    togglePanel();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Panel open / close / tabs
+  // ---------------------------------------------------------------------------
+
+  function openPanel(tab = state.tab, options = {}) {
+    if (!state.mounted) return false;
+    closeSelectionUi();
+    closeMini();
+    hideOrbTooltip();
+
+    const resumeAI = Boolean(state.ai.resumeOnOpen) && state.ai.view === 'chat' && tab !== 'records';
+    if (tab === 'records') state.ai.resumeOnOpen = false;
+
+    const disconnected = !state.config.databaseId || !state.config.token;
+    if (disconnected && !options.allowDisconnected && !resumeAI) {
+      openSetup(1);
+      return false;
+    }
+    state.panelOpen = true;
+    applyOrbPosition();
+    setInert(ui.panel, false);
+    positionPanel();
+    ui.panel.classList.add('open');
+    ui.panel.setAttribute('aria-hidden', 'false');
+    switchTab(tab || 'capture', { skipReady: true });
+    if (!disconnected) {
+      ensureReady({ refresh: false }).then(() => flushQueue({ silent: true })).catch(() => {});
+    } else updateConnectionUi();
+    if (resumeAI) resumeAIView();
+    else if (!isMobile() && tab !== 'records' && !disconnected) {
+      setTimeout(() => {
+        if (state.panelOpen && state.tab === 'capture' && state.view === 'main') ui.composerInput.focus();
+      }, 320);
+    }
+    return true;
+  }
+
+  function closePanel() {
+    if (!state.panelOpen) return;
+    state.shortcutCapture = '';
+    const ai = state.ai;
+    const resumeAI = Boolean(
+      ai.resumeOnOpen
+      || ai.askBusy
+      || ai.translation.busy
+      || (state.view === 'ai' && ai.view === 'chat' && (
+        ai.messages.length
+        || Boolean(String(ai.question || '').trim())
+        || Boolean(ai.translation.text)
+        || Boolean(ai.translation.error)
+      ))
+    );
+    if (resumeAI) ai.resumeOnOpen = true;
+    state.panelOpen = false;
+    ai.detached = false;
+    ui.panel.classList.remove('open');
+    setInert(ui.panel, true);
+    applyOrbPosition();
+    ui.panel.setAttribute('aria-hidden', 'true');
+    closeTypeSheet();
+    closeSubView();
+    closeMini();
+  }
+
+  function resumeAIView() {
+    if (!state.panelOpen) return false;
+    state.ai.resumeOnOpen = false;
+    state.ai.view = 'chat';
+    renderAIView();
+    openSubView('ai');
+    return true;
+  }
+
+  function togglePanel() {
+    if (state.panelOpen) closePanel();
+    else openPanel('capture');
+  }
+
+  function switchTab(tab, options = {}) {
+    state.tab = tab === 'records' ? 'records' : 'capture';
+    for (const button of ui.tabs) {
+      const active = button.dataset.tab === state.tab;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-selected', active ? 'true' : 'false');
+    }
+    for (const pane of ui.panes) {
+      pane.classList.toggle('active', pane.dataset.pane === state.tab);
+    }
+    const panelBody = ui.panel.querySelector('.panel-body');
+    if (panelBody) {
+      panelBody.scrollTop = 0;
+      panelBody.classList.toggle('capture-mode', state.tab === 'capture');
+    }
+    if (state.tab === 'records') {
+      renderRecords();
+      if (!options.skipReady) ensureReady({ refresh: false }).catch(() => {});
+    } else {
+      renderComposer();
+    }
+  }
+
+  function hideOrbTooltip() {
+    clearTimeout(orbTooltipTimer);
+    if (ui.orbTooltip) ui.orbTooltip.classList.remove('show');
+  }
+
+  // ---------------------------------------------------------------------------
+  // Selection capture popover (preserving hyperlinks & inline formatting)
+  // ---------------------------------------------------------------------------
+
+  function readingSelection() {
+    try {
+      const selection = window.getSelection();
+      if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return null;
+      const text = selection.toString().trim();
+      if (text.length < 2 || text.length > APP.maxSelection) return null;
+      const anchor = selection.anchorNode;
+      if (!anchor) return null;
+      const anchorElement = anchor.nodeType === 1 ? anchor : anchor.parentElement;
+      if (!anchorElement || anchorElement.closest('input, textarea, select, [contenteditable="true"]')) return null;
+      const range = selection.getRangeAt(0);
+      const rects = Array.from(range.getClientRects()).filter((rect) => rect.width > 0 && rect.height > 0);
+      if (!rects.length) {
+        const rect = range.getBoundingClientRect();
+        if (!rect.width || !rect.height) return null;
+        rects.push(rect);
+      }
+      const first = rects[0];
+      const last = rects[rects.length - 1];
+      const markdown = state.config.richSelection !== false ? selectionToMarkdown(range) : '';
+      return {
+        text,
+        markdown: markdown && markdown.length <= APP.maxSelection * 1.5 ? markdown : text,
+        rect: {
+          left: last.left,
+          right: last.right,
+          top: first.top,
+          bottom: last.bottom,
+          width: last.width,
+          height: first.height
+        }
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function defaultMiniTypeForSelection(selection) {
+    const md = String(selection?.markdown || '');
+    if (/^```[\s\S]+```$/.test(md.trim())) return 'paragraph';
+    if (/(?:^|\n)(?:#{1,3}\s|[-*+]\s|\d+\.\s)/.test(md)) return 'paragraph';
+    return 'quote';
+  }
+
+  function onSelectionCandidate(event) {
+    if (event?.target && (event.target === ui.host || ui.host.contains(event.target) || event.composedPath?.().includes(ui.host))) {
+      return;
+    }
+    if (isHostBlocked(location.hostname)) {
+      hideSelectionPill();
+      return;
+    }
+    if (!state.config.selectionPopup) return;
+    const notionReady = Boolean(state.config.databaseId && state.config.token);
+    if (!notionReady && !anyAIConfigReady()) return;
+    if (state.panelOpen || state.setup.open || state.dialog) return;
+    window.setTimeout(() => {
+      const selection = readingSelection();
+      if (!selection) {
+        hideSelectionPill();
+        return;
+      }
+      if (state.mini.open) {
+        closeMini();
+      }
+      state.selection = selection;
+      state.mini.text = state.config.richSelection !== false ? (selection.markdown || selection.text) : selection.text;
+      state.mini.type = defaultMiniTypeForSelection(selection);
+      state.mini.source = currentPageSource();
+      state.mini.appendMode = Boolean(state.appendPreference && findAppendTarget(location.href));
+      state.mini.rect = selection.rect;
+      state.mini.error = '';
+      showSelectionPill(selection.rect);
+      renderMiniTypes();
+    }, 10);
+  }
+
+  function positionSelectionPill(rect) {
+    if (!ui.selectPill || !rect) return;
+    const pill = ui.selectPill;
+    const width = pill.offsetWidth || 236;
+    const height = pill.offsetHeight || 39;
+    const left = clamp(
+      rect.left + rect.width / 2 - width / 2,
+      9,
+      Math.max(9, window.innerWidth - width - 9)
+    );
+    let top = rect.top - height - 8;
+    let below = false;
+    if (top < 8) {
+      top = rect.bottom + 9;
+      below = true;
+    }
+    const maxTop = window.innerHeight - height - 8;
+    top = maxTop >= 8 ? clamp(top, 8, maxTop) : 8;
+    pill.classList.toggle('above', below);
+    pill.style.left = `${Math.round(left)}px`;
+    pill.style.top = `${Math.round(top)}px`;
+    pill.style.transformOrigin = below ? '50% 0' : '50% 100%';
+    const arrow = clamp(rect.left + rect.width / 2 - left, 15, Math.max(15, width - 15));
+    pill.style.setProperty('--pill-arrow-x', `${Math.round(arrow)}px`);
+    if (below) pill.dataset.placement = 'below';
+    else delete pill.dataset.placement;
+  }
+
+  function showSelectionPill(rect) {
+    if (!ui.selectPill) return;
+    clearTimeout(selectionPillTimer);
+    resetSelectionTranslation();
+    const pill = ui.selectPill;
+    setInert(pill, false);
+    pill.classList.toggle('notion-off', !(state.config.databaseId && state.config.token));
+    pill.classList.add('open');
+    pill.classList.remove('above');
+    positionSelectionPill(rect);
+  }
+
+  function resetSelectionTranslation() {
+    const st = state.selectionTranslate;
+    st.seq += 1;
+    st.active = false;
+    st.busy = false;
+    st.text = '';
+    st.error = '';
+    st.missingConfig = false;
+    st.source = '';
+    st.target = 'auto';
+    st.lang = '';
+    if (!ui.selectPill) return;
+    ui.selectPill.setAttribute('aria-label', L('选中文字操作', 'Selection actions'));
+    ui.selectPill.classList.remove('has-translation', 'translating');
+    if (ui.selectTranslation) {
+      ui.selectTranslation.hidden = true;
+      ui.selectTranslation.innerHTML = '';
+      ui.selectTranslation.setAttribute('aria-busy', 'false');
+    }
+    if (ui.selectTranslateBtn) {
+      ui.selectTranslateBtn.classList.remove('active');
+      ui.selectTranslateBtn.setAttribute('aria-expanded', 'false');
+      ui.selectTranslateBtn.title = L('翻译选中文字', 'Translate selection');
+    }
+  }
+
+  function hideSelectionPill() {
+    if (!ui.selectPill) return;
+    const pill = ui.selectPill;
+    clearTimeout(selectionPillTimer);
+    resetSelectionTranslation();
+    pill.classList.remove('open');
+    setInert(pill, true);
+    selectionPillTimer = setTimeout(() => {
+      if (!pill.classList.contains('open')) {
+        pill.style.left = '';
+        pill.style.top = '';
+      }
+    }, 200);
+  }
+
+  function clearPageSelection() {
+    try {
+      const selection = window.getSelection();
+      if (selection && selection.rangeCount) selection.removeAllRanges();
+    } catch (_) {}
+  }
+
+  function hideSelectionUi() {
+    hideSelectionPill();
+    if (state.mini.open) closeMini();
+  }
+
+  function closeSelectionUi() {
+    hideSelectionUi();
+  }
+
+  function openMini() {
+    if (!state.selection) return;
+    hideSelectionPill();
+    state.mini.open = true;
+    state.mini.error = '';
+    if (findAppendTarget(state.mini.source?.url || location.href) && state.appendPreference) {
+      state.mini.appendMode = true;
+    }
+    setInert(ui.mini, false);
+    ui.mini.classList.add('open');
+    ui.mini.setAttribute('aria-hidden', 'false');
+    updateMiniUi();
+    positionMini();
+    // Ensure records cache is hydrated/refreshed in background so append target appears if available
+    if (state.config.databaseId && state.config.token && !state.recordsLoaded) {
+      ensureReady({ refresh: false, silent: true }).then(() => {
+        if (state.mini.open) {
+          updateMiniUi();
+          positionMini();
+        }
+      }).catch(() => {});
+    }
+    setTimeout(() => {
+      if (!state.mini.open) return;
+      ui.miniTextarea.focus();
+      const length = ui.miniTextarea.value.length;
+      ui.miniTextarea.setSelectionRange(length, length);
+    }, 180);
+  }
+
+  function closeMini() {
+    if (!ui.mini) return;
+    state.mini.open = false;
+    ui.mini.classList.remove('open');
+    ui.mini.setAttribute('aria-hidden', 'true');
+    setInert(ui.mini, true);
+    ui.miniError.hidden = true;
+    ui.miniError.textContent = '';
+  }
+
+  function positionMini() {
+    if (!state.mini.open || !state.mini.rect) return;
+    if (isMobile()) {
+      ui.mini.style.left = '';
+      ui.mini.style.top = '';
+      return;
+    }
+    const rect = state.mini.rect;
+    const width = 354;
+    const height = ui.mini.offsetHeight || 275;
+    let left = clamp(rect.left + rect.width / 2 - width / 2, 10, window.innerWidth - width - 10);
+    let top = rect.top - height - 10;
+    if (top < 10) top = rect.bottom + 10;
+    top = clamp(top, 10, window.innerHeight - height - 10);
+    ui.mini.style.left = `${Math.round(left)}px`;
+    ui.mini.style.top = `${Math.round(top)}px`;
+    const originX = clamp(rect.left + rect.width / 2 - left, 20, width - 20);
+    ui.mini.style.transformOrigin = `${originX}px 100%`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Type sheet
+  // ---------------------------------------------------------------------------
+
+  function openTypeSheet(context) {
+    state.typeContext = context || 'composer';
+    renderTypeSheet();
+    setInert(ui.typeSheet, false);
+    ui.typeSheet.classList.add('open');
+    ui.typeSheet.setAttribute('aria-hidden', 'false');
+    const close = ui.typeSheet.querySelector('[data-action="close-type-sheet"]');
+    if (close) close.focus({ preventScroll: true });
+  }
+
+  function closeTypeSheet() {
+    if (!ui.typeSheet) return;
+    ui.typeSheet.classList.remove('open');
+    ui.typeSheet.setAttribute('aria-hidden', 'true');
+    setInert(ui.typeSheet, true);
+    state.typeContext = '';
+  }
+
+  function currentTypeForSheet() {
+    if (state.typeContext === 'edit' && state.edit) return state.edit.typeId;
+    return state.composer.type;
+  }
+
+  function renderTypeSheet() {
+    if (!ui.typeSheetBody) return;
+    const current = currentTypeForSheet();
+    ui.typeSheetBody.innerHTML = BLOCK_GROUPS.map((group) => `
+      <div class="type-group">
+        <div class="type-group-label">${escapeHTML(group.label)}</div>
+        <div class="type-grid">
+          ${BLOCK_TYPES.filter((type) => type.group === group.id).map((type) => `
+            <button class="type-option${current === type.id ? ' active' : ''}" data-action="select-type" data-type="${type.id}">
+              <span class="type-icon">${icon(type.icon, 13)}</span>
+              <span>${escapeHTML(type.label)}</span>
+            </button>
+          `).join('')}
+        </div>
+      </div>
+    `).join('');
+  }
+
+  // ---------------------------------------------------------------------------
+  // Toasts / dialogs
+  // ---------------------------------------------------------------------------
+
+  function toast(message, options = {}) {
+    if (!ui.toasts) return;
+    while (ui.toasts.children.length >= 3) {
+      ui.toasts.firstElementChild?.remove();
+    }
+    const type = options.type || 'default';
+    const iconName = type === 'success' ? 'check' : type === 'error' ? 'warning' : 'info';
+    const node = document.createElement('div');
+    node.className = `toast ${type}`;
+    node.innerHTML = `
+      <span class="toast-icon">${icon(iconName, 11)}</span>
+      <span class="toast-text"></span>
+      ${options.actionLabel ? '<button class="toast-action" type="button"></button>' : ''}
+      <button class="toast-close" type="button" aria-label="关闭">${icon('close', 10)}</button>
+    `;
+    node.querySelector('.toast-text').textContent = message;
+    const actionButton = node.querySelector('.toast-action');
+    if (actionButton) {
+      actionButton.textContent = options.actionLabel;
+      actionButton.addEventListener('click', () => {
+        try {
+          options.onAction?.();
+        } catch (error) {
+          console.error('[Notion 速记] toast action failed', error);
+        } finally {
+          removeToast(node);
+        }
+      });
+    }
+    node.querySelector('.toast-close').addEventListener('click', () => removeToast(node));
+    ui.toasts.appendChild(node);
+    const timeout = options.timeout || options.duration || (options.actionLabel ? 6500 : 3600);
+    const timer = setTimeout(() => removeToast(node), timeout);
+    node._nqcTimer = timer;
+  }
+
+  function removeToast(node) {
+    if (!node || !node.isConnected) return;
+    clearTimeout(node._nqcTimer);
+    node.classList.add('leaving');
+    setTimeout(() => node.remove(), 210);
+  }
+
+  function showDialog(config) {
+    state.dialog = config;
+    renderDialog();
+    setInert(ui.dialogOverlay, false);
+    setInert(ui.panel, true);
+    ui.dialogOverlay.classList.add('open');
+    ui.dialogOverlay.setAttribute('aria-hidden', 'false');
+    setTimeout(() => {
+      const focusable = ui.dialogCard.querySelector('input, button');
+      focusable?.focus({ preventScroll: true });
+    }, 80);
+  }
+
+  function closeDialog() {
+    state.dialog = null;
+    if (!ui.dialogOverlay) return;
+    ui.dialogOverlay.classList.remove('open');
+    ui.dialogOverlay.setAttribute('aria-hidden', 'true');
+    setInert(ui.dialogOverlay, true);
+    if (state.panelOpen) setInert(ui.panel, false);
+    setTimeout(() => {
+      if (!state.dialog) ui.dialogCard.innerHTML = '';
+    }, 220);
+  }
+
+  function renderDialog() {
+    const dialog = state.dialog;
+    if (!dialog || !ui.dialogCard) return;
+    if (dialog.type === 'new-page') {
+      ui.dialogCard.innerHTML = `
+        <div class="dialog-icon" style="background:var(--accent-soft);color:var(--accent-strong)">${icon('page', 18)}</div>
+        <div class="dialog-title">新建 Notion 页面</div>
+        <div class="dialog-copy">页面会创建在「${escapeHTML(state.config.parentPageTitle || 'Notion')}」下，生成后自动打开。</div>
+        <div style="margin-top:14px">
+          <input class="text-input dialog-page-title" type="text" placeholder="页面标题" maxlength="120" value="${escapeAttr(dialog.titleValue || '')}" />
+        </div>
+        ${dialog.error ? `<div class="inline-error">${icon('warning', 13)}<div>${escapeHTML(dialog.error)}</div></div>` : ''}
+        <div class="dialog-actions">
+          <button class="btn-secondary" data-action="close-dialog">取消</button>
+          <button class="btn-primary" data-action="create-page" ${dialog.busy ? 'disabled' : ''}>${dialog.busy ? '<span class="spinner"></span> 创建中' : '创建页面'}</button>
+        </div>
+      `;
+      return;
+    }
+    if (dialog.type === 'update-token') {
+      ui.dialogCard.innerHTML = `
+        <div class="dialog-icon" style="background:var(--hover);color:var(--ink-2)">${icon('lock', 18)}</div>
+        <div class="dialog-title">更新 API Token</div>
+        <div class="dialog-copy">只替换连接凭证，不会新建数据库。当前速记库：${escapeHTML(state.config.databaseTitle || '速记收件箱')}</div>
+        <div style="margin-top:14px">
+          <input class="text-input dialog-token" type="password" spellcheck="false" autocomplete="off" placeholder="粘贴新的 ntn_… 或 secret_…" value="${escapeAttr(dialog.token || '')}" />
+        </div>
+        ${dialog.error ? `<div class="inline-error">${icon('warning', 13)}<div>${escapeHTML(dialog.error)}</div></div>` : ''}
+        <div class="dialog-actions">
+          <button class="btn-secondary" data-action="close-dialog">取消</button>
+          <button class="btn-primary" data-action="update-token" ${dialog.busy ? 'disabled' : ''}>${dialog.busy ? '<span class="spinner"></span> 验证中' : '更新 Token'}</button>
+        </div>
+      `;
+      return;
+    }
+    if (dialog.type === 'confirm') {
+      ui.dialogCard.innerHTML = `
+        <div class="dialog-icon">${icon(dialog.icon || 'trash', 18)}</div>
+        <div class="dialog-title">${escapeHTML(dialog.title || '确认操作')}</div>
+        <div class="dialog-copy">${escapeHTML(dialog.copy || '')}</div>
+        <div class="dialog-actions">
+          <button class="btn-secondary" data-action="close-dialog">取消</button>
+          <button class="${dialog.danger === false ? 'btn-primary' : 'btn-danger'}" data-action="confirm-dialog">${escapeHTML(dialog.confirmLabel || '确认')}</button>
+        </div>
+      `;
+      return;
+    }
+    if (dialog.type === 'custom-html') {
+      ui.dialogCard.innerHTML = `
+        <div class="dialog-title">${escapeHTML(dialog.title || '操作')}</div>
+        <div style="margin-top:8px">${dialog.html || ''}</div>
+        ${dialog.error ? `<div class="inline-error">${icon('warning', 13)}<div>${escapeHTML(dialog.error)}</div></div>` : ''}
+        <div class="dialog-actions">
+          <button class="btn-secondary" data-action="close-dialog">取消</button>
+          <button class="btn-primary accent" data-action="confirm-dialog">${escapeHTML(dialog.confirmLabel || '确定')}</button>
+        </div>
+      `;
+      return;
+    }
+    if (dialog.type === 'message') {
+      ui.dialogCard.innerHTML = `
+        <div class="dialog-icon" style="background:var(--accent-soft);color:var(--accent-strong)">${icon('info', 18)}</div>
+        <div class="dialog-title">${escapeHTML(dialog.title || '提示')}</div>
+        <div class="dialog-copy">${escapeHTML(dialog.copy || '')}</div>
+        <div class="dialog-actions">
+          <button class="btn-primary" data-action="close-dialog">${escapeHTML(dialog.confirmLabel || '知道了')}</button>
+        </div>
+      `;
+    }
+  }

@@ -1,0 +1,36 @@
+name = "notion-quick-capture-worker"
+main = "worker.js"
+compatibility_date = "2025-02-01"
+
+# 1. Cron 定时器（每 5 分钟检查一次到期提醒胶囊与每日知识日报）
+[triggers]
+crons = ["*/5 * * * *"]
+
+# 2. 绑定 Cloudflare 免费 Workers AI（用于每日知识日报总结与可选 AI 代理）
+[ai]
+binding = "AI"
+
+# 3. 绑定 KV 命名空间（用于临时邮箱、定时提醒、日报开关、多端加密云同步、阅后即焚短链）
+# 执行 `npx wrangler kv namespace create KV` 后将输出的 id 填入下方：
+[[kv_namespaces]]
+binding = "KV"
+id = "替换成你的_KV_NAMESPACE_ID"
+
+# 4. 绑定 R2 存储桶（用于 #3 永久图床）
+# 先在 Cloudflare R2 创建一个桶（例如 nqc-images），填入 bucket_name：
+[[r2_buckets]]
+binding = "R2_BUCKET"
+bucket_name = "nqc-images"
+
+# 5. 普通环境变量（全部可选）
+[vars]
+# 如果给 R2 绑了自定义域名（如 https://img.yourdomain.com）可填在这里；
+# 留空也完全可用！Worker 会自动通过 https://你的worker地址/r2/... 提供全球 CDN 访问！
+R2_PUBLIC_BASE = ""
+# 如果使用 #4 临时邮箱，填你在 Cloudflare 托管的域名（如 yourdomain.com）
+MAIL_DOMAIN = ""
+# 如果使用 Resend 发邮件通知，填已验证的发件人地址（如 noreply@yourdomain.com）
+MAIL_FROM = ""
+
+# 6. 密钥配置（强烈建议用命令设置：`npx wrangler secret put AUTH_TOKEN`）
+# AUTH_TOKEN = "自定义的访问密钥，与油猴脚本设置中填写的一致即可"
