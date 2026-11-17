@@ -191,7 +191,7 @@
     }
     const shortcutLabel = formatShortcut(state.config.shortcuts?.panel || 'alt+shift+n');
     ui.orbTooltip.textContent = state.config.databaseId
-      ? `${state.config.databaseTitle || L('Notion 速记', 'Notion Quick Capture')} · ${shortcutLabel}`
+      ? `${state.config.databaseTitle || L('NCF', 'NCF')} · ${shortcutLabel}`
       : L('连接 Notion，开始速记', 'Connect Notion to start capturing');
     ui.orbTooltip.classList.add('show');
     const orbRect = ui.orb.getBoundingClientRect();
@@ -361,11 +361,11 @@
     closeMini();
     hideOrbTooltip();
 
-    const resumeAI = Boolean(state.ai.resumeOnOpen) && state.ai.view === 'chat' && tab !== 'records';
-    if (tab === 'records') state.ai.resumeOnOpen = false;
+    const resumeAI = Boolean(state.ai.resumeOnOpen) && state.ai.view === 'chat' && tab !== 'records' && tab !== 'tools';
+    if (tab === 'records' || tab === 'tools') state.ai.resumeOnOpen = false;
 
     const disconnected = !state.config.databaseId || !state.config.token;
-    if (disconnected && !options.allowDisconnected && !resumeAI) {
+    if (disconnected && !options.allowDisconnected && tab !== 'tools' && !resumeAI) {
       openSetup(1);
       return false;
     }
@@ -379,6 +379,9 @@
     if (!disconnected) {
       ensureReady({ refresh: false }).then(() => flushQueue({ silent: true })).catch(() => {});
     } else updateConnectionUi();
+    if (typeof checkScriptVersion === 'function' && Date.now() - (state.versionInfo?.checkedAt || 0) > 300000) {
+      checkScriptVersion({ silent: true });
+    }
     if (resumeAI) resumeAIView();
     else if (!isMobile() && tab !== 'records' && !disconnected) {
       setTimeout(() => {
@@ -430,7 +433,7 @@
   }
 
   function switchTab(tab, options = {}) {
-    state.tab = tab === 'records' ? 'records' : 'capture';
+    state.tab = tab === 'records' ? 'records' : tab === 'tools' ? 'tools' : 'capture';
     for (const button of ui.tabs) {
       const active = button.dataset.tab === state.tab;
       button.classList.toggle('active', active);
@@ -447,6 +450,8 @@
     if (state.tab === 'records') {
       renderRecords();
       if (!options.skipReady) ensureReady({ refresh: false }).catch(() => {});
+    } else if (state.tab === 'tools') {
+      if (typeof renderToolsPane === 'function') renderToolsPane();
     } else {
       renderComposer();
     }
@@ -481,9 +486,12 @@
       const first = rects[0];
       const last = rects[rects.length - 1];
       const markdown = state.config.richSelection !== false ? selectionToMarkdown(range) : '';
+      let clonedRange = null;
+      try { clonedRange = range.cloneRange(); } catch (_) {}
       return {
         text,
         markdown: markdown && markdown.length <= APP.maxSelection * 1.5 ? markdown : text,
+        range: clonedRange,
         rect: {
           left: last.left,
           right: last.right,
@@ -515,7 +523,8 @@
     }
     if (!state.config.selectionPopup) return;
     const notionReady = Boolean(state.config.databaseId && state.config.token);
-    if (!notionReady && !anyAIConfigReady()) return;
+    const cfReady = typeof cfWorkerReady === 'function' && cfWorkerReady();
+    if (!notionReady && !anyAIConfigReady() && !cfReady) return;
     if (state.panelOpen || state.setup.open || state.dialog) return;
     window.setTimeout(() => {
       const selection = readingSelection();
@@ -778,6 +787,7 @@
     const timeout = options.timeout || options.duration || (options.actionLabel ? 6500 : 3600);
     const timer = setTimeout(() => removeToast(node), timeout);
     node._nqcTimer = timer;
+    return node;
   }
 
   function removeToast(node) {
@@ -865,8 +875,9 @@
         <div style="margin-top:8px">${dialog.html || ''}</div>
         ${dialog.error ? `<div class="inline-error">${icon('warning', 13)}<div>${escapeHTML(dialog.error)}</div></div>` : ''}
         <div class="dialog-actions">
-          <button class="btn-secondary" data-action="close-dialog">取消</button>
-          <button class="btn-primary accent" data-action="confirm-dialog">${escapeHTML(dialog.confirmLabel || '确定')}</button>
+          <button class="btn-secondary" data-action="close-dialog">${escapeHTML(dialog.cancelLabel || '取消')}</button>
+          ${dialog.secondaryLabel && dialog.secondaryAction ? `<button class="btn-secondary" data-action="${escapeAttr(dialog.secondaryAction)}">${escapeHTML(dialog.secondaryLabel)}</button>` : ''}
+          ${dialog.hideConfirm ? '' : `<button class="btn-primary accent" data-action="confirm-dialog">${escapeHTML(dialog.confirmLabel || '确定')}</button>`}
         </div>
       `;
       return;

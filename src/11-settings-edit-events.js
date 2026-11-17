@@ -57,7 +57,7 @@
       const parsed = JSON.parse(text);
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(L('配置文件格式不正确。', 'Invalid config file.'));
       if (!('token' in parsed) && !('ai' in parsed) && !('blockedDomains' in parsed) && !('shortcuts' in parsed) && !('templates' in parsed) && !('saveTargets' in parsed)) {
-        throw new Error(L('这不是 Notion 速记的配置文件。', 'This is not a Notion Quick Capture config file.'));
+        throw new Error(L('这不是 NCF 的配置文件。', 'This is not an NCF config file.'));
       }
       storage.set(APP.storageKey, parsed);
       toast(L('配置已导入，正在刷新…', 'Config imported. Reloading…'), { type: 'success' });
@@ -360,7 +360,12 @@
     else if (state.settingsPage === 'templates') renderTemplateSettings();
     else if (state.settingsPage === 'targets') renderSaveTargetSettings();
     else if (state.settingsPage === 'cf-core') renderCFCoreSettings();
+    else if (state.settingsPage === 'cf-r2-gallery') renderCFR2GallerySettings();
     else if (state.settingsPage === 'cf-mail') renderCFMailSettings();
+    else if (state.settingsPage === 'cf-mail-docs') renderCFMailDocsSettings();
+    else if (state.settingsPage === 'cf-mail-inbox') renderCFMailInboxSettings();
+    else if (state.settingsPage === 'cf-mail-detail') renderCFMailDetailSettings();
+    else if (state.settingsPage === 'cf-version') renderVersionManagerSettings();
     else if (state.settingsPage === 'cf-cron') renderCFCronSettings();
     else if (state.settingsPage === 'cf-sync') renderCFSyncSettings();
     else if (state.settingsPage === 'forwarders') renderForwardersSettings();
@@ -523,8 +528,8 @@
             <button class="settings-row button-row" data-action="open-cf-page" data-page="cf-core">
               <span class="row-icon">${icon('cloud', 14)}</span>
               <span class="row-main">
-                <span class="row-title">${L('CF Worker 连接与 R2 永久图床', 'CF Worker & R2 Image Host')}</span>
-                <span class="row-sub">${cfWorkerReady() ? L(`已连接${config.cf?.r2Enabled ? ' · R2 图床已开启' : ' · 点击开启 R2 图床'}`, `Connected${config.cf?.r2Enabled ? ' · R2 ON' : ''}`) : L('突破 5MB 限制、永久图床外链与短链分享', 'Permanent R2 image URLs & share shortlinks')}</span>
+                <span class="row-title">${L('CF Worker 连接配置', 'CF Worker Connection')}</span>
+                <span class="row-sub">${cfWorkerReady() ? L(`已连接 · ${escapeHTML(hostnameOf(config.cf?.workerUrl) || config.cf?.workerUrl)} · 免费 AI 与设置云保存已启用`, 'Connected · Free AI & Auto Cloud Save ON') : L('配置 Worker 地址与密钥，启用免费 AI、设置云保存、图床与邮箱', 'Configure Worker URL & AUTH_TOKEN')}</span>
               </span>
               <span class="row-badge${cfWorkerReady() ? ' on' : ''}">${cfWorkerReady() ? L('已连接', 'Ready') : L('待配置', 'Setup')}</span>
               ${icon('chevronRight', 13)}
@@ -533,7 +538,15 @@
               <span class="row-icon">${icon('mail', 14)}</span>
               <span class="row-main">
                 <span class="row-title">${L('CF 临时邮箱与验证码提取', 'CF Temp Mail & OTP')}</span>
-                <span class="row-sub">${config.cf?.mailActiveAddress ? escapeHTML(config.cf.mailActiveAddress) : L('一键生成随机邮箱，自动弹窗提示验证码', 'Generate random email & auto-popup OTP codes')}</span>
+                <span class="row-sub">${getSavedMailAddresses().length ? L(`已生成 ${getSavedMailAddresses().length} 个邮箱 · 当前 ${escapeHTML(config.cf?.mailActiveAddress || getSavedMailAddresses()[0].address)}`, `${getSavedMailAddresses().length} mailboxes saved`) : L('一键生成随机邮箱，自动弹窗提示验证码', 'Generate random email & auto-popup OTP codes')}</span>
+              </span>
+              ${icon('chevronRight', 13)}
+            </button>
+            <button class="settings-row button-row" data-action="open-cf-page" data-page="cf-r2-gallery">
+              <span class="row-icon">${icon('image', 14)}</span>
+              <span class="row-main">
+                <span class="row-title">${L('CF R2 永久图床管理', 'CF R2 Image Host Manager')}</span>
+                <span class="row-sub">${L('独立图床（支持布局切换、名称/时间排序、复制外链、改名与删除）', 'Manage R2 images: layouts, sort, copy, rename & delete')}</span>
               </span>
               ${icon('chevronRight', 13)}
             </button>
@@ -552,6 +565,15 @@
                 <span class="row-title">${L('CF KV 多设备加密云同步', 'Encrypted Cloud Sync')}</span>
                 <span class="row-sub">${L('AES-GCM 口令端到端加密，跨设备一键恢复配置', 'E2EE config sync across computers')}</span>
               </span>
+              ${icon('chevronRight', 13)}
+            </button>
+            <button class="settings-row button-row" data-action="open-version-manager">
+              <span class="row-icon">${icon('refresh', 14)}</span>
+              <span class="row-main">
+                <span class="row-title">${L('版本管理与在线更新', 'Version & Cloud Update')}</span>
+                <span class="row-sub">${state.versionInfo?.hasUpdate ? L(`云端已发布 v${escapeHTML(state.versionInfo.remoteVersion)}，点击查看源码或一键更新`, `v${escapeHTML(state.versionInfo.remoteVersion)} available`) : L(`当前 v${APP.version} · 支持浏览器直接查看 CF 云端源码与一键更新`, `Current v${APP.version} · View CF source & 1-click update`)}</span>
+              </span>
+              ${state.versionInfo?.hasUpdate ? `<span class="row-badge update-alert">${L('发现新版本', 'Update')}</span>` : `<span class="row-badge">v${APP.version}</span>`}
               ${icon('chevronRight', 13)}
             </button>
           </div>
@@ -716,8 +738,8 @@
           <div class="about-box">
             <div class="about-mark">${icon('logo', 17)}</div>
             <div class="about-copy">
-              <div class="about-name">Notion 速记</div>
-              <div class="about-version">v${APP.version} · 数据直接写入你的 Notion</div>
+              <div class="about-name">NCF</div>
+              <div class="about-version">v${APP.version} · Notion × Cloudflare 云端工作台</div>
             </div>
             <a class="about-link" href="${APP.repoUrl}" target="_blank" rel="noopener" title="GitHub 仓库">${icon('external', 14)}</a>
           </div>
@@ -1461,8 +1483,23 @@
         openSubView('settings');
         break;
       case 'settings-page-back':
-        state.settingsPage = '';
-        renderSettings();
+        if (state.settingsPage === 'cf-mail-detail') {
+          state.settingsPage = 'cf-mail-inbox';
+          renderCFMailInboxSettings();
+        } else if (state.settingsPage === 'cf-mail-inbox') {
+          state.settingsPage = 'cf-mail';
+          renderCFMailSettings();
+        } else if (state.settingsPage === 'cf-mail-docs' && state.cfRuntime.docsFromPage === 'cf-mail') {
+          state.cfRuntime.docsFromPage = '';
+          state.settingsPage = 'cf-mail';
+          renderCFMailSettings();
+        } else if (state.settingsPage === 'cf-mail-docs' && state.cfRuntime.docsFromPage === 'tools') {
+          state.cfRuntime.docsFromPage = '';
+          closeSubView();
+        } else {
+          state.settingsPage = '';
+          renderSettings();
+        }
         break;
       case 'upgrade-schema':
         upgradeDatabaseSchema();
@@ -1894,7 +1931,9 @@
         const dialog = state.dialog;
         if (!dialog) break;
         const callback = dialog.onConfirm;
-        closeDialog();
+        if (!dialog.keepOpenOnConfirm) {
+          closeDialog();
+        }
         if (callback) {
           Promise.resolve()
             .then(callback)
@@ -1930,6 +1969,9 @@
       }
       // [#3, #4, #5, #6, #8, #9] Cloudflare Companion Actions
       case 'open-cf-page':
+        if (element.dataset.page === 'cf-mail-docs') {
+          state.cfRuntime.docsFromPage = element.dataset.from || '';
+        }
         openCFSettingsPage(element.dataset.page || 'cf-core');
         break;
       case 'open-temp-mail':
@@ -1951,12 +1993,36 @@
         const workerUrl = String(ui.subview?.querySelector('.cf-worker-url')?.value || '').trim();
         const workerToken = String(ui.subview?.querySelector('.cf-worker-token')?.value || '').trim();
         const r2PublicBase = String(ui.subview?.querySelector('.cf-r2-base')?.value || '').trim();
-        saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2PublicBase }) });
+        saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2PublicBase }) }, { fromCloudSync: true });
         renderComposer();
         refreshSettingsView();
-        toast(L('Cloudflare Worker 配置已保存', 'Cloudflare Worker config saved'), { type: 'success' });
+        if (cfWorkerReady()) {
+          pullAndMergeAutoCloudSettings({ workerUrl, workerToken, onConnect: true, silent: false })
+            .then(() => {
+              toast(L('Cloudflare 已连接 · 免费 AI 与云端设置同步已启用', 'Cloudflare connected · Free AI & Auto Cloud Save active!'), { type: 'success' });
+            });
+        } else {
+          toast(L('Cloudflare Worker 配置已保存', 'Cloudflare Worker config saved'), { type: 'success' });
+        }
         break;
       }
+      case 'toggle-cf-auto-sync': {
+        const nextAuto = state.config.cf?.autoCloudSync === false;
+        saveConfig({ cf: Object.assign({}, state.config.cf, { autoCloudSync: nextAuto }) }, { fromCloudSync: true });
+        refreshSettingsView();
+        if (nextAuto && cfWorkerReady()) {
+          pushAutoCloudSettingsNow({ silent: false });
+        } else {
+          toast(nextAuto ? L('已开启设置自动保存到 CF 云端', 'Auto cloud save enabled') : L('已暂停设置自动保存到 CF 云端', 'Auto cloud save paused'), { type: 'success' });
+        }
+        break;
+      }
+      case 'cf-settings-push-now':
+        pushAutoCloudSettingsNow({ silent: false });
+        break;
+      case 'cf-settings-pull-now':
+        pullAndMergeAutoCloudSettings({ forcePull: true, silent: false });
+        break;
       case 'test-cf-worker': {
         const workerUrl = String(ui.subview?.querySelector('.cf-worker-url')?.value || state.config.cf?.workerUrl || '').trim();
         const workerToken = String(ui.subview?.querySelector('.cf-worker-token')?.value || state.config.cf?.workerToken || '').trim();
@@ -1982,8 +2048,11 @@
       case 'cf-mail-generate':
         generateTempEmail();
         break;
+      case 'cf-mail-sync-addrs':
+        syncTempMailAddresses({ silent: false });
+        break;
       case 'cf-mail-fill':
-        fillTempMailIntoPage();
+        fillTempMailIntoPage(element.dataset.address || '');
         break;
       case 'cf-mail-refresh':
         refreshTempMailInbox({ silent: false });
@@ -1991,12 +2060,52 @@
       case 'cf-mail-clear':
         clearTempMailInbox();
         break;
-      case 'cf-mail-copy-addr':
-        if (state.config.cf?.mailActiveAddress) {
-          copyText(state.config.cf.mailActiveAddress);
-          toast(L('邮箱地址已复制', 'Email address copied'), { type: 'success' });
+      case 'cf-mail-copy-addr': {
+        const addrToCopy = String(element.dataset.address || state.config.cf?.mailActiveAddress || '').trim().toLowerCase();
+        if (addrToCopy) {
+          if (state.config.cf?.mailActiveAddress !== addrToCopy) {
+            saveConfig({ cf: Object.assign({}, state.config.cf, { mailActiveAddress: addrToCopy }) });
+            if (state.view === 'settings' && state.settingsPage === 'cf-mail') refreshSettingsView();
+          }
+          copyText(addrToCopy);
+          toast(L(`邮箱地址已复制：${addrToCopy}`, 'Email address copied'), { type: 'success' });
         }
         break;
+      }
+      case 'cf-mail-open-inbox':
+        openMailboxInbox(element.dataset.address || '');
+        break;
+      case 'cf-mail-delete-addr':
+        deleteTempEmailAddress(element.dataset.address || '');
+        break;
+      case 'cf-mail-open-detail':
+        openMailMessageDetail(element.dataset.id || '');
+        break;
+      case 'cf-mail-detail-mode':
+        state.cfRuntime.mailDetailView = element.dataset.mode === 'text' ? 'text' : 'html';
+        refreshSettingsView();
+        break;
+      case 'cf-mail-delete-msg':
+        deleteSingleMailMessage(element.dataset.id || '');
+        break;
+      case 'cf-mail-page': {
+        const nextPg = Math.max(1, parseInt(element.dataset.page || '1', 10) || 1);
+        state.cfRuntime.mailPage = nextPg;
+        refreshTempMailInbox({ page: nextPg, silent: false });
+        break;
+      }
+      case 'copy-mail-api-curl': {
+        const epId = element.dataset.ep || '';
+        const withTok = element.dataset.withToken === '1';
+        const meta = buildMailApiEndpointsMeta();
+        const found = meta.endpoints.find((x) => x.id === epId);
+        if (found) {
+          const tok = withTok ? (String(state.config?.cf?.workerToken || '').trim() || '<AUTH_TOKEN>') : '<AUTH_TOKEN>';
+          copyText(found.curlTpl.replace(/__TOKEN__/g, tok));
+          toast(L(withTok ? '已复制带密钥的 cURL 命令' : '已复制示例 cURL 命令', 'cURL command copied!'), { type: 'success' });
+        }
+        break;
+      }
       case 'cf-mail-copy-code':
         if (element.dataset.code) {
           copyText(element.dataset.code);
@@ -2005,6 +2114,25 @@
         break;
       case 'cf-mail-save-notion':
         saveMailMessageToNotion(element.dataset.id || '');
+        break;
+      case 'open-version-manager':
+        openVersionManager();
+        break;
+      case 'version-check-now':
+        checkScriptVersion({ silent: false });
+        break;
+      case 'version-install-update':
+      case 'version-open-code':
+        if (element.dataset.url) openExternal(element.dataset.url);
+        break;
+      case 'version-copy-url':
+        if (element.dataset.url) {
+          copyText(element.dataset.url);
+          toast(L('链接已复制到剪贴板', 'URL copied'), { type: 'success' });
+        }
+        break;
+      case 'version-copy-code':
+        copyLatestCloudScriptCode();
         break;
       case 'toggle-cf-mail-poll': {
         const nextPoll = state.config.cf?.mailAutoPoll === false;
@@ -2134,6 +2262,33 @@
       case 'remove-web-hl':
         removeWebHighlightById(element.dataset.id || '');
         break;
+      case 'upgrade-temp-hl':
+        upgradeTemporaryHighlightToPermanent(element.dataset.id || '');
+        break;
+      case 'clear-page-highlights':
+        clearAllPageHighlights();
+        break;
+      case 'change-web-hl-color': {
+        const hlId = element.dataset.id || '';
+        const col = element.dataset.color || 'yellow';
+        if (hlId) {
+          document.querySelectorAll(`mark[data-nqc-hl-id="${hlId}"]`).forEach((m) => m.setAttribute('data-nqc-hl', col));
+          if (tempHighlightsMap.has(hlId)) {
+            tempHighlightsMap.get(hlId).color = col;
+          }
+          const pk = normalizePageUrl(location.href);
+          const prev = state.pageStore[pk];
+          if (prev && Array.isArray(prev.highlights)) {
+            state.pageStore[pk] = Object.assign({}, prev, {
+              highlights: prev.highlights.map((h) => h.id === hlId ? Object.assign({}, h, { color: col }) : h),
+              updatedAt: Date.now()
+            });
+            persistPageStore();
+          }
+          ui.hlPopover?.querySelectorAll('.hl-dot').forEach((d) => d.classList.toggle('active', d.dataset.color === col));
+        }
+        break;
+      }
       case 'save-reading-bookmark':
         saveReadingProgressBookmark();
         break;
@@ -2149,12 +2304,16 @@
       case 'linuxdo-save-full':
         archiveLinuxDoTopic('full');
         break;
-      case 'grab-img-notion':
-        if (hoveredPageImg) grabWebImage(hoveredPageImg, 'notion');
+      case 'grab-img-notion': {
+        const targetImg = hoveredPageImg || ui.imgGrabPill?._targetImg;
+        if (targetImg) grabWebImage(targetImg, 'notion');
         break;
-      case 'grab-img-r2':
-        if (hoveredPageImg) grabWebImage(hoveredPageImg, 'r2');
+      }
+      case 'grab-img-r2': {
+        const targetImg = hoveredPageImg || ui.imgGrabPill?._targetImg;
+        if (targetImg) grabWebImage(targetImg, 'r2');
         break;
+      }
       case 'toggle-fwd-switch': {
         const k = element.dataset.key;
         if (!k) break;
@@ -2176,8 +2335,8 @@
         const nextFwd = collectForwardersFormPatch();
         saveConfig({ forwarders: nextFwd });
         const sample = {
-          title: 'Notion 速记转发测试',
-          content: '这是一条来自「Notion 速记 · Quick Capture」的多端联动连通测试消息。',
+          title: 'NCF 转发测试',
+          content: '这是一条来自「NCF · Notion × Cloudflare」的多端联动连通测试消息。',
           sourceUrl: location.href,
           tags: ['测试']
         };
@@ -2229,6 +2388,175 @@
             .catch((err) => toast(err.message, { type: 'error' }));
         }
         break;
+      // Selection Pill Quick Actions & "工具" Tab Actions
+      case 'schedule-selection-push': {
+        const selText = state.selection?.text || window.getSelection()?.toString().trim() || '';
+        openScheduledPushDialog({ text: selText, source: currentPageSource() });
+        break;
+      }
+      case 'select-push-preset': {
+        const presetId = element.dataset.preset || '30m';
+        const { ts } = computePresetReminder(presetId);
+        if (ts && ui.dialogCard) {
+          const dtInput = ui.dialogCard.querySelector('.push-custom-dt');
+          if (dtInput) dtInput.value = toLocalDatetimeInputValue(ts);
+          ui.dialogCard.querySelectorAll('.push-preset-btn').forEach((btn) => {
+            btn.classList.toggle('active', btn.dataset.preset === presetId);
+          });
+        }
+        break;
+      }
+      case 'push-open-channel-settings': {
+        closeDialog();
+        const targetPage = cfWorkerReady() ? 'cf-cron' : 'cf-core';
+        if (!state.panelOpen) openPanel('capture', { allowDisconnected: true });
+        openCFSettingsPage(targetPage);
+        break;
+      }
+      case 'push-send-immediately':
+        submitScheduledPushFromDialog(true).catch((err) => {
+          toast(err.message || L('推送失败', 'Push failed'), { type: 'error' });
+        });
+        break;
+      case 'cancel-cf-reminder':
+        cancelCFReminder(element.dataset.id || '');
+        break;
+      case 'quick-highlight-selection': {
+        openHighlightChoiceDialog();
+        break;
+      }
+      case 'pick-hl-dialog-color': {
+        const col = element.dataset.color || 'yellow';
+        if (state.dialog?.hlContext) {
+          state.dialog.hlContext.color = col;
+        }
+        saveConfig({ highlightColor: col });
+        ui.dialogCard?.querySelectorAll('[data-action="pick-hl-dialog-color"]').forEach((dot) => {
+          dot.classList.toggle('active', dot.dataset.color === col);
+        });
+        break;
+      }
+      case 'apply-highlight-mode': {
+        const isTemp = element.dataset.persistence === 'temporary';
+        const ctx = state.dialog?.hlContext || {};
+        const color = ctx.color || state.config.highlightColor || 'yellow';
+        if (!isTemp) {
+          state.config.webHighlight = true;
+          state.mini.highlightOnSave = true;
+        }
+        const hl = recordWebHighlightFromSelection({
+          exactText: ctx.exactText || state.selection?.text || '',
+          range: ctx.range || null,
+          color,
+          temporary: isTemp,
+          note: ''
+        });
+        closeDialog();
+        try { window.getSelection?.()?.removeAllRanges?.(); } catch (_) {}
+        if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+        if (hl) {
+          toast(
+            isTemp
+              ? L('已添加临时高亮标记（刷新或重开网页后自动清除）', 'Added temporary highlight (clears on reload)')
+              : L('已添加永久高亮标记（重开网页自动恢复，不会清除）', 'Added permanent highlight (persists across reloads)'),
+            { type: 'success' }
+          );
+        }
+        break;
+      }
+      case 'open-tools-from-pill': {
+        const savedSel = state.selection;
+        openPanel('tools', { allowDisconnected: true });
+        if (savedSel) state.selection = savedSel;
+        renderToolsPane();
+        break;
+      }
+      case 'tools-save-cf-quick': {
+        const workerUrl = String(ui.toolsPane?.querySelector('.tools-cf-url')?.value || '').trim();
+        const workerToken = String(ui.toolsPane?.querySelector('.tools-cf-token')?.value || '').trim();
+        if (!workerUrl || !workerToken) {
+          toast(L('请填写 Worker 地址与访问密钥', 'Enter Worker URL and AUTH_TOKEN'), { type: 'error' });
+          break;
+        }
+        saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2Enabled: true }) }, { fromCloudSync: true });
+        renderToolsPane();
+        pullAndMergeAutoCloudSettings({ workerUrl, workerToken, onConnect: true, silent: false })
+          .then(() => {
+            renderToolsPane();
+            toast(L('Cloudflare 云端工具、免费 AI 与云端设置同步已启用！', 'Cloudflare Companion, Free AI & Auto Sync enabled!'), { type: 'success' });
+          });
+        break;
+      }
+      case 'tools-pick-r2-file':
+        ui.toolsPane?.querySelector('.tools-r2-file-input')?.click();
+        break;
+      case 'r2-pick-upload':
+        ui.subview?.querySelector('.r2-gallery-file-input')?.click();
+        break;
+      case 'r2-refresh-list':
+        loadR2GalleryItems({ silent: false });
+        break;
+      case 'r2-set-layout': {
+        const nextLayout = ['grid-2', 'grid-3', 'list'].includes(element.dataset.layout) ? element.dataset.layout : 'grid-2';
+        saveConfig({ cf: Object.assign({}, state.config.cf, { r2Layout: nextLayout }) });
+        refreshSettingsView();
+        break;
+      }
+      case 'r2-preview-img':
+        previewR2GalleryImage(element.dataset.key || '');
+        break;
+      case 'r2-copy-md': {
+        const it = (state.cfRuntime.r2Items || []).find((x) => x.key === element.dataset.key);
+        if (it?.markdown) {
+          copyText(it.markdown);
+          toast(L(`已复制 Markdown：${it.name}`, 'Markdown copied!'), { type: 'success' });
+        }
+        break;
+      }
+      case 'r2-copy-url': {
+        const it = (state.cfRuntime.r2Items || []).find((x) => x.key === element.dataset.key);
+        if (it?.url) {
+          copyText(it.url);
+          toast(L('已复制图片直链 URL', 'Image URL copied!'), { type: 'success' });
+        }
+        break;
+      }
+      case 'r2-edit-name':
+        openRenameR2ItemDialog(element.dataset.key || '');
+        break;
+      case 'r2-delete-item':
+        confirmDeleteR2Item(element.dataset.key || '');
+        break;
+      case 'copy-last-r2-md':
+        if (state.cfRuntime.lastR2Markdown) {
+          copyText(state.cfRuntime.lastR2Markdown);
+          toast(L('Markdown 外链已复制', 'Markdown link copied'), { type: 'success' });
+        }
+        break;
+      case 'tools-forward-selection': {
+        const sel = String(state.selection?.text || '').trim();
+        if (!sel) break;
+        dispatchForwardersForRecord({
+          title: truncate(sel.split('\n')[0] || document.title || '划词摘录', 48),
+          content: sel,
+          sourceUrl: location.href,
+          tags: ['划词转发']
+        })
+          .then((res) => {
+            if (res.okList.length) toast(L(`已转发至：${res.okList.join(' / ')}`, `Forwarded to ${res.okList.join(', ')}`), { type: 'success' });
+            if (res.errList.length) toast(res.errList[0], { type: 'error' });
+          })
+          .catch((err) => toast(err.message, { type: 'error' }));
+        break;
+      }
+      case 'tools-anki-selection': {
+        const sel = String(state.selection?.text || '').trim();
+        if (!sel) break;
+        sendToAnkiConnect(sel, `来源：${document.title || ''}\n${location.href}`, ['网页摘录'])
+          .then(() => toast(L('已制卡加入 Anki！', 'Card added to Anki!'), { type: 'success' }))
+          .catch((err) => toast(err.message, { type: 'error' }));
+        break;
+      }
       default:
         break;
     }
@@ -2395,16 +2723,25 @@
       }).catch(() => {});
     }, true);
 
-    // Paste image directly into composer (Cmd/Ctrl + V)
+    // Paste image directly into composer, R2 Tools tab, or R2 Gallery (Cmd/Ctrl + V)
     ui.root.addEventListener('paste', (event) => {
-      if (!state.panelOpen || state.tab !== 'capture' || state.view !== 'main') return;
+      if (!state.panelOpen) return;
+      const inGallery = state.view === 'settings' && state.settingsPage === 'cf-r2-gallery';
+      const inMain = state.view === 'main' && (state.tab === 'capture' || state.tab === 'tools');
+      if (!inGallery && !inMain) return;
       const items = Array.from(event.clipboardData?.items || []);
       const imageItem = items.find((item) => item.kind === 'file' && /^image\//.test(item.type || ''));
       if (!imageItem) return;
       const file = imageItem.getAsFile();
       if (!file) return;
       event.preventDefault();
-      attachComposerImage(file, { announce: true });
+      if (inGallery || state.tab === 'tools') {
+        uploadDirectToolImageToR2(file).then(() => {
+          if (state.view === 'settings' && state.settingsPage === 'cf-r2-gallery') refreshSettingsView();
+        });
+      } else {
+        attachComposerImage(file, { announce: true });
+      }
     });
 
     // Drag & drop image directly onto composer
@@ -2547,6 +2884,21 @@
       return;
     }
 
+    // Auto-persist CF notification channel URLs / keys as user types so navigating back never loses input
+    if (state.view === 'settings' && state.settingsPage === 'cf-cron' && /^cf-(ch|digest)-/.test(Array.from(target.classList).find((c) => c.startsWith('cf-')) || '')) {
+      const draftPatch = collectCFCronFormPatch();
+      if (draftPatch) saveConfig({ cf: draftPatch });
+      return;
+    }
+
+    if (state.view === 'settings' && state.settingsPage === 'cf-core' && /^cf-(worker|r2)-/.test(Array.from(target.classList).find((c) => c.startsWith('cf-')) || '')) {
+      const workerUrl = String(ui.subview?.querySelector('.cf-worker-url')?.value ?? state.config.cf?.workerUrl ?? '').trim();
+      const workerToken = String(ui.subview?.querySelector('.cf-worker-token')?.value ?? state.config.cf?.workerToken ?? '').trim();
+      const r2PublicBase = String(ui.subview?.querySelector('.cf-r2-base')?.value ?? state.config.cf?.r2PublicBase ?? '').trim();
+      saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2PublicBase }) });
+      return;
+    }
+
     if (state.ai.view === 'model' && state.ai.draft && target.classList.contains('ai-field')) {
       const field = target.classList.contains('ai-field-base') ? 'baseUrl'
         : target.classList.contains('ai-field-key') ? 'apiKey'
@@ -2623,6 +2975,18 @@
       return;
     }
 
+    if (target.classList.contains('r2-search-input')) {
+      const caret = target.selectionStart ?? target.value.length;
+      state.cfRuntime.r2Search = target.value;
+      refreshSettingsView();
+      const nextInput = ui.subview?.querySelector('.r2-search-input');
+      if (nextInput) {
+        nextInput.focus({ preventScroll: true });
+        try { nextInput.setSelectionRange(caret, caret); } catch (_) {}
+      }
+      return;
+    }
+
     if (target.classList.contains('dialog-token') && state.dialog) {
       state.dialog.token = target.value;
       state.dialog.error = '';
@@ -2654,6 +3018,37 @@
       const file = target.files?.[0] || null;
       target.value = '';
       if (file) attachComposerImage(file);
+      return;
+    }
+
+    if (target.classList.contains('r2-sort-select')) {
+      const nextSort = target.value || 'time-desc';
+      saveConfig({ cf: Object.assign({}, state.config.cf, { r2SortBy: nextSort }) });
+      refreshSettingsView();
+      return;
+    }
+
+    if (target.classList.contains('ai-cf-quick-model')) {
+      const nextModel = target.value || '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+      const liveInput = ui.subview?.querySelector('.ai-ask-input');
+      if (liveInput) state.ai.question = liveInput.value;
+      saveConfig({ cf: Object.assign({}, state.config.cf, { aiModel: nextModel }) });
+      renderAIView();
+      toast(L(`已切换 Cloudflare 免费模型：${shortCFModelLabel(nextModel)}`, `Switched to ${shortCFModelLabel(nextModel)}`), { type: 'success' });
+      return;
+    }
+
+    if (target.classList.contains('tools-r2-file-input') || target.classList.contains('r2-gallery-file-input')) {
+      const files = Array.from(target.files || []);
+      target.value = '';
+      (async () => {
+        for (const file of files) {
+          await uploadDirectToolImageToR2(file);
+        }
+        if (state.view === 'settings' && state.settingsPage === 'cf-r2-gallery') {
+          refreshSettingsView();
+        }
+      })();
       return;
     }
 

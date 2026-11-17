@@ -1,6 +1,6 @@
 /**
- * Notion 速记 · Quick Capture — Cloudflare Companion Worker
- * =========================================================
+ * NCF (Notion × Cloudflare) — Serverless Cloud Companion Worker
+ * ==============================================================
  * 100% Free-Tier friendly Cloudflare Worker providing:
  *  - [#3] R2 Permanent Image Hosting (`POST /api/r2/upload`, public `GET /r2/:key+`)
  *  - [#4] Temp Mail Receiver (`email()` Catch-All + OTP code & verify link extraction + `/api/mail/*`)
@@ -22,7 +22,7 @@
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-NQC-Filename, X-NQC-Content-Type',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key, X-NQC-Filename, X-NQC-Content-Type, X-NQC-Version, X-NQC-Changelog',
   'Access-Control-Max-Age': '86400'
 };
 
@@ -91,7 +91,15 @@ function verifyAuth(request, env) {
     return { ok: false, status: 500, error: '服务端尚未配置 AUTH_TOKEN 环境变量' };
   }
   const auth = request.headers.get('Authorization') || '';
-  const token = auth.replace(/^Bearer\s+/i, '').trim();
+  let token = auth.replace(/^Bearer\s+/i, '').trim();
+  if (!token) {
+    token = String(request.headers.get('X-API-Key') || '').trim();
+  }
+  if (!token) {
+    try {
+      token = String(new URL(request.url).searchParams.get('token') || '').trim();
+    } catch (_) {}
+  }
   if (!timingSafeEqualStr(token, expected)) {
     return { ok: false, status: 401, error: 'Worker 密钥校验失败（401 Unauthorized）' };
   }
@@ -177,7 +185,7 @@ async function sendEmailNotification(channel, payload, env) {
       <h2 style="margin:0 0 14px;font-size:18px;color:#1f1d1a">${escapeHTML(subject)}</h2>
       <div style="white-space:pre-wrap;line-height:1.68;font-size:14px;color:#3d3831">${escapeHTML(payload.body || '')}</div>
       ${payload.url ? `<div style="margin-top:18px"><a href="${escapeHTML(payload.url)}" style="display:inline-block;padding:8px 16px;background:#dd6848;color:#fff;text-decoration:none;border-radius:8px;font-size:13px;font-weight:600">打开链接查看 →</a></div>` : ''}
-      <div style="margin-top:20px;padding-top:12px;border-top:1px solid #ebe5dc;font-size:11px;color:#8c8479">由 Notion 速记 · Cloudflare Worker 自动发送</div>
+      <div style="margin-top:20px;padding-top:12px;border-top:1px solid #ebe5dc;font-size:11px;color:#8c8479">由 NCF · Cloudflare Worker 自动发送</div>
     </div>
   `;
 
@@ -307,28 +315,39 @@ function decodeTransferBody(rawBody, encoding = '', charset = 'utf-8') {
   return rawBody;
 }
 
-function stripHtmlToText(html) {
-  return String(html || '')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
-    .replace(/<[^>]+>/g, ' ')
+function decodeHtmlEntities(input) {
+  return String(input || '')
+    .replace(/&#x([0-9a-fA-F]{1,6});/g, (_m, hex) => {
+      try { return String.fromCodePoint(parseInt(hex, 16)); } catch (_) { return _m; }
+    })
+    .replace(/&#([0-9]{1,7});/g, (_m, dec) => {
+      try { return String.fromCodePoint(parseInt(dec, 10)); } catch (_) { return _m; }
+    })
     .replace(/&nbsp;/gi, ' ')
     .replace(/&amp;/gi, '&')
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"')
+    .replace(/&(apos|#39);/gi, "'");
+}
+
+function stripHtmlToText(html) {
+  const cleaned = String(html || '')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<head[\s\S]*?<\/head>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|tr|h[1-6]|blockquote|section|article|header|footer|table)>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ');
+  return decodeHtmlEntities(cleaned)
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
 
-function parseRawEmail(rawText) {
-  const splitIdx = rawText.search(/\r?\n\r?\n/);
-  const rawHeaders = splitIdx >= 0 ? rawText.slice(0, splitIdx) : rawText;
-  const rawBody = splitIdx >= 0 ? rawText.slice(splitIdx).replace(/^\r?\n\r?\n/, '') : '';
-  const unfolded = rawHeaders.replace(/\r?\n[ \t]+/g, ' ');
+function parseHeaderBlock(rawHeaders) {
+  const unfolded = String(rawHeaders || '').replace(/\r?\n[ \t]+/g, ' ');
   const headers = {};
   for (const line of unfolded.split(/\r?\n/)) {
     const colon = line.indexOf(':');
@@ -337,52 +356,75 @@ function parseRawEmail(rawText) {
       headers[k] = line.slice(colon + 1).trim();
     }
   }
+  return headers;
+}
+
+function extractMimeBodies(contentType, transferEncoding, rawBody, fallbackCharset = 'utf-8', depth = 0) {
+  const result = { textBody: '', htmlBody: '' };
+  if (depth > 6 || !rawBody) return result;
+
+  const charsetMatch = /charset="?([^";\s]+)"?/i.exec(contentType || '');
+  const charset = charsetMatch ? charsetMatch[1] : fallbackCharset;
+  const boundaryMatch = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentType || '');
+
+  if (/multipart\//i.test(contentType || '') && boundaryMatch) {
+    const boundary = boundaryMatch[1] || boundaryMatch[2];
+    const parts = rawBody.split(`--${boundary}`);
+    for (const part of parts.slice(1)) {
+      const trimmedLead = part.replace(/^[ \t]*\r?\n/, '');
+      if (part.startsWith('--') || trimmedLead.startsWith('--')) break;
+      const pIdx = trimmedLead.search(/\r?\n\r?\n/);
+      if (pIdx < 0) continue;
+      const pHeaders = parseHeaderBlock(trimmedLead.slice(0, pIdx));
+      const pContent = trimmedLead.slice(pIdx).replace(/^\r?\n\r?\n/, '').replace(/\r?\n$/, '');
+      const pDisp = pHeaders['content-disposition'] || '';
+      if (/^attachment\b/i.test(pDisp) && !/text\/(plain|html)/i.test(pHeaders['content-type'] || '')) continue;
+      const nested = extractMimeBodies(
+        pHeaders['content-type'] || 'text/plain',
+        pHeaders['content-transfer-encoding'] || '',
+        pContent,
+        charset,
+        depth + 1
+      );
+      if (nested.textBody && !result.textBody) result.textBody = nested.textBody;
+      if (nested.htmlBody && !result.htmlBody) result.htmlBody = nested.htmlBody;
+    }
+    return result;
+  }
+
+  const decoded = decodeTransferBody(rawBody, transferEncoding, charset);
+  if (/text\/html/i.test(contentType || '')) {
+    result.htmlBody = decoded.trim();
+  } else if (/text\/plain/i.test(contentType || '') || !contentType) {
+    result.textBody = decoded.trim();
+  }
+  return result;
+}
+
+function parseRawEmail(rawText) {
+  const splitIdx = rawText.search(/\r?\n\r?\n/);
+  const rawHeaders = splitIdx >= 0 ? rawText.slice(0, splitIdx) : rawText;
+  const rawBody = splitIdx >= 0 ? rawText.slice(splitIdx).replace(/^\r?\n\r?\n/, '') : '';
+  const headers = parseHeaderBlock(rawHeaders);
 
   const subject = decodeMimeWords(headers['subject'] || '(无主题)');
   const from = decodeMimeWords(headers['from'] || '');
   const contentType = headers['content-type'] || 'text/plain';
   const transferEncoding = headers['content-transfer-encoding'] || '';
-  const charsetMatch = /charset="?([^";\s]+)"?/i.exec(contentType);
-  const charset = charsetMatch ? charsetMatch[1] : 'utf-8';
-  const boundaryMatch = /boundary="?([^";]+)"?/i.exec(contentType);
+  const { textBody, htmlBody } = extractMimeBodies(contentType, transferEncoding, rawBody, 'utf-8', 0);
 
-  let textBody = '';
-  let htmlBody = '';
-
-  if (boundaryMatch) {
-    const boundary = boundaryMatch[1];
-    const parts = rawBody.split(`--${boundary}`);
-    for (const part of parts.slice(1)) {
-      if (part.startsWith('--')) break;
-      const pIdx = part.search(/\r?\n\r?\n/);
-      if (pIdx < 0) continue;
-      const pHead = part.slice(0, pIdx).replace(/\r?\n[ \t]+/g, ' ');
-      const pContent = part.slice(pIdx).replace(/^\r?\n\r?\n/, '').replace(/\r?\n$/, '');
-      const pType = (/content-type:\s*([^\r\n]+)/i.exec(pHead)?.[1] || 'text/plain').trim();
-      const pEnc = (/content-transfer-encoding:\s*([^\r\n]+)/i.exec(pHead)?.[1] || '').trim();
-      const pCharset = /charset="?([^";\s]+)"?/i.exec(pType)?.[1] || charset;
-      if (/text\/plain/i.test(pType) && !textBody) {
-        textBody = decodeTransferBody(pContent, pEnc, pCharset).trim();
-      } else if (/text\/html/i.test(pType) && !htmlBody) {
-        htmlBody = decodeTransferBody(pContent, pEnc, pCharset).trim();
-      }
-    }
-  } else {
-    const decoded = decodeTransferBody(rawBody, transferEncoding, charset);
-    if (/text\/html/i.test(contentType)) htmlBody = decoded;
-    else textBody = decoded;
-  }
-
-  const cleanText = textBody || stripHtmlToText(htmlBody);
-  const verifyLinkSource = `${htmlBody}\n${textBody}`;
+  const looksLikeHtmlInText = !htmlBody && /<\s*(?:!doctype|html|body|table|div|p|a|span)\b/i.test(textBody);
+  const finalHtml = (htmlBody || (looksLikeHtmlInText ? textBody : '')).trim();
+  const cleanText = (looksLikeHtmlInText ? stripHtmlToText(textBody) : (textBody || stripHtmlToText(finalHtml))).trim();
+  const verifyLinkSource = `${decodeHtmlEntities(finalHtml)}\n${textBody}`;
   const linkMatches = verifyLinkSource.match(/https?:\/\/[^\s"'<>)\]]+/gi) || [];
-  const verifyUrl = linkMatches.find((u) => /(verify|confirm|activate|magic|token=|code=|auth|callback|login)/i.test(u) && !/\.(png|jpg|jpeg|gif|svg|css|js)(\?|$)/i.test(u)) || '';
+  const verifyUrl = linkMatches.find((u) => /(verify|confirm|activate|magic|token=|code=|auth|callback|login|reset)/i.test(u) && !/\.(png|jpg|jpeg|gif|svg|webp|css|js|ico|woff2?)(\?|$)/i.test(u)) || '';
 
-  const codeContext = `${subject}\n${cleanText.slice(0, 2400)}`;
+  const codeContext = `${subject}\n${cleanText.slice(0, 3200)}`;
   let code = '';
   const contextualPatterns = [
-    /(?:验证码|校验码|安全码|动态码|确认码|verification\s*code|security\s*code|passcode|one[-\s]?time\s*code|otp)[^0-9A-Za-z]{0,24}\b([0-9]{4,8}|[A-Z0-9]{6,8})\b/i,
-    /\b([0-9]{4,8})\b[^0-9\n]{0,24}(?:是您的验证码|为您的验证码|is your (?:verification|security|login) code)/i
+    /(?:验证码|校验码|安全码|动态码|确认码|verification\s*code|security\s*code|passcode|one[-\s]?time\s*code|otp)[^0-9A-Za-z]{0,28}\b([0-9]{4,8}|[A-Z0-9]{6,8})\b/i,
+    /\b([0-9]{4,8})\b[^0-9\n]{0,28}(?:是您的验证码|为您的验证码|is your (?:verification|security|login) code)/i
   ];
   for (const pattern of contextualPatterns) {
     const m = pattern.exec(codeContext);
@@ -401,7 +443,9 @@ function parseRawEmail(rawText) {
   return {
     subject,
     from,
-    text: cleanText.slice(0, 12000),
+    text: cleanText.slice(0, 24000),
+    html: finalHtml.slice(0, 160000),
+    isHtml: Boolean(finalHtml),
     code,
     verifyUrl
   };
@@ -587,7 +631,7 @@ async function generateAndSendDigest(config, env, options = {}) {
   }
 
   const dispatchResult = await dispatchNotifications(config.channels || {}, {
-    title: `📚 Notion 速记每日回顾 · ${localDateTimeParts(config.timezone || 'Asia/Shanghai').date}`,
+    title: `📚 NCF 每日知识回顾 · ${localDateTimeParts(config.timezone || 'Asia/Shanghai').date}`,
     body: lines.join('\n'),
     url: config.databaseUrl || ''
   }, env);
@@ -647,7 +691,7 @@ function renderSharePageHTML(share, options = {}) {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>${title} · Notion 速记分享</title>
+  <title>${title} · NCF 私密分享</title>
   <style>
     :root{color-scheme:light dark;--bg:#f6f3ee;--card:#fffdfa;--ink:#1f1d1a;--sub:#787166;--line:#e7e0d5;--accent:#dd6848}
     @media(prefers-color-scheme:dark){:root{--bg:#161513;--card:#201e1b;--ink:#f3efe8;--sub:#9c9488;--line:#332f2a}}
@@ -675,8 +719,654 @@ function renderSharePageHTML(share, options = {}) {
 <body>
   <div class="wrap">
     ${mainCard}
-    <div class="foot">Notion 速记 · Quick Capture 私密短链分享</div>
+    <div class="foot">NCF · Notion × Cloudflare 私密短链分享</div>
   </div>
+</body>
+</html>`;
+}
+
+// ============================================================================
+// [#Version] Online Userscript Hosting & Browser Code Viewer Helpers
+// ============================================================================
+
+async function readReleaseBundle(env) {
+  let meta = null;
+  let code = '';
+  if (env.KV) {
+    const rawMeta = await env.KV.get('release:meta');
+    if (rawMeta) {
+      try { meta = JSON.parse(rawMeta); } catch (_) {}
+    }
+  }
+  if (env.R2_BUCKET) {
+    const obj = await env.R2_BUCKET.get('releases/notion-quick-capture.user.js');
+    if (obj && typeof obj.text === 'function') code = await obj.text();
+  }
+  if (!code && env.KV) {
+    code = (await env.KV.get('release:code')) || '';
+  }
+  return { meta, code };
+}
+
+function renderCodeViewerPageHTML(meta, code, origin) {
+  const version = meta?.version || '未发布';
+  const updatedAtStr = meta?.updatedAt ? new Date(meta.updatedAt).toLocaleString('zh-CN', { hour12: false }) : '';
+  const sizeKb = code ? `${(new TextEncoder().encode(code).length / 1024).toFixed(1)} KB` : '0 KB';
+  const lineCount = code ? code.split('\n').length : 0;
+  const changelog = String(meta?.changelog || '').trim();
+  const installUrl = `${origin}/notion-quick-capture.user.js`;
+  const rawUrl = `${origin}/script/raw.txt`;
+
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>NCF v${escapeHTML(version)} · 在线源码与一键更新</title>
+  <style>
+    :root{color-scheme:light dark;--bg:#f6f3ee;--card:#fffdfa;--ink:#1f1d1a;--sub:#787166;--line:#e7e0d5;--accent:#dd6848;--code-bg:#191816;--code-ink:#f3efe8}
+    @media(prefers-color-scheme:dark){:root{--bg:#141311;--card:#1e1c19;--ink:#f3efe8;--sub:#9c9488;--line:#312d28;--code-bg:#11100e}}
+    *{box-sizing:border-box}
+    body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.6}
+    .topbar{position:sticky;top:0;z-index:20;background:var(--card);border-bottom:1px solid var(--line);padding:14px 20px;box-shadow:0 8px 28px -18px rgba(0,0,0,.18)}
+    .topbar-inner{max-width:1180px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+    .brand{display:flex;align-items:center;gap:10px}
+    .logo{width:34px;height:34px;border-radius:10px;background:#1f1d1a;color:#fff;display:inline-flex;align-items:center;justify-content:center;font-weight:800;font-size:17px}
+    .title{font-weight:700;font-size:16px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+    .v-badge{font-size:11.5px;font-weight:700;padding:2px 8px;border-radius:6px;border:1px solid rgba(221,104,72,.42);background:rgba(221,104,72,.12);color:var(--accent)}
+    .meta{font-size:12px;color:var(--sub)}
+    .actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+    .btn{display:inline-flex;align-items:center;gap:6px;height:36px;padding:0 14px;border-radius:9px;border:1px solid var(--line);background:var(--card);color:var(--ink);font-size:13px;font-weight:600;text-decoration:none;cursor:pointer;transition:transform .12s ease,opacity .12s ease}
+    .btn:hover{opacity:.92}
+    .btn:active{transform:scale(.98)}
+    .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+    .wrap{max-width:1180px;margin:18px auto 44px;padding:0 20px;display:flex;flex-direction:column;gap:14px}
+    .changelog{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 18px}
+    .changelog h2{margin:0 0 6px;font-size:13.5px;color:var(--ink)}
+    .changelog div{white-space:pre-wrap;font-size:13px;color:var(--sub)}
+    .code-card{background:var(--code-bg);border:1px solid var(--line);border-radius:16px;overflow:hidden}
+    .code-head{padding:10px 16px;border-bottom:1px solid rgba(255,255,255,.09);color:#b7b0a4;font-size:12px;display:flex;justify-content:space-between;align-items:center}
+    pre{margin:0;padding:18px;overflow-x:auto;color:var(--code-ink);font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12.5px;line-height:1.58;tab-size:2}
+    .empty{padding:40px 20px;text-align:center;color:var(--sub)}
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="logo" style="width:auto;padding:0 9px;font-size:13px;letter-spacing:.04em">NCF</span>
+        <div>
+          <div class="title">
+            <span>NCF · 在线代码与版本管理</span>
+            <span class="v-badge">v${escapeHTML(version)}</span>
+          </div>
+          <div class="meta">${updatedAtStr ? `更新时间：${escapeHTML(updatedAtStr)} · ` : ''}${lineCount} 行 · ${sizeKb}</div>
+        </div>
+      </div>
+      <div class="actions">
+        ${code ? `
+          <a class="btn primary" href="${escapeHTML(installUrl)}">⚡ 一键安装 / 更新到 Tampermonkey</a>
+          <button class="btn" id="copy-btn" type="button">📋 一键复制全部源码</button>
+          <a class="btn" href="${escapeHTML(rawUrl)}" target="_blank" rel="noopener">📄 纯文本 Raw</a>
+        ` : ''}
+      </div>
+    </div>
+  </header>
+  <main class="wrap">
+    ${changelog ? `
+      <section class="changelog">
+        <h2>本次更新说明 (v${escapeHTML(version)})</h2>
+        <div>${escapeHTML(changelog)}</div>
+      </section>
+    ` : ''}
+    <section class="code-card">
+      <div class="code-head">
+        <span>notion-quick-capture.user.js</span>
+        <span>可直接浏览审查或点击右上角一键更新</span>
+      </div>
+      ${code ? `<pre id="nqc-source"><code>${escapeHTML(code)}</code></pre>` : '<div class="empty">云端暂未上传脚本源码，请通过发布接口上传最新版本。</div>'}
+    </section>
+  </main>
+  <script>
+    (function(){
+      var btn = document.getElementById('copy-btn');
+      var pre = document.getElementById('nqc-source');
+      if (!btn || !pre) return;
+      btn.addEventListener('click', function(){
+        var text = pre.textContent || '';
+        navigator.clipboard.writeText(text).then(function(){
+          var old = btn.textContent;
+          btn.textContent = '✓ 已复制全部源码！';
+          setTimeout(function(){ btn.textContent = old; }, 2200);
+        });
+      });
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+// ============================================================================
+// [#4 Docs] Temp Mail REST API OpenAPI 3.0 Spec & Interactive Docs Page
+// ============================================================================
+
+function buildTempMailOpenApiSpec(origin, defaultDomain = 'example.com') {
+  return {
+    openapi: '3.0.3',
+    info: {
+      title: 'NCF · 临时邮箱接码开放 API 接口文档',
+      version: '1.2.1',
+      description: '提供生成临时邮箱、获取最新一封邮件（自动提取验证码与验证链接）、分页获取邮件列表、删除邮件、删除邮箱等完整 REST API。支持 Authorization: Bearer <TOKEN>、X-API-Key: <TOKEN> 或 URL 参数 ?token=<TOKEN> 鉴权。'
+    },
+    servers: [{ url: origin, description: 'Cloudflare Worker 线上地址' }],
+    security: [{ bearerAuth: [] }, { apiKeyHeader: [] }, { apiKeyQuery: [] }],
+    components: {
+      securitySchemes: {
+        bearerAuth: { type: 'http', scheme: 'bearer' },
+        apiKeyHeader: { type: 'apiKey', in: 'header', name: 'X-API-Key' },
+        apiKeyQuery: { type: 'apiKey', in: 'query', name: 'token' }
+      }
+    },
+    paths: {
+      '/api/mail/address': {
+        post: {
+          summary: '1. 生成临时邮箱',
+          requestBody: {
+            required: false,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    prefix: { type: 'string', description: '自定义邮箱前缀（留空则自动随机生成，如 nqc-8x2k9p）' },
+                    domain: { type: 'string', description: `邮箱域名（留空默认使用 ${defaultDomain}）` }
+                  }
+                }
+              }
+            }
+          },
+          responses: { '200': { description: '返回新生成的邮箱地址' } }
+        },
+        delete: {
+          summary: '5. 删除邮箱（同时清空该邮箱下全部邮件）',
+          parameters: [
+            { name: 'address', in: 'query', required: true, schema: { type: 'string' }, description: `要删除的完整邮箱地址，如 test@${defaultDomain}` }
+          ],
+          responses: { '200': { description: '邮箱及收件箱已删除' } }
+        }
+      },
+      '/api/mail/latest': {
+        get: {
+          summary: '2. 获取最新一封邮件（自动提取验证码与激活链接）',
+          parameters: [
+            { name: 'address', in: 'query', required: true, schema: { type: 'string' }, description: '目标邮箱地址' },
+            { name: 'since', in: 'query', required: false, schema: { type: 'integer' }, description: '可选毫秒时间戳，仅返回 receivedAt > since 的新邮件' }
+          ],
+          responses: { '200': { description: '返回最新一封邮件详情及顶层 code / verifyUrl 字段' } }
+        }
+      },
+      '/api/mail/messages': {
+        get: {
+          summary: '3. 分页获取邮件列表',
+          parameters: [
+            { name: 'address', in: 'query', required: true, schema: { type: 'string' }, description: '目标邮箱地址' },
+            { name: 'page', in: 'query', required: false, schema: { type: 'integer', default: 1 }, description: '页码（从 1 开始）' },
+            { name: 'pageSize', in: 'query', required: false, schema: { type: 'integer', default: 10 }, description: '每页数量（1 ~ 50，默认 10）' }
+          ],
+          responses: { '200': { description: '返回分页元数据（page, pageSize, total, totalPages, hasMore）与 messages 数组' } }
+        },
+        delete: {
+          summary: '4. 删除单封邮件 / 清空邮箱收件箱',
+          parameters: [
+            { name: 'address', in: 'query', required: true, schema: { type: 'string' }, description: '目标邮箱地址' },
+            { name: 'id', in: 'query', required: false, schema: { type: 'string' }, description: '邮件 ID（传入则仅删除该封邮件；不传则清空该邮箱所有邮件）' }
+          ],
+          responses: { '200': { description: '删除成功并返回剩余邮件列表' } }
+        }
+      }
+    }
+  };
+}
+
+function renderTempMailApiDocsHTML(origin, defaultDomain = 'mcxlike.com') {
+  const dom = escapeHTML(defaultDomain || 'mcxlike.com');
+  const base = escapeHTML(origin);
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>NCF · 临时邮箱接码 API 接口文档 · ${base}</title>
+  <style>
+    :root{color-scheme:light dark;--bg:#f6f3ee;--card:#fffdfa;--ink:#1f1d1a;--sub:#746d62;--line:#e6dfd4;--accent:#dd6848;--green:#2f855a;--blue:#2b6cb0;--red:#c53030;--code-bg:#191816;--code-ink:#f4f0e8}
+    @media(prefers-color-scheme:dark){:root{--bg:#141311;--card:#1e1c19;--ink:#f4f0e8;--sub:#9c9488;--line:#312d28;--code-bg:#100f0d}}
+    *{box-sizing:border-box}
+    body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.62}
+    .topbar{position:sticky;top:0;z-index:30;background:var(--card);border-bottom:1px solid var(--line);padding:14px 20px;box-shadow:0 10px 28px -20px rgba(0,0,0,.22)}
+    .topbar-inner{max-width:1120px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+    .brand{display:flex;align-items:center;gap:10px}
+    .logo{width:34px;height:34px;border-radius:10px;background:#1f1d1a;color:#fff;display:inline-flex;align-items:center;justify-content:center;font-weight:800;font-size:16px}
+    .title{font-size:16px;font-weight:750}
+    .sub{font-size:12px;color:var(--sub)}
+    .auth-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+    .inp{height:35px;padding:0 11px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font-size:12.5px;min-width:230px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+    .btn{height:35px;padding:0 13px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);font-size:12.5px;font-weight:600;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;gap:5px}
+    .btn:hover{border-color:var(--accent)}
+    .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+    .wrap{max-width:1120px;margin:22px auto 60px;padding:0 20px;display:flex;flex-direction:column;gap:18px}
+    .intro{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px 20px}
+    .intro h2{margin:0 0 8px;font-size:15px}
+    .auth-ways{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:10px;margin-top:10px}
+    .auth-chip{padding:9px 12px;border-radius:10px;border:1px solid var(--line);background:var(--bg);font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+    .nav-pills{display:flex;gap:8px;flex-wrap:wrap}
+    .nav-pill{padding:6px 12px;border-radius:99px;border:1px solid var(--line);background:var(--card);color:var(--ink);font-size:12.5px;font-weight:600;text-decoration:none}
+    .nav-pill:hover{border-color:var(--accent);color:var(--accent)}
+    .ep-card{background:var(--card);border:1px solid var(--line);border-radius:16px;overflow:hidden}
+    .ep-head{padding:15px 20px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+    .method{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;font-weight:800;padding:3px 9px;border-radius:6px;color:#fff}
+    .method.POST{background:var(--green)}
+    .method.GET{background:var(--blue)}
+    .method.DELETE{background:var(--red)}
+    .ep-path{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:14px;font-weight:700;color:var(--ink)}
+    .ep-title{font-size:14px;font-weight:650;color:var(--sub);margin-left:auto}
+    .ep-body{padding:18px 20px;display:grid;grid-template-columns:1.08fr .92fr;gap:18px}
+    @media(max-width:860px){.ep-body{grid-template-columns:1fr}.ep-title{margin-left:0;width:100%}}
+    table{width:100%;border-collapse:collapse;font-size:12.5px;margin-top:6px}
+    th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+    th{color:var(--sub);font-weight:600;font-size:11.5px}
+    code.k{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;padding:1px 5px;border-radius:4px;background:rgba(221,104,72,.12);color:var(--accent)}
+    .req-tag{color:var(--red);font-weight:700;font-size:11px}
+    .opt-tag{color:var(--sub);font-size:11px}
+    .sec-label{font-size:12px;font-weight:700;color:var(--sub);margin:12px 0 6px;display:flex;align-items:center;justify-content:space-between}
+    .sec-label:first-child{margin-top:0}
+    pre{margin:0;padding:13px 14px;border-radius:11px;background:var(--code-bg);color:var(--code-ink);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:1.55;overflow-x:auto}
+    .try-box{margin-top:12px;padding:12px;border-radius:11px;border:1px dashed var(--line);background:var(--bg);display:flex;flex-direction:column;gap:8px}
+    .try-row{display:flex;gap:8px;flex-wrap:wrap}
+    .try-row input{flex:1;min-width:140px;height:32px;padding:0 9px;border-radius:7px;border:1px solid var(--line);background:var(--card);color:var(--ink);font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+    .copy-mini{padding:2px 8px;border-radius:5px;border:1px solid var(--line);background:var(--card);color:var(--ink);font-size:11px;cursor:pointer}
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="logo" style="width:auto;padding:0 9px;font-size:13px;letter-spacing:.04em">NCF</span>
+        <div>
+          <div class="title">NCF · 临时邮箱接码开放 API 接口文档</div>
+          <div class="sub">Base URL: <b>${base}</b> · 默认邮箱域名: <b>@${dom}</b></div>
+        </div>
+      </div>
+      <div class="auth-bar">
+        <input id="global-token" class="inp" type="password" placeholder="填入 AUTH_TOKEN 以实时生成示例与在线调试" autocomplete="off" />
+        <button class="btn" id="toggle-token" type="button">显示</button>
+        <a class="btn" href="/api/openapi.json" target="_blank" rel="noopener">📦 OpenAPI JSON</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="intro">
+      <h2>🔐 接口鉴权说明（支持以下任意一种方式传递 AUTH_TOKEN）</h2>
+      <div style="font-size:13px;color:var(--sub)">所有 <code class="k">/api/mail/*</code> 接口均返回 UTF-8 JSON，支持跨域 CORS，脚本或服务端调用时任选一种方式传入密钥即可：</div>
+      <div class="auth-ways">
+        <div class="auth-chip">1. Header: Authorization: Bearer &lt;AUTH_TOKEN&gt;</div>
+        <div class="auth-chip">2. Header: X-API-Key: &lt;AUTH_TOKEN&gt;</div>
+        <div class="auth-chip">3. Query: ?token=&lt;AUTH_TOKEN&gt;</div>
+      </div>
+    </section>
+
+    <nav class="nav-pills">
+      <a class="nav-pill" href="#ep-create">1. 生成邮箱</a>
+      <a class="nav-pill" href="#ep-latest">2. 获取最新一封邮件</a>
+      <a class="nav-pill" href="#ep-list">3. 分页获取邮件</a>
+      <a class="nav-pill" href="#ep-del-msg">4. 删除邮件</a>
+      <a class="nav-pill" href="#ep-del-addr">5. 删除邮箱</a>
+    </nav>
+
+    <!-- 1. 生成邮箱 -->
+    <section class="ep-card" id="ep-create">
+      <div class="ep-head">
+        <span class="method POST">POST</span>
+        <span class="ep-path">/api/mail/address</span>
+        <span class="ep-title">1. 生成临时邮箱（随机或指定前缀）</span>
+      </div>
+      <div class="ep-body">
+        <div>
+          <div class="sec-label"><span>请求 JSON Body 参数（均可省略，传 <code>{}</code> 即自动生成）</span></div>
+          <table>
+            <thead><tr><th>字段名</th><th>类型</th><th>必填</th><th>说明</th></tr></thead>
+            <tbody>
+              <tr><td><code class="k">prefix</code></td><td>string</td><td><span class="opt-tag">可选</span></td><td>自定义邮箱前缀（留空自动生成随机前缀，如 <code>nqc-a8f3k2</code>）</td></tr>
+              <tr><td><code class="k">domain</code></td><td>string</td><td><span class="opt-tag">可选</span></td><td>邮箱域名（留空默认使用 Worker 配置的 <code>${dom}</code>）</td></tr>
+            </tbody>
+          </table>
+          <div class="try-box">
+            <div style="font-size:12px;font-weight:700">⚡ 在线调试：生成邮箱</div>
+            <div class="try-row">
+              <input id="try-create-prefix" type="text" placeholder="prefix（留空随机）" />
+              <input id="try-create-domain" type="text" value="${dom}" placeholder="domain" />
+              <button class="btn primary" type="button" data-run="create">发送请求</button>
+            </div>
+            <pre id="out-create" hidden></pre>
+          </div>
+        </div>
+        <div>
+          <div class="sec-label"><span>cURL 调用示例</span><button class="copy-mini" data-copy-target="curl-create">复制</button></div>
+          <pre id="curl-create" data-tpl='curl -X POST "${base}/api/mail/address" \\
+  -H "Authorization: Bearer __TOKEN__" \\
+  -H "Content-Type: application/json" \\
+  -d &apos;{"prefix":"","domain":"${dom}"}&apos;'></pre>
+          <div class="sec-label"><span>成功响应示例 (200 OK)</span></div>
+          <pre>{
+  "ok": true,
+  "address": "nqc-8x2k9p@${dom}",
+  "domain": "${dom}",
+  "createdAt": 1763370000000
+}</pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. 获取最新一封邮件 -->
+    <section class="ep-card" id="ep-latest">
+      <div class="ep-head">
+        <span class="method GET">GET</span>
+        <span class="ep-path">/api/mail/latest</span>
+        <span class="ep-title">2. 获取最新一封邮件（自动提取验证码与链接）</span>
+      </div>
+      <div class="ep-body">
+        <div>
+          <div class="sec-label"><span>URL Query 参数</span></div>
+          <table>
+            <thead><tr><th>参数名</th><th>类型</th><th>必填</th><th>说明</th></tr></thead>
+            <tbody>
+              <tr><td><code class="k">address</code></td><td>string</td><td><span class="req-tag">必填</span></td><td>要查询的完整邮箱地址，如 <code>nqc-8x2k9p@${dom}</code></td></tr>
+              <tr><td><code class="k">since</code></td><td>number</td><td><span class="opt-tag">可选</span></td><td>毫秒级时间戳；仅返回 <code>receivedAt &gt; since</code> 的新邮件（防止自动化脚本读到旧验证码）</td></tr>
+            </tbody>
+          </table>
+          <div class="try-box">
+            <div style="font-size:12px;font-weight:700">⚡ 在线调试：获取最新一封邮件</div>
+            <div class="try-row">
+              <input id="try-latest-addr" type="text" placeholder="输入邮箱地址，如 nqc-xxx@${dom}" />
+              <button class="btn primary" type="button" data-run="latest">查询最新邮件</button>
+            </div>
+            <pre id="out-latest" hidden></pre>
+          </div>
+        </div>
+        <div>
+          <div class="sec-label"><span>cURL 调用示例</span><button class="copy-mini" data-copy-target="curl-latest">复制</button></div>
+          <pre id="curl-latest" data-tpl='curl -G "${base}/api/mail/latest" \\
+  -H "Authorization: Bearer __TOKEN__" \\
+  --data-urlencode "address=nqc-8x2k9p@${dom}"'></pre>
+          <div class="sec-label"><span>成功响应示例 (200 OK)</span></div>
+          <pre>{
+  "ok": true,
+  "address": "nqc-8x2k9p@${dom}",
+  "hasMail": true,
+  "code": "684920",
+  "verifyUrl": "https://example.com/verify?token=abc",
+  "message": {
+    "id": "msg-1763370015200-k9x1a",
+    "to": "nqc-8x2k9p@${dom}",
+    "from": "Service <noreply@example.com>",
+    "subject": "您的登录验证码是 684920",
+    "code": "684920",
+    "verifyUrl": "https://example.com/verify?token=abc",
+    "text": "您好，您的安全验证码为 684920...",
+    "html": "<div>您好，您的安全验证码为 <b>684920</b>...</div>",
+    "isHtml": true,
+    "receivedAt": 1763370015200
+  }
+}</pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. 分页获取邮件 -->
+    <section class="ep-card" id="ep-list">
+      <div class="ep-head">
+        <span class="method GET">GET</span>
+        <span class="ep-path">/api/mail/messages</span>
+        <span class="ep-title">3. 分页获取邮件列表</span>
+      </div>
+      <div class="ep-body">
+        <div>
+          <div class="sec-label"><span>URL Query 参数</span></div>
+          <table>
+            <thead><tr><th>参数名</th><th>类型</th><th>必填</th><th>说明</th></tr></thead>
+            <tbody>
+              <tr><td><code class="k">address</code></td><td>string</td><td><span class="req-tag">必填</span></td><td>目标邮箱地址（按收件时间倒序排列，最新在前）</td></tr>
+              <tr><td><code class="k">page</code></td><td>integer</td><td><span class="opt-tag">可选</span></td><td>页码，从 <code>1</code> 开始，默认 <code>1</code></td></tr>
+              <tr><td><code class="k">pageSize</code></td><td>integer</td><td><span class="opt-tag">可选</span></td><td>每页返回条数（范围 <code>1 ~ 50</code>，传参分页时常用 <code>10</code>）</td></tr>
+            </tbody>
+          </table>
+          <div class="try-box">
+            <div style="font-size:12px;font-weight:700">⚡ 在线调试：分页拉取邮件</div>
+            <div class="try-row">
+              <input id="try-list-addr" type="text" placeholder="邮箱地址" />
+              <input id="try-list-page" type="number" value="1" min="1" style="max-width:78px" placeholder="page" />
+              <input id="try-list-size" type="number" value="10" min="1" max="50" style="max-width:90px" placeholder="pageSize" />
+              <button class="btn primary" type="button" data-run="list">查询列表</button>
+            </div>
+            <pre id="out-list" hidden></pre>
+          </div>
+        </div>
+        <div>
+          <div class="sec-label"><span>cURL 调用示例</span><button class="copy-mini" data-copy-target="curl-list">复制</button></div>
+          <pre id="curl-list" data-tpl='curl -G "${base}/api/mail/messages" \\
+  -H "Authorization: Bearer __TOKEN__" \\
+  --data-urlencode "address=nqc-8x2k9p@${dom}" \\
+  -d "page=1&pageSize=10"'></pre>
+          <div class="sec-label"><span>成功响应示例 (200 OK)</span></div>
+          <pre>{
+  "ok": true,
+  "address": "nqc-8x2k9p@${dom}",
+  "page": 1,
+  "pageSize": 10,
+  "total": 23,
+  "totalPages": 3,
+  "hasMore": true,
+  "messages": [
+    {
+      "id": "msg-1763370015200-k9x1a",
+      "from": "Service <noreply@example.com>",
+      "subject": "您的登录验证码是 684920",
+      "code": "684920",
+      "verifyUrl": "",
+      "text": "...",
+      "html": "...",
+      "isHtml": true,
+      "receivedAt": 1763370015200
+    }
+  ]
+}</pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. 删除邮件 -->
+    <section class="ep-card" id="ep-del-msg">
+      <div class="ep-head">
+        <span class="method DELETE">DELETE</span>
+        <span class="ep-path">/api/mail/messages</span>
+        <span class="ep-title">4. 删除单封邮件 / 清空该邮箱全部邮件</span>
+      </div>
+      <div class="ep-body">
+        <div>
+          <div class="sec-label"><span>Query 参数（或传同名 JSON Body 均可）</span></div>
+          <table>
+            <thead><tr><th>参数名</th><th>类型</th><th>必填</th><th>说明</th></tr></thead>
+            <tbody>
+              <tr><td><code class="k">address</code></td><td>string</td><td><span class="req-tag">必填</span></td><td>目标邮箱地址</td></tr>
+              <tr><td><code class="k">id</code></td><td>string</td><td><span class="opt-tag">可选</span></td><td>要删除的单封邮件 ID（如 <code>msg-...</code>）；<b>不传 id 时将清空该邮箱内全部邮件</b></td></tr>
+            </tbody>
+          </table>
+          <div class="try-box">
+            <div style="font-size:12px;font-weight:700">⚡ 在线调试：删除邮件</div>
+            <div class="try-row">
+              <input id="try-delmsg-addr" type="text" placeholder="邮箱地址" />
+              <input id="try-delmsg-id" type="text" placeholder="邮件 id（留空则清空该收件箱）" />
+              <button class="btn primary" type="button" data-run="del-msg">执行删除</button>
+            </div>
+            <pre id="out-del-msg" hidden></pre>
+          </div>
+        </div>
+        <div>
+          <div class="sec-label"><span>cURL 调用示例</span><button class="copy-mini" data-copy-target="curl-del-msg">复制</button></div>
+          <pre id="curl-del-msg" data-tpl='# 删除指定单封邮件（去掉 &id=... 即清空收件箱）
+curl -X DELETE "${base}/api/mail/messages?address=nqc-8x2k9p@${dom}&id=msg-1763370015200-k9x1a" \\
+  -H "Authorization: Bearer __TOKEN__"'></pre>
+          <div class="sec-label"><span>成功响应示例 (200 OK)</span></div>
+          <pre>{
+  "ok": true,
+  "address": "nqc-8x2k9p@${dom}",
+  "deletedId": "msg-1763370015200-k9x1a",
+  "remaining": 2,
+  "messages": [ ... ]
+}</pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. 删除邮箱 -->
+    <section class="ep-card" id="ep-del-addr">
+      <div class="ep-head">
+        <span class="method DELETE">DELETE</span>
+        <span class="ep-path">/api/mail/address</span>
+        <span class="ep-title">5. 删除邮箱（销毁邮箱地址及其收件箱）</span>
+      </div>
+      <div class="ep-body">
+        <div>
+          <div class="sec-label"><span>Query 参数（或传同名 JSON Body 均可）</span></div>
+          <table>
+            <thead><tr><th>参数名</th><th>类型</th><th>必填</th><th>说明</th></tr></thead>
+            <tbody>
+              <tr><td><code class="k">address</code></td><td>string</td><td><span class="req-tag">必填</span></td><td>要彻底删除的邮箱地址，会同步移除邮箱记录并销毁该邮箱下的全部邮件</td></tr>
+            </tbody>
+          </table>
+          <div class="try-box">
+            <div style="font-size:12px;font-weight:700">⚡ 在线调试：删除邮箱</div>
+            <div class="try-row">
+              <input id="try-deladdr-addr" type="text" placeholder="要销毁的邮箱地址" />
+              <button class="btn primary" type="button" data-run="del-addr">彻底删除邮箱</button>
+            </div>
+            <pre id="out-del-addr" hidden></pre>
+          </div>
+        </div>
+        <div>
+          <div class="sec-label"><span>cURL 调用示例</span><button class="copy-mini" data-copy-target="curl-del-addr">复制</button></div>
+          <pre id="curl-del-addr" data-tpl='curl -X DELETE "${base}/api/mail/address?address=nqc-8x2k9p@${dom}" \\
+  -H "Authorization: Bearer __TOKEN__"'></pre>
+          <div class="sec-label"><span>成功响应示例 (200 OK)</span></div>
+          <pre>{
+  "ok": true,
+  "deletedAddress": "nqc-8x2k9p@${dom}",
+  "remainingAddresses": 2,
+  "addresses": [ ... ]
+}</pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (function(){
+      var tokenInp = document.getElementById('global-token');
+      var toggleBtn = document.getElementById('toggle-token');
+      var saved = sessionStorage.getItem('nqc_docs_token') || '';
+      if (saved) tokenInp.value = saved;
+
+      function renderCurls() {
+        var tok = (tokenInp.value || '').trim() || '<YOUR_AUTH_TOKEN>';
+        document.querySelectorAll('pre[data-tpl]').forEach(function(pre){
+          pre.textContent = pre.getAttribute('data-tpl').replace(/__TOKEN__/g, tok);
+        });
+      }
+      renderCurls();
+
+      tokenInp.addEventListener('input', function(){
+        sessionStorage.setItem('nqc_docs_token', tokenInp.value.trim());
+        renderCurls();
+      });
+      toggleBtn.addEventListener('click', function(){
+        var isPwd = tokenInp.type === 'password';
+        tokenInp.type = isPwd ? 'text' : 'password';
+        toggleBtn.textContent = isPwd ? '隐藏' : '显示';
+      });
+
+      document.querySelectorAll('[data-copy-target]').forEach(function(btn){
+        btn.addEventListener('click', function(){
+          var pre = document.getElementById(btn.getAttribute('data-copy-target'));
+          if (!pre) return;
+          navigator.clipboard.writeText(pre.textContent || '').then(function(){
+            var old = btn.textContent;
+            btn.textContent = '✓ 已复制';
+            setTimeout(function(){ btn.textContent = old; }, 1600);
+          });
+        });
+      });
+
+      async function callApi(outId, path, opts) {
+        var out = document.getElementById(outId);
+        out.hidden = false;
+        out.textContent = '请求中…';
+        var tok = (tokenInp.value || '').trim();
+        if (!tok) {
+          out.textContent = '请先在页面顶部输入框填入 AUTH_TOKEN 再进行在线调试。';
+          return;
+        }
+        try {
+          var headers = Object.assign({ Authorization: 'Bearer ' + tok }, opts.headers || {});
+          var res = await fetch(path, Object.assign({}, opts, { headers: headers }));
+          var txt = await res.text();
+          try { out.textContent = JSON.stringify(JSON.parse(txt), null, 2); }
+          catch (_) { out.textContent = txt; }
+        } catch (e) {
+          out.textContent = '请求异常: ' + e.message;
+        }
+      }
+
+      document.querySelectorAll('[data-run]').forEach(function(btn){
+        btn.addEventListener('click', async function(){
+          var kind = btn.getAttribute('data-run');
+          if (kind === 'create') {
+            var prefix = document.getElementById('try-create-prefix').value.trim();
+            var domain = document.getElementById('try-create-domain').value.trim();
+            await callApi('out-create', '/api/mail/address', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ prefix: prefix, domain: domain })
+            });
+            try {
+              var created = JSON.parse(document.getElementById('out-create').textContent);
+              if (created && created.address) {
+                ['try-latest-addr','try-list-addr','try-delmsg-addr','try-deladdr-addr'].forEach(function(id){
+                  var el = document.getElementById(id);
+                  if (el && !el.value) el.value = created.address;
+                });
+              }
+            } catch (_) {}
+          } else if (kind === 'latest') {
+            var a1 = document.getElementById('try-latest-addr').value.trim();
+            await callApi('out-latest', '/api/mail/latest?address=' + encodeURIComponent(a1), { method: 'GET' });
+          } else if (kind === 'list') {
+            var a2 = document.getElementById('try-list-addr').value.trim();
+            var pg = document.getElementById('try-list-page').value || '1';
+            var ps = document.getElementById('try-list-size').value || '10';
+            await callApi('out-list', '/api/mail/messages?address=' + encodeURIComponent(a2) + '&page=' + encodeURIComponent(pg) + '&pageSize=' + encodeURIComponent(ps), { method: 'GET' });
+          } else if (kind === 'del-msg') {
+            var a3 = document.getElementById('try-delmsg-addr').value.trim();
+            var mid = document.getElementById('try-delmsg-id').value.trim();
+            var qs = 'address=' + encodeURIComponent(a3) + (mid ? '&id=' + encodeURIComponent(mid) : '');
+            await callApi('out-del-msg', '/api/mail/messages?' + qs, { method: 'DELETE' });
+          } else if (kind === 'del-addr') {
+            var a4 = document.getElementById('try-deladdr-addr').value.trim();
+            await callApi('out-del-addr', '/api/mail/address?address=' + encodeURIComponent(a4), { method: 'DELETE' });
+          }
+        });
+      });
+    })();
+  </script>
 </body>
 </html>`;
 }
@@ -756,6 +1446,62 @@ export default {
         return htmlResponse(renderSharePageHTML(share, {}));
       }
 
+      // Public Route 3: Version Check & Online Userscript Code Viewer (`/api/version`, `/code`, `/script/raw.txt`, `/notion-quick-capture.user.js`)
+      if (method === 'GET' && path === '/api/version') {
+        const { meta, code } = await readReleaseBundle(env);
+        return jsonResponse({
+          ok: true,
+          hasRelease: Boolean(meta?.version || code),
+          version: meta?.version || '',
+          updatedAt: meta?.updatedAt || 0,
+          changelog: meta?.changelog || '',
+          size: meta?.size || (code ? new TextEncoder().encode(code).length : 0),
+          history: Array.isArray(meta?.history) ? meta.history : [],
+          codeUrl: `${url.origin}/code`,
+          rawUrl: `${url.origin}/script/raw.txt`,
+          installUrl: `${url.origin}/notion-quick-capture.user.js`
+        }, 200, { 'Cache-Control': 'no-cache' });
+      }
+
+      if ((method === 'GET' || method === 'HEAD') && (path === '/code' || path === '/script' || path === '/version')) {
+        const { meta, code } = await readReleaseBundle(env);
+        return htmlResponse(renderCodeViewerPageHTML(meta, code, url.origin), 200, { 'Cache-Control': 'no-cache' });
+      }
+
+      if ((method === 'GET' || method === 'HEAD') && (path === '/script/raw.txt' || path === '/code.txt')) {
+        const { code } = await readReleaseBundle(env);
+        if (!code) return new Response('// 云端暂未上传脚本源码\n', { status: 404, headers: Object.assign({ 'Content-Type': 'text/plain; charset=utf-8' }, CORS_HEADERS) });
+        return new Response(method === 'HEAD' ? null : code, {
+          status: 200,
+          headers: Object.assign({
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Content-Disposition': 'inline; filename="notion-quick-capture.txt"',
+            'Cache-Control': 'no-cache'
+          }, CORS_HEADERS)
+        });
+      }
+
+      if ((method === 'GET' || method === 'HEAD') && (path === '/notion-quick-capture.user.js' || path === '/ncf.user.js' || path === '/script/notion-quick-capture.user.js' || path === '/script/ncf.user.js')) {
+        const { code } = await readReleaseBundle(env);
+        if (!code) return new Response('// Release not uploaded yet\n', { status: 404, headers: Object.assign({ 'Content-Type': 'text/javascript; charset=utf-8' }, CORS_HEADERS) });
+        return new Response(method === 'HEAD' ? null : code, {
+          status: 200,
+          headers: Object.assign({
+            'Content-Type': 'text/javascript; charset=utf-8',
+            'Cache-Control': 'no-cache'
+          }, CORS_HEADERS)
+        });
+      }
+
+      // Public Route 4: Temp Mail API Documentation (`/docs`, `/api/docs`, `/api/openapi.json`)
+      if ((method === 'GET' || method === 'HEAD') && (path === '/docs' || path === '/api/docs')) {
+        return htmlResponse(renderTempMailApiDocsHTML(url.origin, env.MAIL_DOMAIN || 'mcxlike.com'), 200, { 'Cache-Control': 'no-cache' });
+      }
+
+      if ((method === 'GET' || method === 'HEAD') && path === '/api/openapi.json') {
+        return jsonResponse(buildTempMailOpenApiSpec(url.origin, env.MAIL_DOMAIN || 'mcxlike.com'), 200, { 'Cache-Control': 'no-cache' });
+      }
+
       // Health ping
       if (path === '/' || path === '/api/ping') {
         if (path === '/api/ping') {
@@ -765,6 +1511,8 @@ export default {
         return jsonResponse({
           ok: true,
           service: 'notion-quick-capture-worker',
+          docsUrl: `${url.origin}/docs`,
+          openapiUrl: `${url.origin}/api/openapi.json`,
           capabilities: {
             kv: Boolean(env.KV),
             r2: Boolean(env.R2_BUCKET),
@@ -781,7 +1529,7 @@ export default {
       const auth = verifyAuth(request, env);
       if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status);
 
-      // [#3] Upload to R2 (`POST /api/r2/upload`)
+      // [#3] R2 Permanent Image Host & Gallery Management (`/api/r2/upload`, `/api/r2/list`, `PATCH/DELETE /api/r2/item`)
       if (method === 'POST' && path === '/api/r2/upload') {
         if (!env.R2_BUCKET) {
           return jsonResponse({ ok: false, error: 'Worker 尚未绑定 R2_BUCKET 存储桶' }, 400);
@@ -817,61 +1565,311 @@ export default {
         const ym = `${now.getUTCFullYear()}/${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
         const rand = crypto.randomUUID().replace(/-/g, '').slice(0, 12);
         const key = `${ym}/${Date.now()}-${rand}.${ext}`;
+        const cleanDisplayName = String(filename || key.split('/').pop()).trim().slice(0, 140);
+        const byteSize = bytes?.byteLength || bytes?.size || 0;
 
         await env.R2_BUCKET.put(key, bytes, {
           httpMetadata: {
             contentType,
             cacheControl: 'public, max-age=31536000, immutable'
+          },
+          customMetadata: {
+            originalName: cleanDisplayName
           }
         });
+
+        if (env.KV) {
+          try {
+            const metaMap = JSON.parse((await env.KV.get('r2:meta')) || '{}');
+            metaMap[key] = { name: cleanDisplayName, uploadedAt: Date.now(), size: byteSize, contentType };
+            await env.KV.put('r2:meta', JSON.stringify(metaMap));
+          } catch (_) {}
+        }
 
         const publicBase = String(env.R2_PUBLIC_BASE || '').trim().replace(/\/+$/, '');
         const publicUrl = publicBase ? `${publicBase}/${key}` : `${url.origin}/r2/${key}`;
         return jsonResponse({
           ok: true,
           key,
+          name: cleanDisplayName,
+          size: byteSize,
+          contentType,
+          uploadedAt: Date.now(),
           url: publicUrl,
-          markdown: `![${filename.replace(/[\[\]]/g, '')}](${publicUrl})`
+          markdown: `![${cleanDisplayName.replace(/[\[\]]/g, '')}](${publicUrl})`
         });
       }
 
-      // [#4] Temp Mail Endpoints
+      if (method === 'GET' && path === '/api/r2/list') {
+        if (!env.R2_BUCKET) {
+          return jsonResponse({ ok: false, error: 'Worker 尚未绑定 R2_BUCKET 存储桶' }, 400);
+        }
+        let metaMap = {};
+        if (env.KV) {
+          try { metaMap = JSON.parse((await env.KV.get('r2:meta')) || '{}'); } catch (_) {}
+        }
+        const publicBase = String(env.R2_PUBLIC_BASE || '').trim().replace(/\/+$/, '');
+        const listed = typeof env.R2_BUCKET.list === 'function'
+          ? await env.R2_BUCKET.list({ limit: 500, include: ['httpMetadata', 'customMetadata'] })
+          : { objects: [] };
+        const objects = Array.isArray(listed?.objects) ? listed.objects : [];
+        const items = objects
+          .filter((obj) => obj && obj.key && !obj.key.startsWith('releases/'))
+          .map((obj) => {
+            const kvEntry = metaMap[obj.key] || {};
+            const baseFile = obj.key.split('/').pop() || obj.key;
+            const name = String(kvEntry.name || obj.customMetadata?.originalName || baseFile).trim();
+            const publicUrl = publicBase ? `${publicBase}/${obj.key}` : `${url.origin}/r2/${obj.key}`;
+            const uploadedAt = obj.uploaded ? new Date(obj.uploaded).getTime() : (kvEntry.uploadedAt || Date.now());
+            const size = Number(obj.size ?? kvEntry.size ?? 0);
+            const contentType = obj.httpMetadata?.contentType || kvEntry.contentType || 'image/png';
+            return {
+              key: obj.key,
+              name,
+              size,
+              contentType,
+              uploadedAt,
+              url: publicUrl,
+              markdown: `![${name.replace(/[\[\]]/g, '')}](${publicUrl})`
+            };
+          });
+        items.sort((a, b) => (b.uploadedAt || 0) - (a.uploadedAt || 0));
+        return jsonResponse({ ok: true, items });
+      }
+
+      if (method === 'PATCH' && path === '/api/r2/item') {
+        const kv = requireKV(env);
+        const body = await request.json().catch(() => ({}));
+        const key = String(body.key || '').trim();
+        const name = String(body.name || '').trim().slice(0, 140);
+        if (!key || !name) {
+          return jsonResponse({ ok: false, error: '缺少图片 key 或新名称' }, 400);
+        }
+        const metaMap = JSON.parse((await kv.get('r2:meta')) || '{}');
+        metaMap[key] = Object.assign({}, metaMap[key] || {}, { name, updatedAt: Date.now() });
+        await kv.put('r2:meta', JSON.stringify(metaMap));
+        const publicBase = String(env.R2_PUBLIC_BASE || '').trim().replace(/\/+$/, '');
+        const publicUrl = publicBase ? `${publicBase}/${key}` : `${url.origin}/r2/${key}`;
+        return jsonResponse({
+          ok: true,
+          key,
+          name,
+          url: publicUrl,
+          markdown: `![${name.replace(/[\[\]]/g, '')}](${publicUrl})`
+        });
+      }
+
+      if (method === 'DELETE' && path === '/api/r2/item') {
+        if (!env.R2_BUCKET) {
+          return jsonResponse({ ok: false, error: 'Worker 尚未绑定 R2_BUCKET 存储桶' }, 400);
+        }
+        const key = String(url.searchParams.get('key') || '').trim();
+        if (!key || key.startsWith('releases/')) {
+          return jsonResponse({ ok: false, error: '无效的图片 key' }, 400);
+        }
+        if (typeof env.R2_BUCKET.delete === 'function') {
+          await env.R2_BUCKET.delete(key);
+        }
+        if (env.KV) {
+          try {
+            const metaMap = JSON.parse((await env.KV.get('r2:meta')) || '{}');
+            if (metaMap[key]) {
+              delete metaMap[key];
+              await env.KV.put('r2:meta', JSON.stringify(metaMap));
+            }
+          } catch (_) {}
+        }
+        return jsonResponse({ ok: true, deleted: key });
+      }
+
+      // [#Version] Publish / Update Userscript Code (`POST /api/version/publish`)
+      if (path === '/api/version/publish' && (method === 'POST' || method === 'PUT')) {
+        const kv = requireKV(env);
+        let code = '';
+        let version = '';
+        let changelog = '';
+        const ct = request.headers.get('Content-Type') || '';
+        if (/application\/json/i.test(ct)) {
+          const payload = await request.json();
+          code = String(payload.code || '');
+          version = String(payload.version || '').trim().replace(/^v/i, '');
+          changelog = String(payload.changelog || '').trim();
+        } else {
+          code = await request.text();
+          version = String(request.headers.get('X-NQC-Version') || '').trim().replace(/^v/i, '');
+          changelog = decodeURIComponent(request.headers.get('X-NQC-Changelog') || '');
+        }
+        if (!code || code.length < 100) {
+          return jsonResponse({ ok: false, error: '上传的脚本代码内容为空或无效' }, 400);
+        }
+        if (!version) {
+          const m = /\/\/\s*@version\s+([^\s]+)/.exec(code);
+          version = m ? m[1].trim().replace(/^v/i, '') : '1.0.0';
+        }
+        const updatedAt = Date.now();
+        const size = new TextEncoder().encode(code).length;
+        let prevMeta = {};
+        try { prevMeta = JSON.parse((await kv.get('release:meta')) || '{}'); } catch (_) {}
+        const prevHistory = Array.isArray(prevMeta.history) ? prevMeta.history.filter((h) => h && h.version !== version) : [];
+        const history = [{ version, updatedAt, changelog, size }, ...prevHistory].slice(0, 15);
+        const meta = { version, updatedAt, changelog, size, history };
+
+        if (env.R2_BUCKET) {
+          await Promise.all([
+            env.R2_BUCKET.put('releases/notion-quick-capture.user.js', code, {
+              httpMetadata: { contentType: 'text/javascript; charset=utf-8', cacheControl: 'no-cache' }
+            }),
+            env.R2_BUCKET.put(`releases/notion-quick-capture-${version}.user.js`, code, {
+              httpMetadata: { contentType: 'text/javascript; charset=utf-8', cacheControl: 'public, max-age=31536000' }
+            })
+          ]);
+        }
+        await kv.put('release:code', code);
+        await kv.put('release:meta', JSON.stringify(meta));
+        return jsonResponse({
+          ok: true,
+          version,
+          updatedAt,
+          size,
+          codeUrl: `${url.origin}/code`,
+          rawUrl: `${url.origin}/script/raw.txt`,
+          installUrl: `${url.origin}/notion-quick-capture.user.js`
+        });
+      }
+
+      // [#4] Temp Mail Endpoints (Generate Address, Latest Mail, Paginated List, Delete Mail, Delete Mailbox)
+      if (path === '/api/mail/addresses' && method === 'GET') {
+        const kv = requireKV(env);
+        const savedList = JSON.parse((await kv.get('mail:addresses')) || '[]');
+        const enriched = await Promise.all(
+          savedList.slice(0, 50).map(async (entry) => {
+            const addr = String(entry.address || entry || '').trim().toLowerCase();
+            if (!addr) return null;
+            const msgs = JSON.parse((await kv.get(`mail:box:${addr}`)) || '[]');
+            const latest = msgs[0] || null;
+            return {
+              address: addr,
+              createdAt: entry.createdAt || Date.now(),
+              count: msgs.length,
+              latestSubject: latest?.subject || '',
+              latestCode: latest?.code || '',
+              latestAt: latest?.receivedAt || 0
+            };
+          })
+        );
+        return jsonResponse({ ok: true, addresses: enriched.filter(Boolean) });
+      }
+
+      // 1. 生成临时邮箱 (`POST /api/mail/address`)
       if (path === '/api/mail/address' && method === 'POST') {
         const kv = requireKV(env);
         const body = await request.json().catch(() => ({}));
-        const domain = String(body.domain || env.MAIL_DOMAIN || '').trim().replace(/^@+/, '').toLowerCase();
+        const domain = String(body.domain || url.searchParams.get('domain') || env.MAIL_DOMAIN || '').trim().replace(/^@+/, '').toLowerCase();
         if (!domain) {
           return jsonResponse({ ok: false, error: '请先配置临时邮箱域名（如 example.com）并在 CF 开启 Email Routing Catch-All' }, 400);
         }
-        const prefix = String(body.prefix || '').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '')
+        const prefix = String(body.prefix || url.searchParams.get('prefix') || '').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '')
           || `nqc-${Math.random().toString(36).slice(2, 8)}`;
         const address = `${prefix}@${domain}`;
-        await kv.put(`mail:active:${address}`, JSON.stringify({ address, createdAt: Date.now() }), { expirationTtl: 86400 });
-        return jsonResponse({ ok: true, address });
+        const createdAt = Date.now();
+        await kv.put(`mail:active:${address}`, JSON.stringify({ address, createdAt }), { expirationTtl: 604800 });
+        const existingList = JSON.parse((await kv.get('mail:addresses')) || '[]');
+        const filtered = existingList.filter((item) => String(item?.address || item || '').toLowerCase() !== address);
+        const nextAddresses = [{ address, createdAt }, ...filtered].slice(0, 100);
+        await kv.put('mail:addresses', JSON.stringify(nextAddresses));
+        return jsonResponse({ ok: true, address, domain, createdAt, addresses: nextAddresses });
       }
 
+      // 5. 删除邮箱 (`DELETE /api/mail/address`)
+      if (path === '/api/mail/address' && method === 'DELETE') {
+        const kv = requireKV(env);
+        const body = await request.json().catch(() => ({}));
+        const address = String(url.searchParams.get('address') || body.address || '').trim().toLowerCase();
+        if (!address) return jsonResponse({ ok: false, error: '缺少 address 参数（要删除的邮箱地址）' }, 400);
+        const existingList = JSON.parse((await kv.get('mail:addresses')) || '[]');
+        const nextAddresses = existingList.filter((item) => String(item?.address || item || '').toLowerCase() !== address);
+        await Promise.all([
+          kv.put('mail:addresses', JSON.stringify(nextAddresses)),
+          kv.delete(`mail:active:${address}`),
+          kv.delete(`mail:box:${address}`)
+        ]);
+        return jsonResponse({
+          ok: true,
+          deletedAddress: address,
+          remainingAddresses: nextAddresses.length,
+          addresses: nextAddresses
+        });
+      }
+
+      // 2. 获取最新一封邮件 (`GET /api/mail/latest`)
+      if (path === '/api/mail/latest' && method === 'GET') {
+        const kv = requireKV(env);
+        const address = String(url.searchParams.get('address') || '').trim().toLowerCase();
+        if (!address) return jsonResponse({ ok: false, error: '缺少必填参数 address（目标邮箱地址）' }, 400);
+        const since = Number(url.searchParams.get('since') || 0);
+        const list = JSON.parse((await kv.get(`mail:box:${address}`)) || '[]');
+        const filtered = since > 0 ? list.filter((m) => Number(m?.receivedAt || 0) > since) : list;
+        const latest = filtered[0] || null;
+        return jsonResponse({
+          ok: true,
+          address,
+          hasMail: Boolean(latest),
+          code: latest?.code || '',
+          verifyUrl: latest?.verifyUrl || '',
+          message: latest
+        });
+      }
+
+      // 3. 分页获取邮件列表 (`GET /api/mail/messages`)
       if (path === '/api/mail/messages' && method === 'GET') {
         const kv = requireKV(env);
         const address = String(url.searchParams.get('address') || '').trim().toLowerCase();
         const key = address ? `mail:box:${address}` : 'mail:recent';
-        const list = JSON.parse((await kv.get(key)) || '[]');
-        return jsonResponse({ ok: true, address, messages: list });
+        const allMessages = JSON.parse((await kv.get(key)) || '[]');
+        const rawPage = parseInt(url.searchParams.get('page') || '1', 10);
+        const hasExplicitSize = url.searchParams.has('pageSize') || url.searchParams.has('limit');
+        const rawSize = parseInt(url.searchParams.get('pageSize') || url.searchParams.get('limit') || (hasExplicitSize ? '10' : '30'), 10);
+        const page = Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1;
+        const pageSize = Number.isFinite(rawSize) ? Math.min(50, Math.max(1, rawSize)) : 10;
+        const total = allMessages.length;
+        const totalPages = Math.max(1, Math.ceil(total / pageSize));
+        const startIdx = (page - 1) * pageSize;
+        const messages = allMessages.slice(startIdx, startIdx + pageSize);
+        return jsonResponse({
+          ok: true,
+          address,
+          page,
+          pageSize,
+          total,
+          totalPages,
+          hasMore: startIdx + messages.length < total,
+          messages
+        });
       }
 
+      // 4. 删除单封邮件或清空收件箱 (`DELETE /api/mail/messages`)
       if (path === '/api/mail/messages' && method === 'DELETE') {
         const kv = requireKV(env);
-        const address = String(url.searchParams.get('address') || '').trim().toLowerCase();
-        const msgId = String(url.searchParams.get('id') || '').trim();
-        if (!address) return jsonResponse({ ok: false, error: '缺少 address 参数' }, 400);
+        const body = await request.json().catch(() => ({}));
+        const address = String(url.searchParams.get('address') || body.address || '').trim().toLowerCase();
+        const msgId = String(url.searchParams.get('id') || body.id || '').trim();
+        if (!address) return jsonResponse({ ok: false, error: '缺少 address 参数（目标邮箱地址）' }, 400);
         const boxKey = `mail:box:${address}`;
         if (!msgId) {
           await kv.delete(boxKey);
-          return jsonResponse({ ok: true, messages: [] });
+          return jsonResponse({ ok: true, address, cleared: true, remaining: 0, messages: [] });
         }
         const existing = JSON.parse((await kv.get(boxKey)) || '[]');
         const next = existing.filter((m) => m.id !== msgId);
-        await kv.put(boxKey, JSON.stringify(next), { expirationTtl: 86400 });
-        return jsonResponse({ ok: true, messages: next });
+        await kv.put(boxKey, JSON.stringify(next), { expirationTtl: 604800 });
+        return jsonResponse({
+          ok: true,
+          address,
+          deletedId: msgId,
+          deletedCount: existing.length - next.length,
+          remaining: next.length,
+          messages: next
+        });
       }
 
       // [#5] Timed Reminders & Test Push
@@ -894,24 +1892,61 @@ export default {
       if (path === '/api/reminders' && method === 'POST') {
         const kv = requireKV(env);
         const body = await request.json();
+        const channels = body.channels || {};
+        const enabledNames = [
+          channels.feishuEnabled && channels.feishuWebhook && '飞书',
+          channels.wecomEnabled && channels.wecomWebhook && '企业微信',
+          channels.emailEnabled && channels.emailTo && '邮件'
+        ].filter(Boolean);
+        if (!enabledNames.length) {
+          return jsonResponse({ ok: false, error: '请先开启并填写至少一个推送渠道（飞书 / 企业微信 / 邮件）' }, 400);
+        }
+
+        const note = String(body.note || '').trim().slice(0, 300);
+        const selectionText = String(body.body || '').trim().slice(0, 3500);
+        const sourceTitle = String(body.sourceTitle || '').trim().slice(0, 160);
+        const targetUrl = String(body.url || '');
+        const pushTitle = note
+          ? `⏰ 定时推送：${note.slice(0, 60)}`
+          : `⏰ 定时推送：${String(body.title || selectionText.slice(0, 32) || '网页摘录').replace(/\s+/g, ' ')}`;
+        const formattedBody = [
+          note ? `💡 推送说明：${note}` : '',
+          selectionText ? `📝 内容：\n${selectionText}` : '',
+          sourceTitle ? `🌐 来源：${sourceTitle}` : ''
+        ].filter(Boolean).join('\n\n');
+
+        // Support instant push (`immediate: true`) as well as scheduled Cron push
+        if (body.immediate) {
+          const sentRes = await dispatchNotifications(channels, {
+            title: pushTitle.replace(/^⏰ 定时推送/, '📤 即时推送'),
+            body: formattedBody || pushTitle,
+            url: targetUrl
+          }, env);
+          return jsonResponse(Object.assign({ ok: true, immediate: true, targetChannels: enabledNames }, sentRes));
+        }
+
         const dueAt = Number(body.dueAt) || 0;
         if (!dueAt || dueAt < Date.now() - 60000) {
-          return jsonResponse({ ok: false, error: '提醒时间无效或已过期' }, 400);
+          return jsonResponse({ ok: false, error: '推送时间无效或已过期，请选择未来的时间' }, 400);
         }
         const item = {
           id: `rem-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          title: String(body.title || '速记定时提醒').slice(0, 140),
-          body: String(body.body || '').slice(0, 2000),
-          url: String(body.url || ''),
+          title: pushTitle,
+          note,
+          body: selectionText,
+          formattedBody,
+          sourceTitle,
+          url: targetUrl,
           dueAt,
-          channels: body.channels || {},
+          targetChannels: enabledNames,
+          channels,
           createdAt: Date.now()
         };
         const list = JSON.parse((await kv.get('reminders:list')) || '[]');
         list.push(item);
         list.sort((a, b) => a.dueAt - b.dueAt);
         await kv.put('reminders:list', JSON.stringify(list.slice(-200)));
-        return jsonResponse({ ok: true, reminder: item });
+        return jsonResponse({ ok: true, reminder: item, targetChannels: enabledNames });
       }
 
       const remDelMatch = path.match(/^\/api\/reminders\/([^/]+)$/);
@@ -960,6 +1995,34 @@ export default {
         const merged = Object.assign({}, stored, body);
         const result = await generateAndSendDigest(merged, env, { force: true });
         return jsonResponse(Object.assign({ ok: true }, result));
+      }
+
+      // [#8 Auto] Automatic Cloud Settings Persistence (`GET/PUT /api/settings`)
+      if (path === '/api/settings') {
+        const kv = requireKV(env);
+        if (method === 'GET') {
+          const raw = await kv.get('settings:auto');
+          if (!raw) {
+            return jsonResponse({ ok: true, hasSettings: false, settings: null });
+          }
+          return jsonResponse({ ok: true, hasSettings: true, settings: JSON.parse(raw) });
+        }
+        if (method === 'PUT' || method === 'POST') {
+          const body = await request.json().catch(() => ({}));
+          if (!body || typeof body !== 'object') {
+            return jsonResponse({ ok: false, error: '无效的设置数据' }, 400);
+          }
+          const updatedAt = Number(body.updatedAt) || Date.now();
+          const record = {
+            version: 1,
+            updatedAt,
+            config: body.config && typeof body.config === 'object' ? body.config : {},
+            pageStore: body.pageStore && typeof body.pageStore === 'object' ? body.pageStore : {},
+            meta: body.meta && typeof body.meta === 'object' ? body.meta : {}
+          };
+          await kv.put('settings:auto', JSON.stringify(record));
+          return jsonResponse({ ok: true, updatedAt });
+        }
       }
 
       // [#8] Encrypted Multi-device Config Sync (`GET/PUT /api/sync/:slot`)
@@ -1109,6 +2172,8 @@ export default {
         from: parsed.from || String(message.from || ''),
         subject: parsed.subject,
         text: parsed.text,
+        html: parsed.html || '',
+        isHtml: Boolean(parsed.isHtml),
         code: parsed.code,
         verifyUrl: parsed.verifyUrl,
         receivedAt: Date.now()
@@ -1116,22 +2181,22 @@ export default {
 
       const boxKey = `mail:box:${toAddress}`;
       const existing = JSON.parse((await env.KV.get(boxKey)) || '[]');
-      const updated = [item, ...existing].slice(0, 25);
-      await env.KV.put(boxKey, JSON.stringify(updated), { expirationTtl: 86400 });
+      const updated = [item, ...existing].slice(0, 100);
+      await env.KV.put(boxKey, JSON.stringify(updated), { expirationTtl: 604800 });
 
       const recent = JSON.parse((await env.KV.get('mail:recent')) || '[]');
-      await env.KV.put('mail:recent', JSON.stringify([item, ...recent].slice(0, 30)), { expirationTtl: 86400 });
+      await env.KV.put('mail:recent', JSON.stringify([item, ...recent].slice(0, 100)), { expirationTtl: 604800 });
     } catch (err) {
       console.error('[NQC Email Worker] Failed to parse incoming email:', err);
     }
   },
 
-  // [#5 & #6] Cron Trigger Handler (Recommended schedule: `*/5 * * * *`)
+  // [#5 & #6] Cron Trigger Handler (Schedule: `* * * * *` — 1-minute precision)
   async scheduled(_event, env) {
     if (!env.KV) return;
     const now = Date.now();
 
-    // 1. Process due timed reminders (#5)
+    // 1. Process due timed reminders (#5) — pushes to ALL enabled channels concurrently
     try {
       const rawList = await env.KV.get('reminders:list');
       if (rawList) {
@@ -1142,14 +2207,14 @@ export default {
           for (const rem of due) {
             try {
               await dispatchNotifications(rem.channels || {}, {
-                title: `⏰ 速记提醒：${rem.title}`,
-                body: rem.body || rem.title,
+                title: rem.title || '⏰ 定时推送',
+                body: rem.formattedBody || rem.body || rem.title,
                 url: rem.url || ''
               }, env);
             } catch (err) {
-              // Retry once next tick if transient failure and created < 24h ago
+              // Retry once next minute if transient failure
               if ((rem.retries || 0) < 2) {
-                remaining.push(Object.assign({}, rem, { retries: (rem.retries || 0) + 1, dueAt: now + 5 * 60 * 1000 }));
+                remaining.push(Object.assign({}, rem, { retries: (rem.retries || 0) + 1, dueAt: now + 60 * 1000 }));
               }
             }
           }

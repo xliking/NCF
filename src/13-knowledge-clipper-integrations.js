@@ -324,17 +324,151 @@
 
   let hoveredPageImg = null;
   let imgPillHideTimer = 0;
+  let isImgPillHovered = false;
+  let imgGrabSuppressUntil = 0;
 
-  function fetchWebImageAsFile(imgUrl) {
-    const safe = safeUrl(imgUrl);
+  function resolveBestWebImageUrls(imgEl) {
+    const httpUrls = [];
+    const inlineUrls = [];
+    const pushCandidate = (val) => {
+      const s = String(val || '').trim();
+      if (!s) return;
+      if (/^data:image\//i.test(s) || /^blob:/i.test(s)) {
+        if (!inlineUrls.includes(s)) inlineUrls.push(s);
+        return;
+      }
+      try {
+        const resolved = safeUrl(new URL(s, location.href).href);
+        if (resolved && !httpUrls.includes(resolved)) httpUrls.push(resolved);
+      } catch (_) {}
+    };
+
+    const link = imgEl?.closest?.('a.lightbox[href], a[data-download-href]');
+    if (link) {
+      const href = link.getAttribute('href') || '';
+      if (href && /\.(?:png|jpe?g|gif|webp|avif|svg)(?:[?#]|$)/i.test(href)) {
+        pushCandidate(href);
+      }
+    }
+
+    const ds = imgEl?.dataset || {};
+    for (const candidate of [ds.original, ds.lazySrc, ds.actualsrc, ds.src, imgEl?.currentSrc, imgEl?.src]) {
+      pushCandidate(candidate);
+    }
+
+    // Prefer real HTTP(S) originals over blur-placeholder data URIs; fall back to data:/blob: (e.g. Google Images base64 thumbnails)
+    return [...httpUrls, ...inlineUrls];
+  }
+
+  function extFromMime(mime) {
+    const sub = String(mime || 'image/png').split('/')[1]?.toLowerCase() || 'png';
+    if (sub === 'jpeg' || sub === 'jpg') return 'jpg';
+    if (sub.includes('svg')) return 'svg';
+    return sub.replace(/[^a-z0-9]/g, '') || 'png';
+  }
+
+  function sanitizeImageBaseName(rawTitle, ext = 'png') {
+    const cleaned = String(rawTitle || '')
+      .replace(/[\\/:*?"<>|\r\n]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 64);
+    const stem = cleaned ? cleaned.replace(/\.[a-z0-9]{2,5}$/i, '') : `web-image-${Date.now()}`;
+    return `${stem || 'image'}.${ext}`;
+  }
+
+  function parseDataImageUriToFile(dataUri, hintTitle = '') {
+    const m = /^data:(image\/[a-zA-Z0-9.+-]+)(?:;charset=[^;,]+)?(;base64)?,([\s\S]*)$/i.exec(String(dataUri || '').trim());
+    if (!m) throw new Error(L('无法解析 Base64 图片数据', 'Invalid data:image URI'));
+    const mime = m[1].toLowerCase();
+    const isBase64 = Boolean(m[2]);
+    const payload = m[3] || '';
+    const ext = extFromMime(mime);
+    const fileName = sanitizeImageBaseName(hintTitle, ext);
+
+    let bytes;
+    if (isBase64) {
+      const bin = atob(payload.replace(/\s+/g, ''));
+      bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    } else {
+      const decoded = decodeURIComponent(payload);
+      bytes = new TextEncoder().encode(decoded);
+    }
+    return new File([bytes], fileName, { type: mime });
+  }
+
+  function rasterizeImgElementToFile(imgEl, hintTitle = '') {
+    return new Promise((resolve, reject) => {
+      try {
+        const w = Number(imgEl?.naturalWidth || imgEl?.width || 0);
+        const h = Number(imgEl?.naturalHeight || imgEl?.height || 0);
+        if (!w || !h || typeof document.createElement !== 'function') {
+          reject(new Error('Image not rasterizable'));
+          return;
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext?.('2d');
+        if (!ctx || typeof canvas.toBlob !== 'function') {
+          reject(new Error('Canvas unavailable'));
+          return;
+        }
+        ctx.drawImage(imgEl, 0, 0, w, h);
+        canvas.toBlob((blob) => {
+          if (blob) resolve(new File([blob], sanitizeImageBaseName(hintTitle, 'png'), { type: 'image/png' }));
+          else reject(new Error('Canvas blob empty'));
+        }, 'image/png');
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  function fetchWebImageAsFile(imgUrl, hintTitle = '') {
+    const raw = String(imgUrl || '').trim();
+    if (!raw) return Promise.reject(new Error(L('无效的图片地址', 'Invalid image URL')));
+
+    // 1. Direct support for `data:image/jpeg;base64,/9j/...`, `data:image/png;base64,...`, `data:image/svg+xml,...`
+    if (/^data:image\//i.test(raw)) {
+      try {
+        return Promise.resolve(parseDataImageUriToFile(raw, hintTitle));
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    }
+
+    // 2. Direct support for `blob:https://...` object URLs
+    if (/^blob:/i.test(raw)) {
+      return fetch(raw)
+        .then((r) => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.blob();
+        })
+        .then((blob) => {
+          const mime = blob.type || 'image/png';
+          return new File([blob], sanitizeImageBaseName(hintTitle, extFromMime(mime)), { type: mime });
+        });
+    }
+
+    // 3. Standard HTTP / HTTPS URLs (resolved against current page if relative)
+    let safe = '';
+    try {
+      safe = safeUrl(new URL(raw, location.href).href);
+    } catch (_) {
+      safe = safeUrl(raw);
+    }
     if (!safe) return Promise.reject(new Error(L('无效的图片地址', 'Invalid image URL')));
+
     return new Promise((resolve, reject) => {
       const fallbackName = (() => {
         try {
-          const base = new URL(safe).pathname.split('/').pop() || 'web-image.png';
-          return /\.[a-z0-9]{2,5}$/i.test(base) ? base : `${base}.png`;
+          const base = decodeURIComponent(new URL(safe).pathname.split('/').pop() || '');
+          if (base && /\.[a-z0-9]{2,5}$/i.test(base)) return base.slice(0, 80);
+          return sanitizeImageBaseName(hintTitle || base, 'png');
         } catch (_) {
-          return `web-image-${Date.now()}.png`;
+          return sanitizeImageBaseName(hintTitle, 'png');
         }
       })();
 
@@ -348,7 +482,8 @@
           onload(resp) {
             if (resp.status >= 200 && resp.status < 300 && resp.response instanceof Blob) {
               const mime = resp.response.type || 'image/png';
-              const file = new File([resp.response], fallbackName, { type: mime });
+              const finalName = /\.[a-z0-9]{2,5}$/i.test(fallbackName) ? fallbackName : sanitizeImageBaseName(hintTitle, extFromMime(mime));
+              const file = new File([resp.response], finalName, { type: mime });
               resolve(file);
             } else {
               reject(new Error(`抓取图片失败 (HTTP ${resp.status})`));
@@ -371,70 +506,118 @@
   }
 
   async function grabWebImage(imgEl, targetMode = 'notion') {
-    const src = imgEl?.currentSrc || imgEl?.src || imgEl?.dataset?.src || '';
-    if (!src) return;
+    const candidates = resolveBestWebImageUrls(imgEl);
+    if (!candidates.length) return;
+    const altHint = String(imgEl?.getAttribute?.('alt') || imgEl?.getAttribute?.('title') || document.title || '').trim().slice(0, 80);
+    imgGrabSuppressUntil = Date.now() + 650;
     hideImgGrabPill();
-    toast(L('正在抓取图片…', 'Grabbing image…'));
+    const loadingToast = toast(L('正在抓取图片…', 'Grabbing image…'), { timeout: 25000 });
     try {
-      const file = await fetchWebImageAsFile(src);
+      let file = null;
+      let lastErr = null;
+      for (const candidateUrl of candidates) {
+        try {
+          file = await fetchWebImageAsFile(candidateUrl, altHint);
+          if (file) break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (!file) {
+        try {
+          file = await rasterizeImgElementToFile(imgEl, altHint);
+        } catch (_) {}
+      }
+      if (!file) throw lastErr || new Error(L('转存图片失败', 'Failed to grab image'));
+
       if (targetMode === 'r2') {
         const uploaded = await uploadFileToCFR2(file);
+        state.cfRuntime.lastR2Url = uploaded.url;
+        state.cfRuntime.lastR2Markdown = uploaded.markdown;
         await copyText(uploaded.markdown);
-        toast(L('已转存 CF R2 并复制 Markdown！', 'Uploaded to CF R2 & copied Markdown!'), {
+        if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+        removeToast(loadingToast);
+        toast(L('已存入 CF 图床并复制 Markdown！', 'Saved to CF R2 & copied Markdown!'), {
           type: 'success',
-          actionLabel: L('查看原图', 'Open'),
-          onAction: () => openExternal(uploaded.url)
+          actionLabel: L('打开图床', 'Gallery'),
+          onAction: () => {
+            if (!state.panelOpen) openPanel('tools', { allowDisconnected: true });
+            openCFSettingsPage('cf-r2-gallery');
+          }
         });
         return;
       }
       if (!state.config.databaseId || !state.config.token) {
+        removeToast(loadingToast);
         openPanel('capture', { allowDisconnected: true });
         attachComposerImage(file, { announce: true });
         return;
       }
-      const altCaption = String(imgEl?.getAttribute('alt') || document.title || '').trim().slice(0, 120);
+      const altCaption = String(imgEl?.getAttribute?.('alt') || document.title || '').trim().slice(0, 120);
       const rec = await createRecord('image', altCaption, currentPageSource(), { file, tags: ['网页抓图'] });
-      toast(L('图片已转存到 Notion！', 'Image saved to Notion!'), {
+      removeToast(loadingToast);
+      toast(L('图片已直接存入 Notion！', 'Image saved directly to Notion!'), {
         type: 'success',
-        actionLabel: L('查看', 'View'),
+        actionLabel: L('查看记录', 'View'),
         onAction: () => {
           openPanel('records');
           openEdit(rec);
         }
       });
     } catch (err) {
+      removeToast(loadingToast);
       toast(err.message || L('转存图片失败', 'Failed to grab image'), { type: 'error' });
     }
   }
 
   function showImgGrabPill(imgEl) {
-    if (!ui.imgGrabPill || !imgEl) return;
+    if (!ui.imgGrabPill || !imgEl || Date.now() < imgGrabSuppressUntil) return;
     const rect = imgEl.getBoundingClientRect();
-    if (rect.width < 130 || rect.height < 100 || rect.bottom < 20 || rect.top > window.innerHeight - 20) {
+    if (rect.width < 130 || rect.height < 100 || rect.bottom < 48 || rect.top > window.innerHeight - 40) {
       hideImgGrabPill();
       return;
     }
     hoveredPageImg = imgEl;
+    ui.imgGrabPill._targetImg = imgEl;
     const hasR2 = cfWorkerReady();
     ui.imgGrabPill.innerHTML = `
-      <button type="button" data-action="grab-img-notion">${icon('logo', 11)} <span>存 Notion</span></button>
-      ${hasR2 ? `<button type="button" data-action="grab-img-r2">${icon('cloud', 11)} <span>转存图床</span></button>` : ''}
+      <button type="button" data-action="grab-img-notion" title="${L('直接存入 Notion 速记库（出现在「记录」中）', 'Save directly into Notion database')}">${icon('logo', 11)} <span>存 Notion</span></button>
+      ${hasR2 ? `<button type="button" data-action="grab-img-r2" title="${L('仅存入 CF R2 图床并复制外链（出现在「图床管理」中）', 'Upload to CF R2 image host only')}">${icon('cloud', 11)} <span>存入图床</span></button>` : ''}
     `;
     ui.imgGrabPill.hidden = false;
-    const top = clamp(rect.top + 8, 8, window.innerHeight - 40);
-    const left = clamp(rect.right - (hasR2 ? 162 : 88), 8, window.innerWidth - 170);
+    const pillBox = ui.imgGrabPill.getBoundingClientRect();
+    const pillW = pillBox.width > 0 && pillBox.width < 320 ? pillBox.width : (hasR2 ? 182 : 94);
+    const pillH = pillBox.height > 0 && pillBox.height < 80 ? pillBox.height : 30;
+    const maxTop = Math.min(window.innerHeight - pillH - 8, rect.bottom - pillH - 8);
+    if (maxTop < 8) {
+      hideImgGrabPill();
+      return;
+    }
+    const top = clamp(Math.max(8, rect.top + 8), 8, maxTop);
+    const minLeft = Math.max(8, rect.left + 8);
+    const maxLeft = Math.min(window.innerWidth - pillW - 8, rect.right - pillW - 8);
+    const left = maxLeft >= minLeft
+      ? maxLeft
+      : clamp(rect.right - pillW - 8, 8, Math.max(8, window.innerWidth - pillW - 8));
     ui.imgGrabPill.style.top = `${Math.round(top)}px`;
     ui.imgGrabPill.style.left = `${Math.round(left)}px`;
   }
 
   function hideImgGrabPill() {
-    if (ui.imgGrabPill) ui.imgGrabPill.hidden = true;
+    if (ui.imgGrabPill) {
+      ui.imgGrabPill.hidden = true;
+      ui.imgGrabPill._targetImg = null;
+    }
+    isImgPillHovered = false;
     hoveredPageImg = null;
   }
 
   // ===========================================================================
-  // [#20] Persistent Web Highlighter & Reading Progress Bookmark
+  // [#20] Temporary & Permanent Web Highlighter + Reading Progress Bookmark
   // ===========================================================================
+
+  const tempHighlightsMap = new Map();
+  let hlRestoreTimer = 0;
 
   function ensureHostHighlightStyle() {
     if (document.getElementById('nqc-host-hl-style')) return;
@@ -447,24 +630,31 @@
       'mark[data-nqc-hl="green"]{background:rgba(125,216,155,.38);border-bottom:1.5px solid rgba(58,162,96,.65)}',
       'mark[data-nqc-hl="blue"]{background:rgba(122,184,245,.36);border-bottom:1.5px solid rgba(54,126,204,.65)}',
       'mark[data-nqc-hl="pink"]{background:rgba(245,152,182,.36);border-bottom:1.5px solid rgba(206,82,124,.65)}',
+      'mark[data-nqc-hl][data-nqc-hl-temp="1"]{border-bottom-style:dashed}',
       '.nqc-resume-flash{animation:nqcResumePulse 2.2s ease-out 1}',
       '@keyframes nqcResumePulse{0%{background-color:rgba(221,104,72,.34)}100%{background-color:transparent}}'
     ].join('\n');
     (document.head || document.documentElement).appendChild(st);
   }
 
-  function wrapRangeWithHighlightMark(range, hlId, color) {
+  function wrapRangeWithHighlightMark(range, hlId, color, options = {}) {
     if (!range || range.collapsed) return false;
     ensureHostHighlightStyle();
+    const rootNode = range.commonAncestorContainer.nodeType === 3
+      ? range.commonAncestorContainer.parentNode
+      : range.commonAncestorContainer;
+    if (!rootNode) return false;
     const walker = document.createTreeWalker(
-      range.commonAncestorContainer.nodeType === 3 ? range.commonAncestorContainer.parentNode : range.commonAncestorContainer,
+      rootNode,
       NodeFilter.SHOW_TEXT,
       {
         acceptNode(node) {
           if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
           const parent = node.parentElement;
-          if (!parent || parent.closest(`#${HOST_ID}, script, style, textarea, input, mark[data-nqc-hl]`)) return NodeFilter.FILTER_REJECT;
-          return range.intersectsNode(node) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+          if (!parent || parent.closest?.(`#${HOST_ID}, script, style, textarea, input, mark[data-nqc-hl]`)) return NodeFilter.FILTER_REJECT;
+          return typeof range.intersectsNode === 'function'
+            ? (range.intersectsNode(node) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT)
+            : NodeFilter.FILTER_ACCEPT;
         }
       }
     );
@@ -474,7 +664,7 @@
       textNodes.push(current);
       current = walker.nextNode();
     }
-    if (!textNodes.length && range.startContainer.nodeType === 3) {
+    if (!textNodes.length && range.startContainer?.nodeType === 3) {
       textNodes.push(range.startContainer);
     }
     let wrapped = false;
@@ -482,13 +672,16 @@
       const start = node === range.startContainer ? range.startOffset : 0;
       const end = node === range.endContainer ? range.endOffset : node.nodeValue.length;
       if (end <= start) continue;
-      const targetNode = start > 0 ? node.splitText(start) : node;
-      if (end - start < targetNode.nodeValue.length) {
+      const targetNode = start > 0 && typeof node.splitText === 'function' ? node.splitText(start) : node;
+      if (end - start < targetNode.nodeValue.length && typeof targetNode.splitText === 'function') {
         targetNode.splitText(end - start);
       }
       const mark = document.createElement('mark');
       mark.setAttribute('data-nqc-hl', color || 'yellow');
       mark.setAttribute('data-nqc-hl-id', hlId);
+      if (options.temporary) {
+        mark.setAttribute('data-nqc-hl-temp', '1');
+      }
       targetNode.parentNode?.insertBefore(mark, targetNode);
       mark.appendChild(targetNode);
       wrapped = true;
@@ -496,68 +689,276 @@
     return wrapped;
   }
 
-  function recordWebHighlightFromSelection(options = {}) {
-    if (state.config.webHighlight === false || state.mini.highlightOnSave === false) return null;
-    const exact = String(options.exactText || state.selection?.text || '').trim();
-    if (!exact || exact.length < 2) return null;
-    const pageKey = normalizePageUrl(location.href);
-    if (!pageKey) return null;
-
-    const hlId = `hl-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const color = options.color || state.mini.highlightColor || state.config.highlightColor || 'yellow';
-
-    const sel = window.getSelection();
-    if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
-      try {
-        wrapRangeWithHighlightMark(sel.getRangeAt(0), hlId, color);
-      } catch (_) {}
-    }
-
-    const prev = state.pageStore[pageKey] || { highlights: [] };
-    const highlights = Array.isArray(prev.highlights) ? prev.highlights.slice() : [];
-    const entry = {
-      id: hlId,
-      exact: exact.slice(0, 1200),
-      color,
-      note: String(options.note || '').slice(0, 500),
-      recordId: options.recordId || '',
-      createdAt: Date.now()
-    };
-    highlights.push(entry);
-    state.pageStore[pageKey] = Object.assign({}, prev, {
-      highlights: highlights.slice(-80),
-      updatedAt: Date.now()
-    });
-    persistPageStore();
-    return entry;
-  }
-
   function anchorTextQuoteInBody(exact) {
-    if (!exact || !document.body) return null;
+    if (!exact || !document.body || typeof document.createRange !== 'function') return null;
     const needle = exact.replace(/\s+/g, ' ').trim();
     if (needle.length < 2) return null;
-    const snippet = needle.slice(0, 120);
+    const snippet = needle.slice(0, 180);
+
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         const p = node.parentElement;
-        if (!p || p.closest(`#${HOST_ID}, script, style, noscript, textarea, input, mark[data-nqc-hl]`)) {
+        if (!p || p.closest?.(`#${HOST_ID}, script, style, noscript, textarea, input, mark[data-nqc-hl]`)) {
           return NodeFilter.FILTER_REJECT;
         }
         return node.nodeValue && node.nodeValue.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
       }
     });
+
+    const nodes = [];
     let node = walker.nextNode();
     while (node) {
-      const idx = node.nodeValue.indexOf(snippet);
-      if (idx >= 0) {
+      // Fast path: exact match inside a single text node
+      const directIdx = node.nodeValue.indexOf(snippet);
+      if (directIdx >= 0) {
         const range = document.createRange();
-        range.setStart(node, idx);
-        range.setEnd(node, Math.min(node.nodeValue.length, idx + snippet.length));
+        range.setStart(node, directIdx);
+        range.setEnd(node, Math.min(node.nodeValue.length, directIdx + snippet.length));
         return range;
       }
+      nodes.push(node);
       node = walker.nextNode();
     }
-    return null;
+
+    // Cross-node match (e.g. table cells like `<span>18.0</span><span> / </span><span>38.893A</span>`)
+    if (!nodes.length) return null;
+    let normStr = '';
+    const charMap = [];
+    let prevWasSpace = true;
+
+    for (let nIdx = 0; nIdx < nodes.length && normStr.length < 240000; nIdx += 1) {
+      const tNode = nodes[nIdx];
+      const raw = tNode.nodeValue || '';
+      for (let i = 0; i < raw.length; i += 1) {
+        const ch = raw[i];
+        if (/\s/.test(ch)) {
+          if (!prevWasSpace) {
+            normStr += ' ';
+            charMap.push({ node: tNode, offset: i });
+            prevWasSpace = true;
+          }
+        } else {
+          normStr += ch;
+          charMap.push({ node: tNode, offset: i });
+          prevWasSpace = false;
+        }
+      }
+      // Virtual space boundary if adjacent inline elements touch without whitespace, only when snippet has spaces
+      if (!prevWasSpace && nIdx + 1 < nodes.length) {
+        const nextFirst = (nodes[nIdx + 1].nodeValue || '')[0] || '';
+        if (/\s/.test(nextFirst)) {
+          // next node starts with whitespace, loop will handle it naturally
+        }
+      }
+    }
+
+    let matchIdx = normStr.indexOf(snippet);
+    let matchLen = snippet.length;
+    if (matchIdx < 0) {
+      // Also try whitespace-stripped match in case inline spans have zero literal spaces between them (`<span>18.0</span><span>/</span>`)
+      const compactSnippet = snippet.replace(/\s+/g, '');
+      if (compactSnippet.length >= 2) {
+        let compactStr = '';
+        const compactMap = [];
+        for (let k = 0; k < normStr.length; k += 1) {
+          if (normStr[k] !== ' ') {
+            compactStr += normStr[k];
+            compactMap.push(charMap[k]);
+          }
+        }
+        const cIdx = compactStr.indexOf(compactSnippet);
+        if (cIdx >= 0) {
+          const startPos = compactMap[cIdx];
+          const endPos = compactMap[cIdx + compactSnippet.length - 1];
+          if (startPos && endPos) {
+            const range = document.createRange();
+            range.setStart(startPos.node, startPos.offset);
+            range.setEnd(endPos.node, endPos.offset + 1);
+            return range;
+          }
+        }
+      }
+      return null;
+    }
+
+    const startEntry = charMap[matchIdx];
+    const endEntry = charMap[matchIdx + matchLen - 1];
+    if (!startEntry || !endEntry) return null;
+    const range = document.createRange();
+    range.setStart(startEntry.node, startEntry.offset);
+    range.setEnd(endEntry.node, endEntry.offset + 1);
+    return range;
+  }
+
+  function recordWebHighlightFromSelection(options = {}) {
+    const isTemporary = Boolean(options.temporary);
+    if (!isTemporary && (state.config.webHighlight === false || state.mini.highlightOnSave === false)) return null;
+    const exact = String(options.exactText || state.selection?.text || '').trim();
+    if (!exact || exact.length < 2) return null;
+    const pageKey = normalizePageUrl(location.href);
+    if (!pageKey) return null;
+
+    const hlId = `${isTemporary ? 'hl-tmp' : 'hl'}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const color = options.color || state.mini.highlightColor || state.config.highlightColor || 'yellow';
+
+    let wrapped = false;
+    const candidateRange = options.range || state.selection?.range || null;
+    if (candidateRange && candidateRange.startContainer?.isConnected !== false) {
+      try {
+        wrapped = wrapRangeWithHighlightMark(candidateRange, hlId, color, { temporary: isTemporary });
+      } catch (_) {}
+    }
+    if (!wrapped) {
+      const sel = window.getSelection?.();
+      if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
+        try {
+          wrapped = wrapRangeWithHighlightMark(sel.getRangeAt(0), hlId, color, { temporary: isTemporary });
+        } catch (_) {}
+      }
+    }
+    if (!wrapped) {
+      const anchored = anchorTextQuoteInBody(exact);
+      if (anchored) {
+        try {
+          wrapped = wrapRangeWithHighlightMark(anchored, hlId, color, { temporary: isTemporary });
+        } catch (_) {}
+      }
+    }
+
+    const entry = {
+      id: hlId,
+      exact: exact.slice(0, 1200),
+      color,
+      temporary: isTemporary,
+      note: String(options.note || '').slice(0, 500),
+      recordId: options.recordId || '',
+      createdAt: Date.now()
+    };
+
+    if (isTemporary) {
+      // Temporary highlight: lives ONLY in current page memory & DOM; cleared automatically on reload/reopen!
+      tempHighlightsMap.set(hlId, entry);
+      return entry;
+    }
+
+    // Permanent highlight: persisted to storage so reopening/refreshing the page always restores it!
+    const prev = state.pageStore[pageKey] || { highlights: [] };
+    const highlights = Array.isArray(prev.highlights) ? prev.highlights.slice() : [];
+    const persistedEntry = {
+      id: hlId,
+      exact: entry.exact,
+      color,
+      note: entry.note,
+      recordId: entry.recordId,
+      createdAt: entry.createdAt
+    };
+    highlights.push(persistedEntry);
+    state.pageStore[pageKey] = Object.assign({}, prev, {
+      highlights: highlights.slice(-120),
+      updatedAt: Date.now()
+    });
+    persistPageStore();
+    return persistedEntry;
+  }
+
+  function openHighlightChoiceDialog(options = {}) {
+    const liveSel = window.getSelection?.();
+    const liveText = liveSel && !liveSel.isCollapsed ? liveSel.toString().trim() : '';
+    const exactText = String(options.exactText || state.selection?.text || liveText || '').trim();
+    if (!exactText || exactText.length < 2) {
+      toast(L('请先在网页上选中需要标记高亮的文字', 'Select text on the page first'), { type: 'error' });
+      return;
+    }
+
+    let savedRange = options.range || state.selection?.range || null;
+    if (!savedRange && liveSel && liveSel.rangeCount > 0 && !liveSel.isCollapsed) {
+      try { savedRange = liveSel.getRangeAt(0).cloneRange(); } catch (_) {}
+    }
+
+    hideSelectionPill();
+    const initialColor = state.config.highlightColor || 'yellow';
+    const colorNames = [
+      ['yellow', L('暖黄', 'Yellow')],
+      ['green', L('清绿', 'Green')],
+      ['blue', L('浅蓝', 'Blue')],
+      ['pink', L('樱粉', 'Pink')]
+    ];
+
+    showDialog({
+      type: 'custom-html',
+      hideConfirm: true,
+      cancelLabel: L('取消', 'Cancel'),
+      title: L('选择高亮标记方式', 'Choose Highlight Mode'),
+      hlContext: {
+        exactText,
+        range: savedRange,
+        color: initialColor
+      },
+      html: `
+        <div class="hl-choice-quote" data-i18n-skip>“${escapeHTML(truncate(exactText, 96))}”</div>
+        <div class="hl-choice-colors">
+          <span>${L('荧光笔颜色', 'Highlighter color')}</span>
+          <span style="display:inline-flex;align-items:center;gap:8px">
+            ${colorNames.map(([c, label]) => `
+              <button type="button" class="hl-dot ${c}${c === initialColor ? ' active' : ''}" data-action="pick-hl-dialog-color" data-color="${c}" title="${escapeAttr(label)}" aria-label="${escapeAttr(label)}"></button>
+            `).join('')}
+          </span>
+        </div>
+        <div class="hl-choice-grid">
+          <button type="button" class="hl-choice-card temp" data-action="apply-highlight-mode" data-persistence="temporary">
+            <span class="hl-choice-icon">${icon('clock', 16)}</span>
+            <span class="hl-choice-main">
+              <div class="hl-choice-title">${L('临时标记', 'Temporary Highlight')}</div>
+              <div class="hl-choice-desc">${L('仅本次浏览显示高亮，刷新或重新打开网页后自动清除', 'Active for this visit only; automatically cleared on reload or reopen')}</div>
+            </span>
+            ${icon('chevronRight', 14)}
+          </button>
+          <button type="button" class="hl-choice-card perm" data-action="apply-highlight-mode" data-persistence="permanent">
+            <span class="hl-choice-icon">${icon('bookmark', 16)}</span>
+            <span class="hl-choice-main">
+              <div class="hl-choice-title">${L('永久标记', 'Permanent Highlight')}</div>
+              <div class="hl-choice-desc">${L('持久保存在本机，刷新或重新打开网页也不会清除（支持随时手动移除）', 'Saved persistently; automatically restored whenever you reopen this page')}</div>
+            </span>
+            ${icon('chevronRight', 14)}
+          </button>
+        </div>
+      `
+    });
+  }
+
+  function upgradeTemporaryHighlightToPermanent(hlId) {
+    if (!hlId) return;
+    const tempEntry = tempHighlightsMap.get(hlId);
+    const marks = Array.from(document.querySelectorAll(`mark[data-nqc-hl-id="${hlId}"]`));
+    const exact = String(tempEntry?.exact || marks.map((m) => m.textContent || '').join('')).trim();
+    if (!exact) return;
+    const color = marks[0]?.getAttribute('data-nqc-hl') || tempEntry?.color || 'yellow';
+    marks.forEach((m) => m.removeAttribute('data-nqc-hl-temp'));
+    tempHighlightsMap.delete(hlId);
+
+    const pageKey = normalizePageUrl(location.href);
+    if (!pageKey) return;
+    const prev = state.pageStore[pageKey] || { highlights: [] };
+    const highlights = Array.isArray(prev.highlights) ? prev.highlights.filter((h) => h.id !== hlId) : [];
+    highlights.push({
+      id: hlId,
+      exact: exact.slice(0, 1200),
+      color,
+      note: '',
+      recordId: '',
+      createdAt: Date.now()
+    });
+    state.config.webHighlight = true;
+    state.pageStore[pageKey] = Object.assign({}, prev, {
+      highlights: highlights.slice(-120),
+      updatedAt: Date.now()
+    });
+    persistPageStore();
+    if (ui.hlPopover) ui.hlPopover.hidden = true;
+    if (state.tab === 'tools' && state.view === 'main' && typeof renderToolsPane === 'function') {
+      renderToolsPane();
+    }
+    toast(L('已转为永久标记（重开网页不会清除）', 'Converted to permanent highlight!'), { type: 'success' });
   }
 
   function restorePageHighlights() {
@@ -572,10 +973,17 @@
       const range = anchorTextQuoteInBody(hl.exact);
       if (range) {
         try {
-          wrapRangeWithHighlightMark(range, hl.id, hl.color || 'yellow');
+          wrapRangeWithHighlightMark(range, hl.id, hl.color || 'yellow', { temporary: false });
         } catch (_) {}
       }
     }
+  }
+
+  function scheduleRestoreHighlights(delay = 320) {
+    clearTimeout(hlRestoreTimer);
+    hlRestoreTimer = setTimeout(() => {
+      restorePageHighlights();
+    }, delay);
   }
 
   function removeWebHighlightById(hlId) {
@@ -587,6 +995,7 @@
       parent.removeChild(mark);
       parent.normalize?.();
     });
+    tempHighlightsMap.delete(hlId);
     const pageKey = normalizePageUrl(location.href);
     const prev = state.pageStore[pageKey];
     if (prev && Array.isArray(prev.highlights)) {
@@ -597,6 +1006,32 @@
       persistPageStore();
     }
     if (ui.hlPopover) ui.hlPopover.hidden = true;
+    if (state.tab === 'tools' && state.view === 'main' && typeof renderToolsPane === 'function') {
+      renderToolsPane();
+    }
+    toast(L('已移除高亮', 'Highlight removed'), { type: 'success' });
+  }
+
+  function clearAllPageHighlights() {
+    document.querySelectorAll('mark[data-nqc-hl-id]').forEach((mark) => {
+      const parent = mark.parentNode;
+      if (!parent) return;
+      while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
+      parent.removeChild(mark);
+      parent.normalize?.();
+    });
+    tempHighlightsMap.clear();
+    const pageKey = normalizePageUrl(location.href);
+    const prev = state.pageStore[pageKey];
+    if (prev) {
+      state.pageStore[pageKey] = Object.assign({}, prev, { highlights: [], updatedAt: Date.now() });
+      persistPageStore();
+    }
+    if (ui.hlPopover) ui.hlPopover.hidden = true;
+    if (state.tab === 'tools' && state.view === 'main' && typeof renderToolsPane === 'function') {
+      renderToolsPane();
+    }
+    toast(L('已清空本页全部高亮', 'Cleared all highlights on this page'), { type: 'success' });
   }
 
   function detectVisibleReadingAnchor() {
@@ -845,7 +1280,7 @@
   async function forwardRecordToFeishu(record, fwd) {
     const url = String(fwd.feishuWebhook || '').trim();
     if (!url) throw new Error('请填写飞书 Webhook 地址');
-    const text = `【${record.title || 'Notion 速记'}】\n${record.content || ''}${record.sourceUrl ? `\n🔗 ${record.sourceUrl}` : ''}`;
+    const text = `【${record.title || 'NCF'}】\n${record.content || ''}${record.sourceUrl ? `\n🔗 ${record.sourceUrl}` : ''}`;
     const res = await gmJsonRequest('POST', url, { msg_type: 'text', content: { text: text.slice(0, 4000) } });
     if (res.data?.code && res.data.code !== 0) throw new Error(res.data.msg || '飞书返回错误');
     return '飞书';
@@ -854,7 +1289,7 @@
   async function forwardRecordToWeCom(record, fwd) {
     const url = String(fwd.wecomWebhook || '').trim();
     if (!url) throw new Error('请填写企业微信 Webhook 地址');
-    const md = `### ${record.title || 'Notion 速记'}\n${record.content || ''}${record.sourceUrl ? `\n> [来源链接](${record.sourceUrl})` : ''}`;
+    const md = `### ${record.title || 'NCF'}\n${record.content || ''}${record.sourceUrl ? `\n> [来源链接](${record.sourceUrl})` : ''}`;
     const res = await gmJsonRequest('POST', url, { msgtype: 'markdown', markdown: { content: md.slice(0, 3800) } });
     if (res.data?.errcode && res.data.errcode !== 0) throw new Error(res.data.errmsg || '企业微信返回错误');
     return '企业微信';
@@ -1027,15 +1462,19 @@
       const target = event.target;
       if (target === hoveredPageImg) {
         imgPillHideTimer = setTimeout(() => {
-          if (!ui.imgGrabPill?.matches(':hover')) hideImgGrabPill();
-        }, 320);
+          if (!isImgPillHovered && !ui.imgGrabPill?.matches?.(':hover')) hideImgGrabPill();
+        }, 280);
       }
     }, { passive: true });
 
     if (ui.imgGrabPill) {
-      ui.imgGrabPill.addEventListener('pointerenter', () => clearTimeout(imgPillHideTimer));
+      ui.imgGrabPill.addEventListener('pointerenter', () => {
+        isImgPillHovered = true;
+        clearTimeout(imgPillHideTimer);
+      });
       ui.imgGrabPill.addEventListener('pointerleave', () => {
-        imgPillHideTimer = setTimeout(hideImgGrabPill, 220);
+        isImgPillHovered = false;
+        imgPillHideTimer = setTimeout(hideImgGrabPill, 200);
       });
     }
 
@@ -1056,18 +1495,31 @@
       if (mark && ui.hlPopover) {
         const hlId = mark.getAttribute('data-nqc-hl-id');
         const entry = currentPageStoreEntry();
-        const hl = (entry?.highlights || []).find((h) => h.id === hlId);
+        const persistedHl = (entry?.highlights || []).find((h) => h.id === hlId);
+        const tempHl = tempHighlightsMap.get(hlId);
+        const hl = persistedHl || tempHl || null;
+        const isTemp = Boolean(mark.getAttribute('data-nqc-hl-temp') === '1' || (!persistedHl && tempHl));
         const rect = mark.getBoundingClientRect();
+        const activeCol = mark.getAttribute('data-nqc-hl') || hl?.color || 'yellow';
         ui.hlPopover.innerHTML = `
-          <div style="font-weight:600;margin-bottom:3px">${L('网页荧光笔高亮', 'Web Highlight')}</div>
-          <div style="color:var(--ink-2);max-height:72px;overflow:hidden" data-i18n-skip>“${escapeHTML(truncate(hl?.exact || mark.textContent || '', 90))}”</div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px">
+            <span style="display:inline-flex;align-items:center;gap:5px;font-weight:620">
+              <span>${L('网页荧光笔高亮', 'Web Highlight')}</span>
+              <span class="hl-mode-tag${isTemp ? '' : ' perm'}">${isTemp ? L('临时标记', 'Temp') : L('永久标记', 'Permanent')}</span>
+            </span>
+            <span style="display:inline-flex;gap:5px">
+              ${['yellow', 'green', 'blue', 'pink'].map((c) => `<button type="button" class="hl-dot ${c}${c === activeCol ? ' active' : ''}" data-action="change-web-hl-color" data-id="${escapeAttr(hlId)}" data-color="${c}" aria-label="${c}"></button>`).join('')}
+            </span>
+          </div>
+          <div style="color:var(--ink-2);max-height:72px;overflow:hidden;line-height:1.45" data-i18n-skip>“${escapeHTML(truncate(hl?.exact || mark.textContent || '', 90))}”</div>
           <div class="hl-popover-actions">
-            ${hl?.recordId ? `<button type="button" class="bar-chip primary" data-action="open-cited-note" data-id="${escapeAttr(hl.recordId)}">${L('打开笔记', 'Open note')}</button>` : ''}
-            <button type="button" class="bar-chip" data-action="remove-web-hl" data-id="${escapeAttr(hlId)}">${icon('trash', 10)} ${L('移除高亮', 'Remove')}</button>
+            ${hl?.recordId ? `<button type="button" class="tool-btn primary" style="height:26px;padding:0 9px;font-size:11px" data-action="open-cited-note" data-id="${escapeAttr(hl.recordId)}">${L('打开笔记', 'Open note')}</button>` : ''}
+            ${isTemp ? `<button type="button" class="tool-btn primary" style="height:26px;padding:0 9px;font-size:11px" data-action="upgrade-temp-hl" data-id="${escapeAttr(hlId)}">${icon('bookmark', 11)} ${L('转为永久', 'Make permanent')}</button>` : ''}
+            <button type="button" class="tool-btn" style="height:26px;padding:0 9px;font-size:11px" data-action="remove-web-hl" data-id="${escapeAttr(hlId)}">${icon('trash', 11)} ${L('移除高亮', 'Remove')}</button>
           </div>
         `;
         ui.hlPopover.hidden = false;
-        ui.hlPopover.style.top = `${Math.round(clamp(rect.bottom + 6, 8, window.innerHeight - 110))}px`;
+        ui.hlPopover.style.top = `${Math.round(clamp(rect.bottom + 6, 8, window.innerHeight - 120))}px`;
         ui.hlPopover.style.left = `${Math.round(clamp(rect.left, 8, window.innerWidth - 290))}px`;
         return;
       }
@@ -1076,4 +1528,24 @@
         ui.hlPopover.hidden = true;
       }
     }, true);
+
+    // Re-apply permanent highlights when async SPA/table content renders after initial load
+    if (typeof MutationObserver !== 'undefined' && document.body) {
+      const domObserver = new MutationObserver((mutations) => {
+        if (state.config.webHighlight === false) return;
+        const entry = currentPageStoreEntry();
+        if (!entry?.highlights?.length) return;
+        for (const m of mutations) {
+          if (m.addedNodes && m.addedNodes.length > 0) {
+            const first = m.addedNodes[0];
+            if (first?.nodeType === 1 && (first.id === HOST_ID || first.hasAttribute?.('data-nqc-hl') || first.closest?.(`#${HOST_ID}`))) continue;
+            scheduleRestoreHighlights(380);
+            break;
+          }
+        }
+      });
+      domObserver.observe(document.body, { childList: true, subtree: true });
+    }
+    window.addEventListener('hashchange', () => scheduleRestoreHighlights(300));
+    window.addEventListener('popstate', () => scheduleRestoreHighlights(300));
   }

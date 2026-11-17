@@ -463,10 +463,12 @@
   }
 
   const mockCloud = {
+    r2Objects: [],
     syncSlots: new Map(),
     shares: new Map(),
     reminders: [],
     digestConfig: { enabled: false, pushTime: '08:30' },
+    autoSettings: null,
     mailboxes: new Map(),
     forwarded: [],
     ankiNotes: []
@@ -513,8 +515,31 @@
     const method = (options.method || 'GET').toUpperCase();
     const body = bodyOf(options);
 
-    // Mock CF Companion Worker (`cf.demo.local`)
-    if (url.hostname === 'cf.demo.local') {
+    // Mock CF Companion Worker (`cf.demo.local` and `nqc.mcxlike.com` public version check in tests)
+    if (url.hostname === 'cf.demo.local' || url.hostname === 'nqc.mcxlike.com') {
+      if (path === '/api/version' && method === 'GET') {
+        const ver = mockCloud.remoteVersion || '1.1.5';
+        return responseOptions(options, 200, {
+          ok: true,
+          hasRelease: true,
+          version: ver,
+          updatedAt: Date.now(),
+          changelog: mockCloud.changelog || '新增多邮箱管理、HTML 邮件转译详情与在线版本管理',
+          size: 768000,
+          codeUrl: `https://${url.hostname}/code`,
+          rawUrl: `https://${url.hostname}/script/raw.txt`,
+          installUrl: `https://${url.hostname}/notion-quick-capture.user.js`
+        });
+      }
+      if (path === '/script/raw.txt' && method === 'GET') {
+        const timer = setTimeout(() => {
+          options.onload?.({
+            status: 200,
+            responseText: `// ==UserScript==\n// @name NCF · Notion × Cloudflare 云端工作台\n// @version ${mockCloud.remoteVersion || '1.2.1'}\n// ==/UserScript==\nconsole.log('cloud latest');`
+          });
+        }, 20);
+        return { abort: () => clearTimeout(timer) };
+      }
       const auth = options.headers?.Authorization || options.headers?.authorization || '';
       if (path.startsWith('/api/') && !/^Bearer\s+\S+/.test(auth)) {
         return responseOptions(options, 401, { ok: false, error: 'Unauthorized' });
@@ -523,20 +548,61 @@
         return responseOptions(options, 200, { ok: true, capabilities: { kv: true, r2: true, ai: true, mailDomain: 'mail.demo.local' } });
       }
       if (path === '/api/r2/upload' && method === 'POST') {
-        const key = `2026/11/${Date.now()}-demo.png`;
+        const rawName = decodeURIComponent(options.headers?.['X-NQC-Filename'] || 'demo.png');
+        const key = `2026/11/${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`;
         const pubUrl = `https://cf.demo.local/r2/${key}`;
-        return responseOptions(options, 200, { ok: true, key, url: pubUrl, markdown: `![demo](${pubUrl})` });
+        const size = options.data?.size || options.data?.byteLength || 1024;
+        const item = {
+          key,
+          name: rawName,
+          size,
+          contentType: 'image/png',
+          uploadedAt: Date.now(),
+          url: pubUrl,
+          markdown: `![${rawName}](${pubUrl})`
+        };
+        mockCloud.r2Objects.unshift(item);
+        return responseOptions(options, 200, Object.assign({ ok: true }, item));
+      }
+      if (path === '/api/r2/list' && method === 'GET') {
+        return responseOptions(options, 200, { ok: true, items: mockCloud.r2Objects.slice() });
+      }
+      if (path === '/api/r2/item' && method === 'PATCH') {
+        const target = mockCloud.r2Objects.find((x) => x.key === body.key);
+        if (target && body.name) {
+          target.name = body.name;
+          target.markdown = `![${body.name}](${target.url})`;
+        }
+        return responseOptions(options, 200, { ok: true, key: body.key, name: body.name, markdown: target?.markdown || '' });
+      }
+      if (path === '/api/r2/item' && method === 'DELETE') {
+        const delKey = url.searchParams.get('key') || '';
+        mockCloud.r2Objects = mockCloud.r2Objects.filter((x) => x.key !== delKey);
+        return responseOptions(options, 200, { ok: true, deleted: delKey });
+      }
+      if (path === '/api/mail/addresses' && method === 'GET') {
+        const list = Array.from(mockCloud.mailboxes.entries()).map(([address, msgs]) => ({
+          address,
+          createdAt: Date.now(),
+          count: msgs.length,
+          latestSubject: msgs[0]?.subject || '',
+          latestCode: msgs[0]?.code || '',
+          latestAt: msgs[0]?.receivedAt || 0
+        }));
+        return responseOptions(options, 200, { ok: true, addresses: list });
       }
       if (path === '/api/mail/address' && method === 'POST') {
         const domain = body.domain || 'mail.demo.local';
-        const addr = `${body.prefix || 'nqc-test'}@${domain}`;
+        const addr = `${body.prefix || 'nqc-' + Math.random().toString(36).slice(2, 6)}@${domain}`.toLowerCase();
         mockCloud.mailboxes.set(addr, [
           {
-            id: `msg-${Date.now()}`,
+            id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
             to: addr,
             from: 'Linux.do <noreply@linux.do>',
             subject: '您的登录验证码是 684920',
             text: '您好，您的安全验证码为 684920，请在 10 分钟内完成验证。',
+            html: '<html><head><style>body{background:#000}</style><script>window.__XSS__=1</script></head><body><div class="card"><h2>安全登录确认</h2><p>您好，您的安全验证码为 <strong>684920</strong>，或点击 <a href="https://linux.do/u/confirm-email/demo-token" onclick="evil()">立即激活账号</a>。</p></div></body></html>',
+            isHtml: true,
             code: '684920',
             verifyUrl: 'https://linux.do/u/confirm-email/demo-token',
             receivedAt: Date.now()
@@ -544,19 +610,40 @@
         ]);
         return responseOptions(options, 200, { ok: true, address: addr });
       }
+      if (path === '/api/mail/address' && method === 'DELETE') {
+        const addr = (url.searchParams.get('address') || '').toLowerCase();
+        mockCloud.mailboxes.delete(addr);
+        return responseOptions(options, 200, { ok: true, addresses: [] });
+      }
       if (path === '/api/mail/messages' && method === 'GET') {
-        const addr = url.searchParams.get('address') || '';
+        const addr = (url.searchParams.get('address') || '').toLowerCase();
         return responseOptions(options, 200, { ok: true, address: addr, messages: mockCloud.mailboxes.get(addr) || [] });
       }
       if (path === '/api/mail/messages' && method === 'DELETE') {
-        const addr = url.searchParams.get('address') || '';
+        const addr = (url.searchParams.get('address') || '').toLowerCase();
+        const msgId = url.searchParams.get('id') || '';
+        if (msgId) {
+          const next = (mockCloud.mailboxes.get(addr) || []).filter((m) => m.id !== msgId);
+          mockCloud.mailboxes.set(addr, next);
+          return responseOptions(options, 200, { ok: true, messages: next });
+        }
         mockCloud.mailboxes.set(addr, []);
         return responseOptions(options, 200, { ok: true, messages: [] });
       }
+      if (path === '/api/reminders' && method === 'GET') {
+        return responseOptions(options, 200, { ok: true, reminders: mockCloud.reminders });
+      }
       if (path === '/api/reminders' && method === 'POST') {
-        const rem = Object.assign({ id: `rem-${Date.now()}` }, body);
-        mockCloud.reminders.push(rem);
-        return responseOptions(options, 200, { ok: true, reminder: rem });
+        const ch = body.channels || {};
+        const targetChannels = [ch.feishuEnabled && '飞书', ch.wecomEnabled && '企业微信', ch.emailEnabled && '邮件'].filter(Boolean);
+        const rem = Object.assign({ id: `rem-${Date.now()}`, targetChannels }, body);
+        if (!body.immediate) mockCloud.reminders.push(rem);
+        return responseOptions(options, 200, { ok: true, reminder: rem, targetChannels });
+      }
+      const remDel = path.match(/^\/api\/reminders\/([^/]+)$/);
+      if (remDel && method === 'DELETE') {
+        mockCloud.reminders = mockCloud.reminders.filter((r) => r.id !== remDel[1]);
+        return responseOptions(options, 200, { ok: true, reminders: mockCloud.reminders });
       }
       if (path === '/api/notify/test' && method === 'POST') {
         const ch = body.channels || {};
@@ -569,6 +656,25 @@
       }
       if (path === '/api/digest/run' && method === 'POST') {
         return responseOptions(options, 200, { ok: true, skipped: false, sent: ['feishu', 'email'], recentCount: 2, randomCount: 3 });
+      }
+      if (path === '/api/settings') {
+        if (method === 'GET') {
+          if (!mockCloud.autoSettings) {
+            return responseOptions(options, 200, { ok: true, hasSettings: false, settings: null });
+          }
+          return responseOptions(options, 200, { ok: true, hasSettings: true, settings: mockCloud.autoSettings });
+        }
+        if (method === 'PUT' || method === 'POST') {
+          const updatedAt = Number(body.updatedAt) || Date.now();
+          mockCloud.autoSettings = {
+            version: 1,
+            updatedAt,
+            config: body.config || {},
+            pageStore: body.pageStore || {},
+            meta: body.meta || {}
+          };
+          return responseOptions(options, 200, { ok: true, updatedAt });
+        }
       }
       const syncSlotMatch = path.match(/^\/api\/sync\/([^/]+)$/);
       if (syncSlotMatch) {

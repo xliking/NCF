@@ -54,6 +54,7 @@
     [/^(\d+) 条速记(\+)?$/, (_match, count, plus) => `${count} note${count === '1' ? '' : 's'}${plus || ''}`],
     [/^(\d+) 条匹配$/, (_match, count) => `${count} match${count === '1' ? '' : 'es'}`],
     [/^v([\d.]+) · 数据直接写入你的 Notion$/, 'v$1 · Writes directly to your Notion'],
+    [/^v([\d.]+) · Notion × Cloudflare 云端工作台$/, 'v$1 · Notion × Cloudflare Workspace'],
     [/^AI 模型 \+ 有道 · 优先\s*AI 模型$/, 'AI model + Youdao · AI preferred'],
     [/^AI 模型 \+ 有道 · 优先有道$/, 'AI model + Youdao · Youdao preferred'],
     [/^有道文本翻译 · NMT$/, 'Youdao text translation · NMT'],
@@ -175,11 +176,24 @@
     }
   }
 
-  function updateBilingualChrome() {
+  function renderBrandTitleHtml() {
+    const vInfo = state.versionInfo || {};
+    const hasUpd = Boolean(vInfo.hasUpdate && vInfo.remoteVersion);
+    const badgeLabel = hasUpd
+      ? L(`发现新版本 v${vInfo.remoteVersion}`, `New v${vInfo.remoteVersion}`)
+      : L('发现新版本', 'Update');
+    return `NCF <span class="brand-en">${L('Notion × CF', 'Notion × CF')}</span> <button class="brand-version-btn" data-action="open-version-manager" type="button" title="${L('版本管理与在线更新', 'Version & Online Update')}"><span class="brand-version">v${APP.version}</span><span class="version-update-badge"${hasUpd ? '' : ' hidden'}>${escapeHTML(badgeLabel)}</span></button>`;
+  }
+
+  function refreshVersionBadgeDom() {
     const brand = ui.panel?.querySelector('.brand-title');
     if (brand) {
-      brand.innerHTML = `${L('速记', 'Notes')} <span class="brand-en">Notion</span> <span class="brand-version">v${APP.version}</span>`;
+      brand.innerHTML = renderBrandTitleHtml();
     }
+  }
+
+  function updateBilingualChrome() {
+    refreshVersionBadgeDom();
     const captureTab = ui.panel?.querySelector('.tab[data-tab="capture"]');
     if (captureTab) captureTab.textContent = L('速记', 'Capture');
   }
@@ -444,6 +458,10 @@
             <span>存入 Notion</span>
           </button>
           <span class="select-divider select-notion-divider"></span>
+          <button class="select-action" data-action="quick-highlight-selection" type="button" aria-label="${L('荧光笔高亮选中文字', 'Highlight selection')}" title="${L('选择临时标记或永久标记高亮', 'Highlight (Temporary or Permanent)')}">
+            ${icon('highlight', 13)}<span>${L('高亮', 'Highlight')}</span>
+          </button>
+          <span class="select-divider"></span>
           <button class="select-action" data-action="translate-selection" type="button" aria-label="翻译选中文字" aria-controls="nqc-selection-translation" aria-expanded="false" title="翻译选中文字">
             ${icon('translate', 14)}<span>翻译</span>
           </button>
@@ -451,23 +469,31 @@
           <button class="select-action" data-action="ask-selection" type="button" aria-label="询问 AI" title="带上这段文字询问 AI">
             ${icon('sparkle', 14)}<span>问 AI</span>
           </button>
+          <span class="select-divider"></span>
+          <button class="select-action" data-action="schedule-selection-push" type="button" aria-label="${L('定时推送选中文字', 'Schedule push')}" title="${L('填写说明并按设定时间推送至已开启渠道（飞书/邮件/企业微信）', 'Schedule push via CF Cron to enabled channels')}">
+            ${icon('bell', 13)}<span>${L('定时推送', 'Schedule')}</span>
+          </button>
+          <span class="select-divider"></span>
+          <button class="select-action" data-action="open-tools-from-pill" type="button" aria-label="${L('打开工具箱', 'Open Tools')}" title="${L('打开工具箱（图床 / 临时邮箱 / 转发 / 书签）', 'Open Tools (R2 / Temp Mail / Forwarders)')}">
+            ${icon('bolt', 13)}<span>${L('工具', 'Tools')}</span>
+          </button>
         </div>
         <section class="select-translation" id="nqc-selection-translation" aria-label="翻译结果" hidden></section>
       </div>
 
-      <button class="orb" type="button" aria-label="打开 Notion 速记" aria-expanded="false" aria-haspopup="dialog" title="Notion 速记 · ⌥⇧N">
+      <button class="orb" type="button" aria-label="打开 NCF" aria-expanded="false" aria-haspopup="dialog" title="NCF · ⌥⇧N">
         <span class="orb-logo">${icon('logo', 24)}</span>
         <span class="orb-badge"></span>
         <span class="orb-dot"></span>
       </button>
-      <div class="orb-tooltip" role="tooltip">打开速记</div>
+      <div class="orb-tooltip" role="tooltip">打开 NCF</div>
 
-      <section class="panel" role="dialog" aria-label="Notion 速记" aria-hidden="true">
+      <section class="panel" role="dialog" aria-label="NCF" aria-hidden="true">
         <header class="panel-head">
           <div class="brand">
             <div class="brand-mark">${icon('logo', 19)}</div>
             <div class="brand-copy">
-              <div class="brand-title" data-i18n-skip>${L('速记', 'Notes')} <span class="brand-en">Notion</span> <span class="brand-version">v${APP.version}</span></div>
+              <div class="brand-title" data-i18n-skip>${renderBrandTitleHtml()}</div>
               <div class="brand-status-row">
                 <button class="brand-status" data-action="open-database" type="button" title="在 Notion 中打开速记库">
                   <span class="status-dot"></span>
@@ -494,6 +520,7 @@
         <div class="tabs" role="tablist" aria-label="速记视图">
           <button class="tab active" data-tab="capture" role="tab" aria-selected="true" data-i18n-skip>${L('速记', 'Capture')}</button>
           <button class="tab" data-tab="records" role="tab" aria-selected="false">记录 <span class="tab-count" hidden>0</span></button>
+          <button class="tab" data-tab="tools" role="tab" aria-selected="false">${L('工具', 'Tools')}</button>
         </div>
 
         <div class="panel-body">
@@ -589,6 +616,8 @@
             <div class="record-list"></div>
             <div class="load-more" hidden><button data-action="load-more">${icon('chevronDown', 12)} 加载更多</button></div>
           </section>
+
+          <section class="tabpane tools" data-pane="tools" role="tabpanel" aria-label="工具"></section>
         </div>
 
         <div class="type-sheet" aria-hidden="true">
@@ -746,6 +775,7 @@
       filters: root.querySelector('.filters'),
       recordsCount: root.querySelector('.records-count'),
       recordList: root.querySelector('.record-list'),
+      toolsPane: root.querySelector('[data-pane="tools"]'),
       bulkBtn: root.querySelector('.bulk-btn'),
       bulkBar: root.querySelector('.bulk-bar'),
       bulkCount: root.querySelector('.bulk-count'),

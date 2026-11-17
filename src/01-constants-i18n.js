@@ -3,9 +3,10 @@
   // ---------------------------------------------------------------------------
 
   const APP = Object.freeze({
-    name: 'Notion 速记',
-    shortName: '速记',
-    version: '1.1.0',
+    name: 'NCF',
+    shortName: 'NCF',
+    version: '1.2.1',
+    defaultUpdateOrigin: 'https://nqc.mcxlike.com',
     notionVersion: '2022-06-28',
     apiBase: 'https://api.notion.com/v1',
     storageKey: 'nqc.config.v1',
@@ -48,12 +49,17 @@
     accountId: '',
     apiToken: '',
     aiModel: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+    translateAiModel: '@cf/meta/llama-4-scout-17b-16e-instruct',
+    autoCloudSync: true,
     workerUrl: '',
     workerToken: '',
     r2Enabled: false,
     r2PublicBase: '',
+    r2Layout: 'grid-2',
+    r2SortBy: 'time-desc',
     mailDomain: '',
     mailActiveAddress: '',
+    mailAddresses: [],
     mailAutoPoll: true,
     syncSlot: 'default',
     digestEnabled: false, // Must be explicitly turned ON by user to push daily digest!
@@ -108,6 +114,7 @@
 
   const DEFAULT_CONFIG = Object.freeze({
     version: 1,
+    configUpdatedAt: 0,
     token: '',
     parentPageId: '',
     parentPageTitle: '',
@@ -489,8 +496,10 @@
     "速记已更新": "Note updated",
     "已保存": "Saved",
     "复制失败，请手动选择文本": "Copy failed. Select the text manually.",
-    "Notion 速记 · ⌥⇧N": "Notion Quick Capture · ⌥⇧N",
-    "打开 Notion 速记": "Open Notion Quick Capture",
+    "Notion 速记 · ⌥⇧N": "NCF · ⌥⇧N",
+    "打开 Notion 速记": "Open NCF",
+    "NCF · ⌥⇧N": "NCF · ⌥⇧N",
+    "打开 NCF": "Open NCF",
     "快速存入 Notion": "Quick Save to Notion",
     "记下此刻的想法": "Capture a thought",
     "点击放大图片": "Click to zoom",
@@ -552,7 +561,10 @@
     if (!value) return '';
     try {
       const url = new URL(String(value), location.href);
-      url.hash = '';
+      // Preserve SPA hash-router paths (`#/route` or `#!/route`), strip normal `#anchor` fragments
+      if (url.hash && !/^#(?:\/|!)/.test(url.hash)) {
+        url.hash = '';
+      }
       return url.href;
     } catch (_) {
       return String(value || '').split('#')[0];

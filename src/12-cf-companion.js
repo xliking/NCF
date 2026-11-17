@@ -77,17 +77,20 @@
     const model = String(container.querySelector('.cf-preset-model')?.value || '@cf/meta/llama-3.3-70b-instruct-fp8-fast').trim();
 
     // If user already connected their CF Companion Worker and left Account ID/Token blank,
-    // route directly through their own Worker `/api/ai/v1` (with full SSE streaming)!
+    // save the selected free model directly on `state.config.cf` and keep custom fields blank
+    // so `aiConfigOf` dynamically routes through `/api/ai/v1` with SSE streaming!
     if ((!accountId || !apiToken) && cfWorkerReady()) {
-      const workerBase = normalizeWorkerBase(state.config.cf.workerUrl);
-      saveConfig({ cf: Object.assign({}, state.config.cf, { aiModel: model }) });
-      state.ai.draft.baseUrl = `${workerBase}/api/ai/v1`;
-      state.ai.draft.apiKey = state.config.cf.workerToken;
-      state.ai.draft.model = model;
+      const cfModelPatch = state.ai.configKind === 'translate'
+        ? { translateAiModel: model }
+        : { aiModel: model };
+      saveConfig({ cf: Object.assign({}, state.config.cf, cfModelPatch) });
+      state.ai.draft.baseUrl = '';
+      state.ai.draft.apiKey = '';
+      state.ai.draft.model = '';
       if (state.ai.configKind === 'translate') state.ai.draft.priority = 'model';
       state.ai.formError = '';
       renderAIModelForm({ preserveScroll: true });
-      toast(L('已通过你的 CF Worker 填入免费 AI 配置，点击右下角「保存」生效', 'Applied CF Worker AI proxy preset. Click Save to finish.'), { type: 'success' });
+      toast(L(`已切换 Cloudflare 免费模型：${shortCFModelLabel(model)}（无需手动填写密钥，已立即生效）`, 'Switched Cloudflare free AI model!'), { type: 'success' });
       return;
     }
 
@@ -112,7 +115,7 @@
     toast(L('已填入 Cloudflare 免费 AI 配置，点击右下角「保存」生效', 'Cloudflare AI preset applied. Click Save to finish.'), { type: 'success' });
   }
 
-  // [#3] Upload Image to CF R2 & Copy Markdown
+  // [#3] Upload Image to CF R2 & R2 Image Host Gallery Manager
   async function uploadFileToCFR2(file) {
     if (!file) throw new Error(L('没有可上传的图片文件', 'No image file selected'));
     const safeName = String(file.name || `image-${Date.now()}.png`).replace(/[\r\n"]/g, '_');
@@ -130,8 +133,142 @@
     if (!res?.url) throw new Error(L('R2 图床未返回外链地址', 'R2 did not return an image URL'));
     const customBase = String(state.config.cf?.r2PublicBase || '').trim().replace(/\/+$/, '');
     const finalUrl = customBase && res.key ? `${customBase}/${res.key}` : res.url;
-    const md = `![${safeName.replace(/[\[\]]/g, '')}](${finalUrl})`;
-    return { url: finalUrl, key: res.key || '', markdown: md };
+    const cleanName = String(res.name || safeName).trim();
+    const md = `![${cleanName.replace(/[\[\]]/g, '')}](${finalUrl})`;
+    const item = {
+      key: res.key || '',
+      name: cleanName,
+      size: Number(res.size ?? file.size ?? 0),
+      contentType: res.contentType || contentType,
+      uploadedAt: Number(res.uploadedAt) || Date.now(),
+      url: finalUrl,
+      markdown: md
+    };
+    if (item.key) {
+      state.cfRuntime.r2Items = [
+        item,
+        ...(state.cfRuntime.r2Items || []).filter((x) => x.key !== item.key)
+      ];
+    }
+    return item;
+  }
+
+  async function loadR2GalleryItems(options = {}) {
+    if (!cfWorkerReady()) return;
+    if (!options.silent) {
+      state.cfRuntime.r2Busy = true;
+      if (state.view === 'settings' && state.settingsPage === 'cf-r2-gallery') refreshSettingsView();
+    }
+    try {
+      const res = await cfWorkerRequest('GET', '/api/r2/list');
+      const customBase = String(state.config.cf?.r2PublicBase || '').trim().replace(/\/+$/, '');
+      const list = Array.isArray(res.items) ? res.items.map((it) => {
+        const finalUrl = customBase && it.key ? `${customBase}/${it.key}` : it.url;
+        const name = String(it.name || it.key?.split('/').pop() || 'image').trim();
+        return Object.assign({}, it, {
+          name,
+          url: finalUrl,
+          markdown: `![${name.replace(/[\[\]]/g, '')}](${finalUrl})`
+        });
+      }) : [];
+      state.cfRuntime.r2Items = list;
+      state.cfRuntime.r2Loaded = true;
+    } catch (err) {
+      if (!options.silent) {
+        toast(err.message || L('加载图床列表失败', 'Failed to load R2 gallery'), { type: 'error' });
+      }
+    } finally {
+      state.cfRuntime.r2Busy = false;
+      if (state.view === 'settings' && state.settingsPage === 'cf-r2-gallery') refreshSettingsView();
+      if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+    }
+  }
+
+  function getSortedFilteredR2Items() {
+    const query = String(state.cfRuntime.r2Search || '').trim().toLowerCase();
+    const sortBy = state.config.cf?.r2SortBy || 'time-desc';
+    let list = Array.isArray(state.cfRuntime.r2Items) ? state.cfRuntime.r2Items.slice() : [];
+    if (query) {
+      list = list.filter((it) => (
+        String(it.name || '').toLowerCase().includes(query)
+        || String(it.key || '').toLowerCase().includes(query)
+      ));
+    }
+    const cmpName = (a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN', { numeric: true, sensitivity: 'base' });
+    if (sortBy === 'time-asc') list.sort((a, b) => (a.uploadedAt || 0) - (b.uploadedAt || 0));
+    else if (sortBy === 'name-asc') list.sort(cmpName);
+    else if (sortBy === 'name-desc') list.sort((a, b) => cmpName(b, a));
+    else if (sortBy === 'size-desc') list.sort((a, b) => (b.size || 0) - (a.size || 0));
+    else if (sortBy === 'size-asc') list.sort((a, b) => (a.size || 0) - (b.size || 0));
+    else list.sort((a, b) => (b.uploadedAt || 0) - (a.uploadedAt || 0));
+    return list;
+  }
+
+  function openRenameR2ItemDialog(key) {
+    const item = (state.cfRuntime.r2Items || []).find((x) => x.key === key);
+    if (!item) return;
+    showDialog({
+      type: 'custom-html',
+      keepOpenOnConfirm: true,
+      title: L('编辑图床图片名称', 'Rename Image'),
+      confirmLabel: L('保存名称', 'Save'),
+      html: `
+        <div class="settings-form-field">
+          <label>${L('显示名称（复制 Markdown 时自动作为图片说明，原外链地址保持不变）', 'Display name (used in Markdown alt text; URL stays unchanged)')}</label>
+          <input class="r2-rename-input blocklist-input" type="text" maxlength="120" value="${escapeAttr(item.name || '')}" placeholder="输入新的图片名称…" />
+        </div>
+      `,
+      async onConfirm() {
+        const nextName = String(ui.dialogCard?.querySelector('.r2-rename-input')?.value || '').trim();
+        if (!nextName) {
+          toast(L('图片名称不能为空', 'Name cannot be empty'), { type: 'error' });
+          return;
+        }
+        try {
+          const res = await cfWorkerRequest('PATCH', '/api/r2/item', { key: item.key, name: nextName });
+          const updatedMd = `![${nextName.replace(/[\[\]]/g, '')}](${item.url})`;
+          state.cfRuntime.r2Items = (state.cfRuntime.r2Items || []).map((x) => (
+            x.key === item.key ? Object.assign({}, x, { name: nextName, markdown: res.markdown || updatedMd }) : x
+          ));
+          closeDialog();
+          if (state.view === 'settings' && state.settingsPage === 'cf-r2-gallery') refreshSettingsView();
+          toast(L('图片名称已更新', 'Image renamed'), { type: 'success' });
+        } catch (err) {
+          toast(err.message || L('修改名称失败', 'Rename failed'), { type: 'error' });
+        }
+      }
+    });
+  }
+
+  function confirmDeleteR2Item(key) {
+    const item = (state.cfRuntime.r2Items || []).find((x) => x.key === key);
+    if (!item) return;
+    showDialog({
+      type: 'confirm',
+      icon: 'trash',
+      title: L('从 Cloudflare R2 真实删除？', 'Permanently delete from CF R2?'),
+      copy: L(`确定要删除图片「${item.name}」吗？确认后将直接从你的 Cloudflare R2 存储桶与 KV 元数据中彻底物理删除，释放云端空间，原外链立即失效且不可恢复。`, `Permanently delete "${item.name}" from your Cloudflare R2 bucket and KV metadata? Its external URL will immediately 404.`),
+      confirmLabel: L('确认真实删除', 'Delete permanently'),
+      danger: true,
+      async onConfirm() {
+        try {
+          await cfWorkerRequest('DELETE', `/api/r2/item?key=${encodeURIComponent(item.key)}`);
+          state.cfRuntime.r2Items = (state.cfRuntime.r2Items || []).filter((x) => x.key !== item.key);
+          if (state.view === 'settings' && state.settingsPage === 'cf-r2-gallery') refreshSettingsView();
+          if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+          toast(L('已从 Cloudflare R2 存储桶彻底物理删除', 'Permanently deleted from Cloudflare R2'), { type: 'success' });
+        } catch (err) {
+          toast(err.message || L('删除图片失败', 'Delete failed'), { type: 'error' });
+        }
+      }
+    });
+  }
+
+  function previewR2GalleryImage(key) {
+    const list = getSortedFilteredR2Items();
+    const idx = list.findIndex((x) => x.key === key);
+    if (idx < 0) return;
+    openLightbox(list.map((x) => x.url), idx, list[idx].name || '图床预览');
   }
 
   async function uploadComposerImageToR2AndCopyMd() {
@@ -152,6 +289,8 @@
     if (btn) btn.disabled = true;
     try {
       const uploaded = await uploadFileToCFR2(file);
+      state.cfRuntime.lastR2Url = uploaded.url;
+      state.cfRuntime.lastR2Markdown = uploaded.markdown;
       await copyText(uploaded.markdown);
       toast(L('已上传 CF R2 并复制 Markdown 外链', 'Uploaded to CF R2 & copied Markdown link'), {
         type: 'success',
@@ -165,14 +304,185 @@
     }
   }
 
-  // [#4] CF Temp Mail Generator, Auto-Fill & OTP Poller
+  // [#4] CF Temp Mail Multi-Address Manager, Inbox, HTML Detail Transpiler & OTP Poller
   let tempMailPollTimer = 0;
+
+  function getSavedMailAddresses() {
+    const cf = state.config?.cf || {};
+    const raw = Array.isArray(cf.mailAddresses) ? cf.mailAddresses : [];
+    const seen = new Set();
+    const out = [];
+    for (const item of raw) {
+      const address = String(typeof item === 'string' ? item : item?.address || '').trim().toLowerCase();
+      if (!address || !address.includes('@') || seen.has(address)) continue;
+      seen.add(address);
+      out.push({ address, createdAt: Number(item?.createdAt) || Date.now() });
+    }
+    const active = String(cf.mailActiveAddress || '').trim().toLowerCase();
+    if (active && active.includes('@') && !seen.has(active)) {
+      out.unshift({ address: active, createdAt: Date.now() });
+    }
+    return out;
+  }
+
+  function decodeHtmlEntitiesClient(input) {
+    return String(input || '')
+      .replace(/&#x([0-9a-fA-F]{1,6});/g, (_m, hex) => {
+        try { return String.fromCodePoint(parseInt(hex, 16)); } catch (_) { return _m; }
+      })
+      .replace(/&#([0-9]{1,7});/g, (_m, dec) => {
+        try { return String.fromCodePoint(parseInt(dec, 10)); } catch (_) { return _m; }
+      })
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&(apos|#39);/gi, "'");
+  }
+
+  function hasEmailHtml(msg) {
+    if (!msg) return false;
+    if (msg.html && String(msg.html).trim()) return true;
+    return /<\s*(?:!doctype|html|body|table|tr|td|div|p|br|span|a|img|h[1-6]|ul|ol|li|strong|b|em|blockquote)\b/i.test(String(msg.text || ''));
+  }
+
+  function getDecodedEmailPlainText(msg) {
+    if (!msg) return '';
+    const rawText = String(msg.text || '');
+    if (rawText && !/<\s*(?:!doctype|html|body|table|div|p)\b/i.test(rawText)) {
+      return decodeHtmlEntitiesClient(rawText).trim();
+    }
+    const htmlSource = String(msg.html || rawText || '')
+      .replace(/<!--[\s\S]*?-->/g, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<head[\s\S]*?<\/head>/gi, ' ')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/(p|div|li|tr|h[1-6]|blockquote|table|section)>/gi, '\n')
+      .replace(/<[^>]+>/g, ' ');
+    return decodeHtmlEntitiesClient(htmlSource)
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  function sanitizeAndTranspileEmailHtml(rawHtml) {
+    const input = String(rawHtml || '').trim();
+    if (!input) return '';
+
+    if (typeof DOMParser !== 'undefined') {
+      try {
+        const doc = new DOMParser().parseFromString(input, 'text/html');
+        const body = doc.body;
+        if (body) {
+          body.querySelectorAll('script, style, head, meta, link, iframe, frame, frameset, object, embed, applet, form, input, textarea, select, button, noscript, base').forEach((el) => el.remove());
+          body.querySelectorAll('*').forEach((el) => {
+            for (const attr of Array.from(el.attributes)) {
+              const name = attr.name.toLowerCase();
+              const val = String(attr.value || '').trim();
+              if (name.startsWith('on') || name === 'srcdoc' || name === 'formaction') {
+                el.removeAttribute(attr.name);
+                continue;
+              }
+              if (name === 'width') {
+                const num = parseInt(val, 10);
+                if (num > 320 && /^(TABLE|TD|TH|DIV|SECTION|IMG)$/i.test(el.tagName)) {
+                  el.removeAttribute('width');
+                }
+              }
+              if (name === 'style') {
+                const cleanedStyle = val
+                  .replace(/expression\s*\([^)]*\)/gi, '')
+                  .replace(/javascript\s*:/gi, '')
+                  .replace(/position\s*:\s*(?:fixed|absolute|sticky)/gi, 'position:static')
+                  .replace(/(?:min-)?width\s*:\s*([3-9]\d{2}|\d{4,})px/gi, 'max-width:100%');
+                el.setAttribute('style', cleanedStyle);
+              }
+            }
+            if (el.tagName === 'A') {
+              const href = String(el.getAttribute('href') || '').trim();
+              if (/^(?:https?:|mailto:)/i.test(href)) {
+                el.setAttribute('target', '_blank');
+                el.setAttribute('rel', 'noopener noreferrer');
+              } else {
+                el.removeAttribute('href');
+              }
+            } else if (el.tagName === 'IMG') {
+              const src = String(el.getAttribute('src') || '').trim();
+              const w = el.getAttribute('width');
+              const h = el.getAttribute('height');
+              if ((w === '1' && h === '1') || !/^(?:https?:|data:image\/)/i.test(src)) {
+                el.remove();
+              } else {
+                el.setAttribute('loading', 'lazy');
+                el.setAttribute('referrerpolicy', 'no-referrer');
+              }
+            }
+          });
+          return body.innerHTML.trim();
+        }
+      } catch (_) {}
+    }
+
+    return input
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/<!doctype[^>]*>/gi, '')
+      .replace(/<(script|style|head|iframe|object|embed|form|noscript)[\s\S]*?<\/\1>/gi, '')
+      .replace(/<\/?(?:html|body|meta|link|base|input|button)[^>]*>/gi, '')
+      .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+      .replace(/href\s*=\s*(["'])\s*javascript:[^"']*\1/gi, 'href="#"')
+      .replace(/<a\b([^>]*href=["']https?:\/\/[^"']+["'][^>]*)>/gi, (_m, attrs) => (
+        /target=/i.test(attrs) ? `<a${attrs}>` : `<a${attrs} target="_blank" rel="noopener noreferrer">`
+      ))
+      .trim();
+  }
 
   function openTempMailView() {
     if (!state.panelOpen) openPanel('capture', { allowDisconnected: true });
     openCFSettingsPage('cf-mail');
-    if (cfWorkerReady() && state.config.cf?.mailActiveAddress) {
-      refreshTempMailInbox({ silent: true });
+  }
+
+  async function syncTempMailAddresses(options = {}) {
+    if (!cfWorkerReady()) return;
+    if (!options.silent) {
+      state.cfRuntime.mailBusy = true;
+      if (state.view === 'settings' && state.settingsPage === 'cf-mail') refreshSettingsView();
+    }
+    try {
+      const res = await cfWorkerRequest('GET', '/api/mail/addresses');
+      const remoteList = Array.isArray(res.addresses) ? res.addresses : [];
+      const localList = getSavedMailAddresses();
+      const map = new Map();
+      for (const item of remoteList) {
+        const addr = String(item?.address || '').trim().toLowerCase();
+        if (!addr) continue;
+        map.set(addr, { address: addr, createdAt: Number(item.createdAt) || Date.now() });
+        state.cfRuntime.mailCounts[addr] = {
+          count: Number(item.count) || 0,
+          latestSubject: item.latestSubject || '',
+          latestCode: item.latestCode || '',
+          latestAt: Number(item.latestAt) || 0
+        };
+      }
+      for (const item of localList) {
+        if (!map.has(item.address)) map.set(item.address, item);
+      }
+      const merged = Array.from(map.values()).slice(0, 100);
+      const active = state.config.cf?.mailActiveAddress || merged[0]?.address || '';
+      saveConfig({
+        cf: Object.assign({}, state.config.cf, {
+          mailAddresses: merged,
+          mailActiveAddress: active
+        })
+      });
+      state.cfRuntime.mailAddrsLoaded = true;
+    } catch (_) {
+      // Ignore if older worker
+    } finally {
+      state.cfRuntime.mailBusy = false;
+      if (state.view === 'settings' && state.settingsPage === 'cf-mail') refreshSettingsView();
+      if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
     }
   }
 
@@ -193,14 +503,17 @@
     if (state.view === 'settings' && state.settingsPage === 'cf-mail') refreshSettingsView();
     try {
       const res = await cfWorkerRequest('POST', '/api/mail/address', { domain, prefix });
-      const address = res.address;
+      const address = String(res.address || '').trim().toLowerCase();
+      const prevList = getSavedMailAddresses().filter((item) => item.address !== address);
+      const nextAddresses = [{ address, createdAt: Date.now() }, ...prevList].slice(0, 100);
+      state.cfRuntime.mailCounts[address] = state.cfRuntime.mailCounts[address] || { count: 0, latestSubject: '', latestCode: '', latestAt: 0 };
       saveConfig({
         cf: Object.assign({}, state.config.cf, {
           mailDomain: domain || address.split('@')[1] || '',
-          mailActiveAddress: address
+          mailActiveAddress: address,
+          mailAddresses: nextAddresses
         })
       });
-      state.cfRuntime.mailMessages = [];
       await copyText(address);
       startTempMailAutoPoll();
       toast(L(`已生成并复制临时邮箱：${address}`, `Generated & copied: ${address}`), { type: 'success' });
@@ -209,11 +522,95 @@
     } finally {
       state.cfRuntime.mailBusy = false;
       if (state.view === 'settings' && state.settingsPage === 'cf-mail') refreshSettingsView();
+      if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
     }
   }
 
-  function fillTempMailIntoPage() {
-    const address = String(state.config.cf?.mailActiveAddress || '').trim();
+  async function deleteTempEmailAddress(address) {
+    const target = String(address || '').trim().toLowerCase();
+    if (!target) return;
+    const nextAddresses = getSavedMailAddresses().filter((item) => item.address !== target);
+    const nextActive = state.config.cf?.mailActiveAddress === target
+      ? (nextAddresses[0]?.address || '')
+      : (state.config.cf?.mailActiveAddress || '');
+    delete state.cfRuntime.mailCounts[target];
+    if (state.cfRuntime.mailInboxAddress === target) {
+      state.cfRuntime.mailInboxAddress = '';
+      state.cfRuntime.mailMessages = [];
+    }
+    saveConfig({
+      cf: Object.assign({}, state.config.cf, {
+        mailAddresses: nextAddresses,
+        mailActiveAddress: nextActive
+      })
+    });
+    if (state.view === 'settings' && state.settingsPage === 'cf-mail') refreshSettingsView();
+    if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+    if (cfWorkerReady()) {
+      cfWorkerRequest('DELETE', `/api/mail/address?address=${encodeURIComponent(target)}`).catch(() => {});
+    }
+    toast(L(`已删除邮箱：${target}`, `Deleted ${target}`), { type: 'success' });
+  }
+
+  function openMailboxInbox(address) {
+    const target = String(address || state.config.cf?.mailActiveAddress || '').trim().toLowerCase();
+    if (!target) {
+      toast(L('请先生成或选择一个邮箱地址', 'Select an email address first'), { type: 'error' });
+      return;
+    }
+    if (state.cfRuntime.mailInboxAddress !== target) {
+      state.cfRuntime.mailMessages = [];
+      state.cfRuntime.mailPage = 1;
+    }
+    state.cfRuntime.mailInboxAddress = target;
+    state.cfRuntime.mailDetailId = '';
+    saveConfig({
+      cf: Object.assign({}, state.config.cf, {
+        mailActiveAddress: target
+      })
+    });
+    state.settingsPage = 'cf-mail-inbox';
+    renderSettingsCurrent();
+    openSubView('settings');
+    refreshTempMailInbox({ address: target, page: state.cfRuntime.mailPage || 1, silent: false });
+  }
+
+  function openMailMessageDetail(msgId) {
+    const msg = (state.cfRuntime.mailMessages || []).find((m) => m.id === msgId);
+    if (!msg) return;
+    state.cfRuntime.mailDetailId = msg.id;
+    state.cfRuntime.mailDetailView = hasEmailHtml(msg) ? 'html' : 'text';
+    state.settingsPage = 'cf-mail-detail';
+    renderSettingsCurrent();
+    openSubView('settings');
+  }
+
+  async function deleteSingleMailMessage(msgId) {
+    const address = String(state.cfRuntime.mailInboxAddress || state.config.cf?.mailActiveAddress || '').trim().toLowerCase();
+    if (!address || !msgId || !cfWorkerReady()) return;
+    try {
+      const res = await cfWorkerRequest('DELETE', `/api/mail/messages?address=${encodeURIComponent(address)}&id=${encodeURIComponent(msgId)}`);
+      const next = Array.isArray(res.messages) ? res.messages : (state.cfRuntime.mailMessages || []).filter((m) => m.id !== msgId);
+      state.cfRuntime.mailMessages = next;
+      state.cfRuntime.mailCounts[address] = {
+        count: next.length,
+        latestSubject: next[0]?.subject || '',
+        latestCode: next[0]?.code || '',
+        latestAt: next[0]?.receivedAt || 0
+      };
+      if (state.settingsPage === 'cf-mail-detail') {
+        state.cfRuntime.mailDetailId = '';
+        state.settingsPage = 'cf-mail-inbox';
+      }
+      refreshSettingsView();
+      toast(L('邮件已删除', 'Email deleted'), { type: 'success' });
+    } catch (err) {
+      toast(err.message || L('删除邮件失败', 'Failed to delete email'), { type: 'error' });
+    }
+  }
+
+  function fillTempMailIntoPage(customAddress) {
+    const address = String(customAddress || state.config.cf?.mailActiveAddress || getSavedMailAddresses()[0]?.address || '').trim();
     if (!address) {
       toast(L('请先生成一个临时邮箱地址', 'Generate a temp email first'), { type: 'error' });
       return;
@@ -237,16 +634,31 @@
   }
 
   async function refreshTempMailInbox(options = {}) {
-    const address = String(state.config.cf?.mailActiveAddress || '').trim();
+    const address = String(options.address || state.cfRuntime.mailInboxAddress || state.config.cf?.mailActiveAddress || '').trim().toLowerCase();
     if (!address || !cfWorkerReady()) return;
+    const page = Math.max(1, Number(options.page || state.cfRuntime.mailPage || 1));
+    const pageSize = Number(options.pageSize || 15);
     if (!options.silent) {
       state.cfRuntime.mailBusy = true;
-      if (state.view === 'settings' && state.settingsPage === 'cf-mail') refreshSettingsView();
+      if (state.view === 'settings' && (state.settingsPage === 'cf-mail' || state.settingsPage === 'cf-mail-inbox')) refreshSettingsView();
     }
     try {
-      const res = await cfWorkerRequest('GET', `/api/mail/messages?address=${encodeURIComponent(address)}`);
+      const res = await cfWorkerRequest('GET', `/api/mail/messages?address=${encodeURIComponent(address)}&page=${page}&pageSize=${pageSize}`);
       const list = Array.isArray(res.messages) ? res.messages : [];
-      state.cfRuntime.mailMessages = list;
+      const total = Number.isFinite(Number(res.total)) ? Number(res.total) : list.length;
+      const totalPages = Math.max(1, Number(res.totalPages) || Math.ceil(total / pageSize));
+      if (!state.cfRuntime.mailInboxAddress || state.cfRuntime.mailInboxAddress === address) {
+        state.cfRuntime.mailMessages = list;
+        state.cfRuntime.mailPage = Number(res.page) || page;
+        state.cfRuntime.mailTotal = total;
+        state.cfRuntime.mailTotalPages = totalPages;
+      }
+      state.cfRuntime.mailCounts[address] = {
+        count: total,
+        latestSubject: list[0]?.subject || state.cfRuntime.mailCounts[address]?.latestSubject || '',
+        latestCode: list[0]?.code || state.cfRuntime.mailCounts[address]?.latestCode || '',
+        latestAt: list[0]?.receivedAt || state.cfRuntime.mailCounts[address]?.latestAt || 0
+      };
       for (const msg of list) {
         if (!msg?.id || state.cfRuntime.mailSeenIds[msg.id]) continue;
         state.cfRuntime.mailSeenIds[msg.id] = true;
@@ -273,17 +685,21 @@
       if (!options.silent) toast(err.message || L('拉取邮件失败', 'Failed to fetch inbox'), { type: 'error' });
     } finally {
       state.cfRuntime.mailBusy = false;
-      if (state.view === 'settings' && state.settingsPage === 'cf-mail') refreshSettingsView();
+      if (state.view === 'settings' && (state.settingsPage === 'cf-mail' || state.settingsPage === 'cf-mail-inbox' || state.settingsPage === 'cf-mail-detail')) {
+        refreshSettingsView();
+      }
+      if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
     }
   }
 
   async function clearTempMailInbox() {
-    const address = String(state.config.cf?.mailActiveAddress || '').trim();
+    const address = String(state.cfRuntime.mailInboxAddress || state.config.cf?.mailActiveAddress || '').trim().toLowerCase();
     if (!address || !cfWorkerReady()) return;
     try {
       await cfWorkerRequest('DELETE', `/api/mail/messages?address=${encodeURIComponent(address)}`);
       state.cfRuntime.mailMessages = [];
-      if (state.view === 'settings' && state.settingsPage === 'cf-mail') refreshSettingsView();
+      state.cfRuntime.mailCounts[address] = { count: 0, latestSubject: '', latestCode: '', latestAt: 0 };
+      if (state.view === 'settings' && (state.settingsPage === 'cf-mail' || state.settingsPage === 'cf-mail-inbox')) refreshSettingsView();
       toast(L('收件箱已清空', 'Inbox cleared'), { type: 'success' });
     } catch (err) {
       toast(err.message || L('清空失败', 'Failed to clear inbox'), { type: 'error' });
@@ -298,14 +714,15 @@
       return;
     }
     try {
+      const plain = getDecodedEmailPlainText(msg);
       const md = [
         `### ${msg.subject || '邮件速记'}`,
         `- 发件人：${msg.from || '未知'}`,
-        `- 收件箱：\`${msg.to || state.config.cf?.mailActiveAddress || ''}\``,
+        `- 收件箱：\`${msg.to || state.cfRuntime.mailInboxAddress || state.config.cf?.mailActiveAddress || ''}\``,
         msg.code ? `- 验证码：**${msg.code}**` : '',
         msg.verifyUrl ? `- 验证链接：[点击访问](${msg.verifyUrl})` : '',
         '',
-        msg.text || ''
+        plain
       ].filter((line) => line !== '').join('\n');
       await createRecord('paragraph', md, { title: msg.subject || '临时邮箱邮件', url: msg.verifyUrl || '' }, {
         tags: ['邮件'],
@@ -319,78 +736,367 @@
 
   function startTempMailAutoPoll() {
     clearInterval(tempMailPollTimer);
-    if (!cfWorkerReady() || !state.config.cf?.mailActiveAddress || state.config.cf?.mailAutoPoll === false) return;
+    if (!cfWorkerReady() || !getSavedMailAddresses().length || state.config.cf?.mailAutoPoll === false) return;
     tempMailPollTimer = setInterval(() => {
       if (document.visibilityState === 'hidden') return;
-      if (!cfWorkerReady() || !state.config.cf?.mailActiveAddress || state.config.cf?.mailAutoPoll === false) {
+      if (!cfWorkerReady() || !getSavedMailAddresses().length || state.config.cf?.mailAutoPoll === false) {
         clearInterval(tempMailPollTimer);
         return;
       }
       refreshTempMailInbox({ silent: true });
+      syncTempMailAddresses({ silent: true });
     }, 15000);
   }
 
-  // [#5] Timed Reminder Capsule (飞书 / 邮件 / 企业微信)
+  // ===========================================================================
+  // [#Version] Cloud Version Check, Red Update Badge & Online Code Viewer/Updater
+  // ===========================================================================
+
+  function compareSemver(verA, verB) {
+    const a = String(verA || '').trim().replace(/^v/i, '').split(/[.-]/).map((n) => parseInt(n, 10) || 0);
+    const b = String(verB || '').trim().replace(/^v/i, '').split(/[.-]/).map((n) => parseInt(n, 10) || 0);
+    const len = Math.max(a.length, b.length, 3);
+    for (let i = 0; i < len; i += 1) {
+      const diff = (a[i] || 0) - (b[i] || 0);
+      if (diff !== 0) return diff > 0 ? 1 : -1;
+    }
+    return 0;
+  }
+
+  function resolveUpdateOrigin() {
+    return normalizeWorkerBase(state.config?.cf?.workerUrl) || APP.defaultUpdateOrigin || 'https://nqc.mcxlike.com';
+  }
+
+  function fetchPublicUrlText(url, timeout = 20000) {
+    return new Promise((resolve, reject) => {
+      if (typeof GM_xmlhttpRequest === 'function') {
+        GM_xmlhttpRequest({
+          method: 'GET',
+          url,
+          timeout,
+          onload(resp) {
+            if (resp.status >= 200 && resp.status < 300) {
+              resolve(resp.responseText || '');
+            } else {
+              reject(new Error(`HTTP ${resp.status}`));
+            }
+          },
+          onerror: () => reject(new Error(L('无法连接云端更新源', 'Failed to reach update server'))),
+          ontimeout: () => reject(new Error(L('连接云端更新源超时', 'Update check timed out')))
+        });
+        return;
+      }
+      fetch(url, { cache: 'no-store' })
+        .then((r) => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.text();
+        })
+        .then(resolve)
+        .catch(reject);
+    });
+  }
+
+  async function checkScriptVersion(options = {}) {
+    const origin = resolveUpdateOrigin();
+    if (!origin) return;
+    state.versionInfo.checking = true;
+    state.versionInfo.error = '';
+    if (state.view === 'settings' && state.settingsPage === 'cf-version') refreshSettingsView();
+    try {
+      const raw = await fetchPublicUrlText(`${origin}/api/version?t=${Date.now()}`, 15000);
+      const data = JSON.parse(raw || '{}');
+      const remoteVer = String(data.version || '').trim().replace(/^v/i, '');
+      const hasUpdate = Boolean(remoteVer && compareSemver(remoteVer, APP.version) > 0);
+      Object.assign(state.versionInfo, {
+        checkedAt: Date.now(),
+        remoteVersion: remoteVer,
+        hasUpdate,
+        updatedAt: Number(data.updatedAt) || 0,
+        changelog: String(data.changelog || ''),
+        codeUrl: data.codeUrl || `${origin}/code`,
+        rawUrl: data.rawUrl || `${origin}/script/raw.txt`,
+        installUrl: data.installUrl || `${origin}/notion-quick-capture.user.js`,
+        size: Number(data.size) || 0,
+        history: Array.isArray(data.history) ? data.history : [],
+        error: ''
+      });
+      if (typeof refreshVersionBadgeDom === 'function') refreshVersionBadgeDom();
+      if (!options.silent) {
+        if (hasUpdate) {
+          toast(L(`发现新版本 v${remoteVer}！可一键更新或查看源码`, `New version v${remoteVer} available!`), { type: 'success' });
+        } else if (remoteVer) {
+          toast(L(`当前 v${APP.version} 已是最新版本`, `Already on latest v${APP.version}`), { type: 'success' });
+        } else {
+          toast(L('云端暂未发布版本记录', 'No cloud release published yet'));
+        }
+      }
+    } catch (err) {
+      state.versionInfo.error = err.message || '检查更新失败';
+      if (!options.silent) {
+        toast(state.versionInfo.error, { type: 'error' });
+      }
+    } finally {
+      state.versionInfo.checking = false;
+      if (state.view === 'settings' && (state.settingsPage === 'cf-version' || state.settingsPage === '')) {
+        refreshSettingsView();
+      }
+    }
+  }
+
+  function openVersionManager() {
+    if (!state.panelOpen) openPanel('capture', { allowDisconnected: true });
+    openCFSettingsPage('cf-version');
+  }
+
+  async function copyLatestCloudScriptCode() {
+    const origin = resolveUpdateOrigin();
+    const rawUrl = state.versionInfo?.rawUrl || `${origin}/script/raw.txt`;
+    const loadingToast = toast(L('正在从 Cloudflare 拉取最新脚本源码…', 'Fetching latest userscript code…'), { timeout: 20000 });
+    try {
+      const code = await fetchPublicUrlText(`${rawUrl}?t=${Date.now()}`, 25000);
+      if (!code || !code.includes('==UserScript==')) {
+        throw new Error(L('云端尚未上传有效的脚本代码', 'No valid userscript found on cloud'));
+      }
+      await copyText(code);
+      removeToast(loadingToast);
+      const verLabel = state.versionInfo?.remoteVersion ? `v${state.versionInfo.remoteVersion} ` : '';
+      toast(L(`已复制云端 ${verLabel}完整源码！打开 Tampermonkey 粘贴保存即可`, 'Copied full userscript source to clipboard!'), {
+        type: 'success',
+        duration: 6000
+      });
+    } catch (err) {
+      removeToast(loadingToast);
+      toast(err.message || L('拉取云端源码失败', 'Failed to copy cloud source'), { type: 'error' });
+    }
+  }
+
+  // [#5] Scheduled Selection Push & Timed Reminders (飞书 / 邮件 / 企业微信)
+  function toLocalDatetimeInputValue(ts) {
+    const d = new Date(ts);
+    const local = new Date(d.getTime() - d.getTimezoneOffset() * 60000);
+    return local.toISOString().slice(0, 16);
+  }
+
   function computePresetReminder(preset) {
     const now = new Date();
-    if (preset === '30m') return { ts: Date.now() + 30 * 60 * 1000, label: '30分钟后' };
-    if (preset === '2h') return { ts: Date.now() + 2 * 3600 * 1000, label: '2小时后' };
+    if (preset === '5m') return { ts: Date.now() + 5 * 60 * 1000, label: '5 分钟后' };
+    if (preset === '15m') return { ts: Date.now() + 15 * 60 * 1000, label: '15 分钟后' };
+    if (preset === '30m') return { ts: Date.now() + 30 * 60 * 1000, label: '30 分钟后' };
+    if (preset === '1h') return { ts: Date.now() + 3600 * 1000, label: '1 小时后' };
+    if (preset === '2h') return { ts: Date.now() + 2 * 3600 * 1000, label: '2 小时后' };
     if (preset === 'tonight') {
       const d = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 21, 0, 0);
-      if (d.getTime() <= Date.now() + 5 * 60000) d.setDate(d.getDate() + 1);
-      return { ts: d.getTime(), label: '21:00 提醒' };
+      if (d.getTime() <= Date.now() + 2 * 60000) d.setDate(d.getDate() + 1);
+      return { ts: d.getTime(), label: '今晚 21:00' };
     }
     if (preset === 'tomorrow') {
       const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 9, 0, 0);
       return { ts: d.getTime(), label: '明早 09:00' };
     }
+    if (preset === 'tomorrow-pm') {
+      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 14, 0, 0);
+      return { ts: d.getTime(), label: '明天 14:00' };
+    }
     if (preset === '3d') {
       const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 3, 9, 30, 0);
-      return { ts: d.getTime(), label: '3天后' };
+      return { ts: d.getTime(), label: '3 天后' };
     }
     return { ts: 0, label: '' };
   }
 
-  async function scheduleCFReminderForRecord(record, dueAt) {
+  function activeNotifyChannelsInfo() {
+    const ch = state.config.cf?.notifyChannels || CF_NOTIFY_DEFAULTS;
+    const items = [
+      { id: 'feishu', label: '飞书', active: Boolean(ch.feishuEnabled && String(ch.feishuWebhook || '').trim()) },
+      { id: 'wecom', label: '企业微信', active: Boolean(ch.wecomEnabled && String(ch.wecomWebhook || '').trim()) },
+      { id: 'email', label: '邮件', active: Boolean(ch.emailEnabled && String(ch.emailTo || '').trim()) }
+    ];
+    return {
+      items,
+      enabledList: items.filter((i) => i.active).map((i) => i.label),
+      channels: ch
+    };
+  }
+
+  async function scheduleCFReminderForRecord(record, dueAt, note = '') {
     if (!dueAt || dueAt <= Date.now()) return;
     if (!cfWorkerReady()) {
-      toast(L('尚未配置 CF Worker，无法创建云端定时提醒', 'CF Worker not configured for reminders'), { type: 'error' });
+      toast(L('尚未配置 CF Worker，无法创建云端定时推送', 'CF Worker not configured'), { type: 'error' });
       return;
     }
-    const channels = state.config.cf?.notifyChannels || {};
+    const { channels } = activeNotifyChannelsInfo();
     await cfWorkerRequest('POST', '/api/reminders', {
-      title: record?.title || '速记提醒',
+      title: record?.title || '速记定时推送',
+      note,
       body: record?.content || record?.title || '',
+      sourceTitle: record?.sourceTitle || '',
       url: record?.url || record?.sourceUrl || location.href,
       dueAt,
       channels
     });
   }
 
-  function openReminderDialog(context = 'composer') {
+  async function refreshCFRemindersList() {
+    if (!cfWorkerReady()) return;
+    try {
+      const res = await cfWorkerRequest('GET', '/api/reminders');
+      state.cfRuntime.reminders = Array.isArray(res.reminders) ? res.reminders : [];
+      if (state.view === 'settings' && state.settingsPage === 'cf-cron') refreshSettingsView();
+    } catch (_) {}
+  }
+
+  async function cancelCFReminder(remId) {
+    if (!remId || !cfWorkerReady()) return;
+    try {
+      const res = await cfWorkerRequest('DELETE', `/api/reminders/${encodeURIComponent(remId)}`);
+      state.cfRuntime.reminders = Array.isArray(res.reminders) ? res.reminders : [];
+      if (state.view === 'settings' && state.settingsPage === 'cf-cron') refreshSettingsView();
+      toast(L('已取消该定时推送任务', 'Scheduled push cancelled'), { type: 'success' });
+    } catch (err) {
+      toast(err.message || L('取消失败', 'Cancel failed'), { type: 'error' });
+    }
+  }
+
+  async function submitScheduledPushFromDialog(immediate = false) {
+    const card = ui.dialogCard;
+    if (!card) return;
     if (!cfWorkerReady()) {
-      toast(L('请先配置 Cloudflare Worker 与通知渠道（飞书/邮件/企业微信）', 'Set up CF Worker & notification channels first'), {
-        type: 'error',
-        actionLabel: L('去配置', 'Configure'),
-        onAction: () => openCFSettingsPage('cf-cron')
+      closeDialog();
+      if (!state.panelOpen) openPanel('capture', { allowDisconnected: true });
+      openCFSettingsPage('cf-core');
+      throw new Error(L('请先填写并保存 Cloudflare Worker 地址与密钥', 'Configure CF Worker URL & token first'));
+    }
+    const { enabledList, channels } = activeNotifyChannelsInfo();
+    if (!enabledList.length) {
+      closeDialog();
+      if (!state.panelOpen) openPanel('capture', { allowDisconnected: true });
+      openCFSettingsPage('cf-cron');
+      throw new Error(L('请先开启并填写至少一个推送渠道（飞书 / 企业微信 / 邮件）', 'Enable at least one push channel first'));
+    }
+
+    const note = String(card.querySelector('.push-note-input')?.value || '').trim();
+    const bodyText = String(card.querySelector('.push-body-textarea')?.value || '').trim();
+    const includeUrl = Boolean(card.querySelector('.push-include-url')?.checked);
+    const dtVal = String(card.querySelector('.push-custom-dt')?.value || '');
+    const dueAt = Date.parse(dtVal);
+
+    if (!bodyText && !note) {
+      throw new Error(L('请填写推送说明或要推送的文字内容', 'Enter a note or content to push'));
+    }
+    if (!immediate && (!Number.isFinite(dueAt) || dueAt <= Date.now())) {
+      throw new Error(L('请选择一个未来的推送时间', 'Choose a future time'));
+    }
+
+    const pageSource = state.dialog?.pushSource || currentPageSource();
+    const res = await cfWorkerRequest('POST', '/api/reminders', {
+      title: note || truncate(bodyText.split('\n')[0] || pageSource.title || '网页摘录', 48),
+      note,
+      body: bodyText,
+      sourceTitle: includeUrl ? (pageSource.title || '') : '',
+      url: includeUrl ? (pageSource.url || '') : '',
+      dueAt: immediate ? Date.now() : dueAt,
+      immediate,
+      channels
+    });
+
+    closeDialog();
+    const targetNames = (res.targetChannels || enabledList).join('、');
+    if (immediate) {
+      toast(L(`已立即推送至：${targetNames}`, `Pushed now to: ${targetNames}`), { type: 'success' });
+    } else {
+      const timeStr = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(dueAt));
+      toast(L(`已设定 ${timeStr} 定时推送至：${targetNames}`, `Scheduled ${timeStr} push to ${targetNames}`), { type: 'success' });
+      refreshCFRemindersList();
+    }
+  }
+
+  function openScheduledPushDialog(options = {}) {
+    const selectedText = String(options.text ?? state.selection?.text ?? '').trim();
+    const source = options.source || currentPageSource();
+    hideSelectionPill();
+
+    const { items, enabledList } = activeNotifyChannelsInfo();
+    const workerOk = cfWorkerReady();
+    const defaultTs = Date.now() + 30 * 60 * 1000;
+    const defaultLocal = toLocalDatetimeInputValue(defaultTs);
+
+    const presets = [
+      ['5m', '5 分钟后'],
+      ['15m', '15 分钟后'],
+      ['30m', '30 分钟后'],
+      ['1h', '1 小时后'],
+      ['2h', '2 小时后'],
+      ['tonight', '今晚 21:00'],
+      ['tomorrow', '明早 09:00'],
+      ['tomorrow-pm', '明天 14:00']
+    ];
+
+    showDialog({
+      type: 'custom-html',
+      keepOpenOnConfirm: true,
+      pushSource: source,
+      title: L('⏰ 定时推送到已开启渠道', 'Schedule Multi-Channel Push'),
+      secondaryLabel: L('立即推送', 'Push now'),
+      secondaryAction: 'push-send-immediately',
+      confirmLabel: L('确认定时推送', 'Schedule push'),
+      html: `
+        <div class="push-ch-bar">
+          <span style="font-weight:600;color:var(--ink-2)">推送渠道：</span>
+          ${items.map((ch) => `<span class="push-ch-tag${ch.active ? ' on' : ''}">${ch.active ? '✓ ' : ''}${escapeHTML(ch.label)}</span>`).join('')}
+          <div class="flex-spacer"></div>
+          <button type="button" class="bar-chip" style="height:21px;font-size:10px" data-action="push-open-channel-settings">${!workerOk ? '连接云端' : enabledList.length ? '管理渠道' : '去开启渠道'}</button>
+        </div>
+        ${!workerOk ? `<div class="ai-hint" style="color:var(--red);margin:-4px 0 8px">尚未连接 Cloudflare Worker，请先点右上角「连接云端」。</div>` : (!enabledList.length ? `<div class="ai-hint" style="color:var(--red);margin:-4px 0 8px">当前还没有开启任何推送渠道，请点右上角「去开启渠道」开启飞书 / 企微 / 邮件。</div>` : `<div class="ai-hint" style="margin:-4px 0 8px">已开启 <b>${enabledList.join(' + ')}</b>，到点将同时推送给全部已开启渠道。</div>`)}
+
+        <div class="field-label" style="margin-top:6px">推送说明 / 备注</div>
+        <input type="text" class="text-input push-note-input" spellcheck="false" placeholder="填写推送说明（如：下班前处理、复盘这段内容…）" value="${escapeAttr(options.note || '')}" />
+
+        <div class="field-label" style="margin-top:10px">推送内容（自动带入选中文字，可修改）</div>
+        <textarea class="push-textarea push-body-textarea" spellcheck="false" placeholder="要推送的文字内容…">${escapeHTML(selectedText)}</textarea>
+        <label class="check-option" style="margin-top:6px;display:inline-flex">
+          <input type="checkbox" class="push-include-url" checked />
+          <span style="font-size:11px;color:var(--ink-2)">附带当前网页标题与链接</span>
+        </label>
+
+        <div class="field-label" style="margin-top:10px">选择推送时间（CF Cron 1 分钟级精度）</div>
+        <div class="push-preset-grid">
+          ${presets.map(([id, label]) => `<button type="button" class="push-preset-btn${id === '30m' ? ' active' : ''}" data-action="select-push-preset" data-preset="${id}">${label}</button>`).join('')}
+        </div>
+        <input type="datetime-local" class="text-input push-custom-dt" value="${escapeAttr(defaultLocal)}" />
+      `,
+      onConfirm: () => submitScheduledPushFromDialog(false)
+    });
+    const bodyArea = ui.dialogCard?.querySelector('.push-body-textarea');
+    if (bodyArea) bodyArea.value = selectedText;
+  }
+
+  function openReminderDialog(context = 'composer') {
+    if (context === 'edit' && state.edit?.record) {
+      openScheduledPushDialog({
+        text: state.edit.text || state.edit.record.content || '',
+        note: state.edit.record.title || '',
+        source: { title: state.edit.sourceTitle || state.edit.record.title || '', url: state.edit.record.url || state.edit.sourceUrl || location.href }
       });
       return;
     }
-    const defaultLocal = new Date(Date.now() + 3600 * 1000 - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+    if (context === 'tools') {
+      openScheduledPushDialog({ text: state.selection?.text || '' });
+      return;
+    }
+    const defaultLocal = toLocalDatetimeInputValue(Date.now() + 30 * 60 * 1000);
     showDialog({
       type: 'custom-html',
-      title: L('⏰ 设置定时提醒胶囊', 'Schedule Timed Reminder'),
+      title: L('⏰ 保存速记后定时推送', 'Schedule Reminder After Save'),
       html: `
-        <div class="dialog-copy">${L('到点后由 Cloudflare Cron 自动通过你已开启的「飞书 / 邮件 / 企业微信」渠道推送通知。', 'Pushed via your enabled Feishu / Email / WeCom channels by Cloudflare Cron.')}</div>
-        <div style="display:flex;flex-wrap:wrap;gap:6px;margin:12px 0">
-          <button type="button" class="bar-chip" data-action="pick-reminder-preset" data-context="${escapeAttr(context)}" data-preset="30m">30 分钟后</button>
-          <button type="button" class="bar-chip" data-action="pick-reminder-preset" data-context="${escapeAttr(context)}" data-preset="2h">2 小时后</button>
-          <button type="button" class="bar-chip" data-action="pick-reminder-preset" data-context="${escapeAttr(context)}" data-preset="tonight">今晚 21:00</button>
-          <button type="button" class="bar-chip" data-action="pick-reminder-preset" data-context="${escapeAttr(context)}" data-preset="tomorrow">明早 09:00</button>
-          <button type="button" class="bar-chip" data-action="pick-reminder-preset" data-context="${escapeAttr(context)}" data-preset="3d">3 天后</button>
-          ${context === 'composer' && state.composer.reminderAt ? `<button type="button" class="bar-chip" data-action="clear-composer-reminder">${L('取消提醒', 'Clear')}</button>` : ''}
+        <div class="dialog-copy">${L('保存这条速记时，同时按设定时间推送到你已开启的全部渠道（飞书 / 企业微信 / 邮件）。', 'Pushes to all enabled channels at the scheduled time.')}</div>
+        <div class="push-preset-grid" style="margin:10px 0">
+          <button type="button" class="push-preset-btn" data-action="pick-reminder-preset" data-context="composer" data-preset="15m">15 分钟后</button>
+          <button type="button" class="push-preset-btn" data-action="pick-reminder-preset" data-context="composer" data-preset="30m">30 分钟后</button>
+          <button type="button" class="push-preset-btn" data-action="pick-reminder-preset" data-context="composer" data-preset="1h">1 小时后</button>
+          <button type="button" class="push-preset-btn" data-action="pick-reminder-preset" data-context="composer" data-preset="tonight">今晚 21:00</button>
+          <button type="button" class="push-preset-btn" data-action="pick-reminder-preset" data-context="composer" data-preset="tomorrow">明早 09:00</button>
+          ${state.composer.reminderAt ? `<button type="button" class="push-preset-btn" data-action="clear-composer-reminder">${L('取消提醒', 'Clear')}</button>` : ''}
         </div>
-        <div class="field-label">${L('或自定义提醒时间', 'Custom date & time')}</div>
         <input type="datetime-local" class="text-input reminder-custom-dt" value="${escapeAttr(defaultLocal)}" />
       `,
       confirmLabel: L('设定提醒', 'Set reminder'),
@@ -401,15 +1107,10 @@
           throw new Error(L('请选择一个未来的时间', 'Choose a future time'));
         }
         const label = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(ts));
-        if (context === 'edit' && state.edit?.record) {
-          await scheduleCFReminderForRecord(state.edit.record, ts);
-          toast(L(`已为该速记设定提醒：${label}`, `Reminder scheduled: ${label}`), { type: 'success' });
-        } else {
-          state.composer.reminderAt = ts;
-          state.composer.reminderLabel = label;
-          renderComposer();
-          toast(L(`将在保存速记后于 ${label} 提醒你`, `Will remind at ${label} once saved`), { type: 'success' });
-        }
+        state.composer.reminderAt = ts;
+        state.composer.reminderLabel = label;
+        renderComposer();
+        toast(L(`将在保存速记后于 ${label} 推送提醒`, `Will push at ${label} once saved`), { type: 'success' });
       }
     });
   }
@@ -421,7 +1122,7 @@
       return false;
     }
     const cf = Object.assign({}, state.config.cf, overridePatch || {});
-    const genAi = aiConfigOf('general');
+    const genAi = typeof rawAiConfigOf === 'function' ? rawAiConfigOf('general') : aiConfigOf('general');
     await cfWorkerRequest('PUT', '/api/digest/config', {
       enabled: Boolean(cf.digestEnabled), // Strictly controlled by user switch!
       pushTime: cf.digestTime || '08:30',
@@ -459,6 +1160,287 @@
     } finally {
       state.cfRuntime.digestBusy = false;
       if (state.view === 'settings') refreshSettingsView();
+    }
+  }
+
+  // [#8 Auto] Automatic Cloud Settings Persistence (`GET/PUT /api/settings`)
+  let autoCloudPushTimer = null;
+
+  function scheduleAutoCloudSettingsPush(delay = 700) {
+    if (!cfWorkerReady() || state.config?.cf?.autoCloudSync === false) return;
+    clearTimeout(autoCloudPushTimer);
+    autoCloudPushTimer = setTimeout(() => {
+      pushAutoCloudSettingsNow({ silent: true });
+    }, delay);
+  }
+
+  async function pushAutoCloudSettingsNow(options = {}) {
+    clearTimeout(autoCloudPushTimer);
+    const workerUrl = options.workerUrl || state.config?.cf?.workerUrl || '';
+    const workerToken = options.workerToken ?? state.config?.cf?.workerToken ?? '';
+    if (!normalizeWorkerBase(workerUrl) || !String(workerToken || '').trim()) {
+      if (!options.silent) {
+        toast(L('请先配置 Cloudflare Worker 地址与密钥', 'Configure CF Worker first'), { type: 'error' });
+      }
+      return false;
+    }
+    state.cfRuntime.autoSyncBusy = true;
+    if (!options.silent && state.view === 'settings') refreshSettingsView();
+    try {
+      const updatedAt = Number(state.config?.configUpdatedAt) || Date.now();
+      const res = await cfWorkerRequest('PUT', '/api/settings', {
+        updatedAt,
+        config: state.config,
+        pageStore: state.pageStore || {},
+        meta: state.meta || {}
+      }, { workerUrl, workerToken });
+      state.cfRuntime.lastAutoSyncAt = Number(res?.updatedAt) || updatedAt;
+      if (!options.silent) {
+        toast(L('全部设置已保存至 Cloudflare 云端', 'All settings saved to Cloudflare!'), { type: 'success' });
+      }
+      return true;
+    } catch (err) {
+      if (!options.silent) {
+        toast(err.message || L('云端保存设置失败', 'Failed to push settings to CF'), { type: 'error' });
+      }
+      return false;
+    } finally {
+      state.cfRuntime.autoSyncBusy = false;
+      if (!options.silent && state.view === 'settings') refreshSettingsView();
+    }
+  }
+
+  function mergePageStores(localStore, cloudStore) {
+    const out = {};
+    const keys = new Set([
+      ...Object.keys(localStore && typeof localStore === 'object' ? localStore : {}),
+      ...Object.keys(cloudStore && typeof cloudStore === 'object' ? cloudStore : {})
+    ]);
+    for (const key of keys) {
+      const loc = localStore?.[key];
+      const cld = cloudStore?.[key];
+      if (!loc && cld) {
+        out[key] = cld;
+        continue;
+      }
+      if (loc && !cld) {
+        out[key] = loc;
+        continue;
+      }
+      if (!loc && !cld) continue;
+      const seenHl = new Set();
+      const mergedHighlights = [];
+      const hlSource = ((cld?.updatedAt || 0) >= (loc?.updatedAt || 0))
+        ? [...(cld?.highlights || []), ...(loc?.highlights || [])]
+        : [...(loc?.highlights || []), ...(cld?.highlights || [])];
+      for (const h of hlSource) {
+        if (!h || !h.exact) continue;
+        const dedupKey = h.id || `${h.exact}::${h.prefix || ''}`;
+        if (seenHl.has(dedupKey)) continue;
+        seenHl.add(dedupKey);
+        mergedHighlights.push(h);
+      }
+      const bookmark = ((cld?.bookmark?.savedAt || 0) > (loc?.bookmark?.savedAt || 0))
+        ? cld.bookmark
+        : (loc?.bookmark || cld?.bookmark || null);
+      if (mergedHighlights.length || bookmark) {
+        out[key] = {
+          title: cld?.title || loc?.title || '',
+          highlights: mergedHighlights,
+          ...(bookmark ? { bookmark } : {}),
+          updatedAt: Math.max(Number(loc?.updatedAt) || 0, Number(cld?.updatedAt) || 0, Date.now())
+        };
+      }
+    }
+    return out;
+  }
+
+  async function pullAndMergeAutoCloudSettings(options = {}) {
+    clearTimeout(autoCloudPushTimer);
+    const workerUrl = normalizeWorkerBase(options.workerUrl || state.config?.cf?.workerUrl || '');
+    const workerToken = String(options.workerToken ?? state.config?.cf?.workerToken ?? '').trim();
+    if (!workerUrl || !workerToken) return false;
+    if (!options.forcePull && state.config?.cf?.autoCloudSync === false) return false;
+
+    state.cfRuntime.autoSyncBusy = true;
+    if (!options.silent && state.view === 'settings') refreshSettingsView();
+    try {
+      const res = await cfWorkerRequest('GET', '/api/settings', undefined, { workerUrl, workerToken });
+      if (!res?.hasSettings || !res?.settings) {
+        // Cloud has no settings yet -> immediately back up current local settings to CF KV!
+        await pushAutoCloudSettingsNow({ silent: true, workerUrl, workerToken });
+        if (!options.silent && !options.onConnect) {
+          toast(L('云端尚无备份，已将当前本机设置初始化保存到 Cloudflare', 'Initialized cloud settings from local config'), { type: 'success' });
+        }
+        return true;
+      }
+
+      const cloudRecord = res.settings;
+      const cloudUpdatedAt = Number(cloudRecord.updatedAt) || 0;
+      const localUpdatedAt = Number(state.config?.configUpdatedAt) || 0;
+      const cloudCfg = normalizeConfigObject(cloudRecord.config || {});
+      const localCfg = state.config;
+
+      const cloudNewer = Boolean(options.forcePull || (cloudUpdatedAt > localUpdatedAt));
+      const localNeedsHydration = Boolean(
+        options.onConnect
+        || (!localCfg.token && cloudCfg.token)
+        || (!localCfg.databaseId && cloudCfg.databaseId)
+      );
+
+      // Merge pageStore & meta whenever cloud has entries
+      if (cloudRecord.pageStore && typeof cloudRecord.pageStore === 'object' && Object.keys(cloudRecord.pageStore).length) {
+        state.pageStore = mergePageStores(state.pageStore, cloudRecord.pageStore);
+        persistPageStore({ fromCloudSync: true });
+      }
+      if (cloudRecord.meta && typeof cloudRecord.meta === 'object' && Object.keys(cloudRecord.meta).length) {
+        const nextMeta = Object.assign({}, state.meta || {});
+        for (const [id, entry] of Object.entries(cloudRecord.meta)) {
+          const prev = nextMeta[id];
+          if (!prev || (entry?.updatedAt || 0) >= (prev?.updatedAt || 0)) {
+            nextMeta[id] = entry;
+          }
+        }
+        state.meta = nextMeta;
+        persistMeta({ fromCloudSync: true });
+      }
+
+      if (cloudNewer || localNeedsHydration) {
+        const preferCloud = (cldVal, locVal) => {
+          if (options.forcePull || cloudNewer) return cldVal !== '' && cldVal != null ? cldVal : locVal;
+          return locVal !== '' && locVal != null ? locVal : cldVal;
+        };
+
+        // Union saveTargets by databaseId
+        const targetMap = new Map();
+        for (const item of [...(cloudNewer ? cloudCfg.saveTargets : localCfg.saveTargets), ...(cloudNewer ? localCfg.saveTargets : cloudCfg.saveTargets)]) {
+          if (item?.databaseId && !targetMap.has(item.databaseId)) targetMap.set(item.databaseId, item);
+        }
+
+        // Union templates by id when connecting, or take newer
+        const tplList = [];
+        const seenTpl = new Set();
+        for (const tpl of (options.forcePull ? cloudCfg.templates : [...(cloudNewer ? cloudCfg.templates : localCfg.templates), ...(cloudNewer ? localCfg.templates : cloudCfg.templates)])) {
+          if (tpl?.id && !seenTpl.has(tpl.id)) {
+            seenTpl.add(tpl.id);
+            tplList.push(tpl);
+          }
+        }
+
+        // Union mailAddresses by address
+        const mailList = [];
+        const seenMail = new Set();
+        for (const m of [...(cloudCfg.cf?.mailAddresses || []), ...(localCfg.cf?.mailAddresses || [])]) {
+          const addr = String(m?.address || '').toLowerCase();
+          if (addr && !seenMail.has(addr)) {
+            seenMail.add(addr);
+            mailList.push(m);
+          }
+        }
+
+        // Merge AI config per field so empty local fields inherit cloud custom/prompt settings
+        const mergeAiKind = (kind) => {
+          const cAi = cloudCfg.ai?.[kind] || {};
+          const lAi = localCfg.ai?.[kind] || {};
+          if (options.forcePull || cloudNewer) {
+            return Object.assign({}, AI_DEFAULTS[kind], lAi, cAi, {
+              baseUrl: preferCloud(cAi.baseUrl, lAi.baseUrl) || '',
+              apiKey: preferCloud(cAi.apiKey, lAi.apiKey) || '',
+              model: preferCloud(cAi.model, lAi.model) || ''
+            });
+          }
+          return Object.assign({}, AI_DEFAULTS[kind], cAi, lAi, {
+            baseUrl: lAi.baseUrl || cAi.baseUrl || '',
+            apiKey: lAi.apiKey || cAi.apiKey || '',
+            model: lAi.model || cAi.model || ''
+          });
+        };
+
+        // Merge notifyChannels & forwarders so non-empty webhooks/keys are preserved
+        const mergedNotify = Object.assign({}, CF_NOTIFY_DEFAULTS, cloudCfg.cf?.notifyChannels || {}, localCfg.cf?.notifyChannels || {});
+        for (const [k, v] of Object.entries(cloudCfg.cf?.notifyChannels || {})) {
+          if (options.forcePull || cloudNewer || localCfg.cf?.notifyChannels?.[k] === '' || localCfg.cf?.notifyChannels?.[k] === false) {
+            mergedNotify[k] = v;
+          }
+        }
+        const mergedFwd = Object.assign({}, FORWARDER_DEFAULTS, cloudCfg.forwarders || {}, localCfg.forwarders || {});
+        for (const [k, v] of Object.entries(cloudCfg.forwarders || {})) {
+          if (options.forcePull || cloudNewer || localCfg.forwarders?.[k] === '' || localCfg.forwarders?.[k] === false) {
+            mergedFwd[k] = v;
+          }
+        }
+
+        const baseWinner = (options.forcePull || cloudNewer) ? cloudCfg : Object.assign({}, cloudCfg, localCfg);
+        const mergedConfig = normalizeConfigObject(Object.assign({}, baseWinner, {
+          token: preferCloud(cloudCfg.token, localCfg.token) || '',
+          workspaceName: preferCloud(cloudCfg.workspaceName, localCfg.workspaceName) || '',
+          parentPageId: preferCloud(cloudCfg.parentPageId, localCfg.parentPageId) || '',
+          parentPageTitle: preferCloud(cloudCfg.parentPageTitle, localCfg.parentPageTitle) || '',
+          databaseId: preferCloud(cloudCfg.databaseId, localCfg.databaseId) || '',
+          databaseTitle: preferCloud(cloudCfg.databaseTitle, localCfg.databaseTitle) || '速记收件箱',
+          databaseUrl: preferCloud(cloudCfg.databaseUrl, localCfg.databaseUrl) || '',
+          welcomeDismissed: Boolean(cloudCfg.welcomeDismissed || localCfg.welcomeDismissed || cloudCfg.databaseId || localCfg.databaseId),
+          saveTargets: Array.from(targetMap.values()),
+          templates: tplList,
+          blockedDomains: options.forcePull ? cloudCfg.blockedDomains : [...new Set([...(cloudCfg.blockedDomains || []), ...(localCfg.blockedDomains || [])])],
+          ai: {
+            translate: mergeAiKind('translate'),
+            general: mergeAiKind('general')
+          },
+          forwarders: mergedFwd,
+          cf: Object.assign({}, CF_DEFAULTS, cloudCfg.cf || {}, (options.forcePull || cloudNewer) ? {} : (localCfg.cf || {}), {
+            workerUrl,
+            workerToken,
+            r2PublicBase: preferCloud(cloudCfg.cf?.r2PublicBase, localCfg.cf?.r2PublicBase) || '',
+            mailAddresses: mailList,
+            mailActiveAddress: preferCloud(cloudCfg.cf?.mailActiveAddress, localCfg.cf?.mailActiveAddress) || (mailList[0]?.address || ''),
+            notifyChannels: mergedNotify,
+            autoCloudSync: (options.forcePull || cloudNewer) ? (cloudCfg.cf?.autoCloudSync !== false) : (localCfg.cf?.autoCloudSync !== false)
+          }),
+          configUpdatedAt: Math.max(cloudUpdatedAt, localUpdatedAt, Date.now())
+        }));
+
+        saveConfig(mergedConfig, { fromCloudSync: true });
+        state.cfRuntime.lastAutoSyncAt = cloudUpdatedAt || Date.now();
+        state.setup.token = state.config.token || '';
+        state.setup.databaseName = state.config.databaseTitle || '速记收件箱';
+        state.api = state.config.token ? new NotionAPI(state.config.token) : null;
+        if (state.config.token && state.config.databaseId) {
+          state.ready = false;
+          ensureReady({ refresh: true }).catch(() => {});
+        }
+        if (typeof restorePageHighlights === 'function') restorePageHighlights();
+        startTempMailAutoPoll();
+        renderComposer();
+        if (state.view === 'settings') refreshSettingsView();
+        else if (state.view === 'ai') {
+          if (state.ai.view === 'settings') renderAISettings();
+          else if (state.ai.view === 'chat') renderAIView();
+        }
+        if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+
+        // If onConnect merged extra local fields that weren't in cloud yet, push the merged superset back!
+        if (options.onConnect && localUpdatedAt > cloudUpdatedAt) {
+          pushAutoCloudSettingsNow({ silent: true, workerUrl, workerToken });
+        }
+
+        if (!options.silent) {
+          toast(L('已从 Cloudflare 云端自动恢复全部设置！', 'Restored all settings from Cloudflare!'), { type: 'success' });
+        }
+      } else if (localUpdatedAt > cloudUpdatedAt) {
+        await pushAutoCloudSettingsNow({ silent: true, workerUrl, workerToken });
+      } else {
+        state.cfRuntime.lastAutoSyncAt = cloudUpdatedAt;
+      }
+      return true;
+    } catch (err) {
+      if (!options.silent) {
+        toast(err.message || L('拉取云端设置失败', 'Failed to pull settings from CF'), { type: 'error' });
+      }
+      return false;
+    } finally {
+      state.cfRuntime.autoSyncBusy = false;
+      if (!options.silent && state.view === 'settings') refreshSettingsView();
     }
   }
 
@@ -658,18 +1640,32 @@
     state.settingsPage = page;
     renderSettingsCurrent();
     openSubView('settings');
+    if (page === 'cf-cron' && cfWorkerReady()) {
+      refreshCFRemindersList();
+    } else if (page === 'cf-r2-gallery' && cfWorkerReady()) {
+      loadR2GalleryItems({ silent: Boolean(state.cfRuntime.r2Loaded) });
+    } else if (page === 'cf-mail' && cfWorkerReady()) {
+      syncTempMailAddresses({ silent: true });
+      if (state.config.cf?.mailActiveAddress) {
+        refreshTempMailInbox({ address: state.config.cf.mailActiveAddress, silent: true });
+      }
+    } else if (page === 'cf-version') {
+      checkScriptVersion({ silent: true });
+    }
   }
 
   function renderCFCoreSettings() {
     const cf = state.config.cf || CF_DEFAULTS;
+    const ready = cfWorkerReady();
+    const lastSyncStr = state.cfRuntime.lastAutoSyncAt ? formatDateTime(state.cfRuntime.lastAutoSyncAt) : '';
     ui.subview.innerHTML = `
-      ${settingsPageHead(L('Cloudflare 连接与 R2 图床', 'Cloudflare Worker & R2'))}
+      ${settingsPageHead(L('Cloudflare 连接与云端保存', 'Cloudflare Worker & Cloud Save'))}
       <div class="subview-body">
         <div class="settings-help">
           ${icon('cloud', 14)}
           <div>
             <strong>${L('连接你的免费 Cloudflare Worker', 'Connect your Cloudflare Companion Worker')}</strong>
-            <p>${L('部署项目内 cloudflare-worker/worker.js 后，填写 Worker 地址与 AUTH_TOKEN 密钥即可启用 R2 永久图床、临时邮箱、定时提醒与加密云同步。', 'Deploy cloudflare-worker/worker.js and enter your Worker URL & AUTH_TOKEN below.')}</p>
+            <p>${L('填写 Worker 地址与 AUTH_TOKEN 后，自动解锁 CF 免费 AI（翻译/问答免配置即用）、全部设置自动云端保存、R2 永久图床、临时邮箱与定时推送。', 'Enter your Worker URL & AUTH_TOKEN to unlock zero-config Free AI, automatic cloud settings backup, R2 image host, Temp Mail & scheduled push.')}</p>
           </div>
         </div>
         <div class="settings-card">
@@ -682,26 +1678,44 @@
               <label>Worker 访问密钥 (AUTH_TOKEN)</label>
               <input class="cf-worker-token blocklist-input" type="password" spellcheck="false" autocomplete="off" placeholder="你在 Worker 设置的 AUTH_TOKEN" value="${escapeAttr(cf.workerToken || '')}" />
             </div>
-            <div class="settings-row" style="padding:8px 0">
-              <div class="row-main">
-                <div class="row-title">${L('启用 CF R2 永久图床接管图片上传', 'Use CF R2 for image uploads')}</div>
-                <div class="row-sub">${L('开启后，粘贴/拖入的图片将上传至 R2 生成永久外链（突破 Notion 免费版 5MB 限制，永不过期）', 'Uploads images to CF R2 with permanent URLs instead of expiring Notion file uploads')}</div>
-              </div>
-              <button class="switch${cf.r2Enabled ? ' on' : ''}" data-action="toggle-cf-r2" role="switch" aria-checked="${cf.r2Enabled}"></button>
-            </div>
             <div class="settings-form-field">
               <label>${L('R2 自定义公开域名（可选，留空自动走 Worker /r2/ 代理）', 'Custom R2 public domain (optional)')}</label>
               <input class="cf-r2-base blocklist-input" type="url" spellcheck="false" autocomplete="off" placeholder="https://img.yourdomain.com（可留空）" value="${escapeAttr(cf.r2PublicBase || '')}" />
             </div>
-            <div style="display:flex;gap:8px;margin-top:6px">
+            <div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap">
               <button class="btn-secondary" data-action="test-cf-worker" ${state.cfRuntime.testingWorker ? 'disabled' : ''}>
                 ${state.cfRuntime.testingWorker ? '<span class="spinner"></span> 测试中' : `${icon('refresh', 12)} 测试连接`}
               </button>
+              ${ready ? `<button class="btn-secondary" data-action="open-cf-page" data-page="cf-r2-gallery">${icon('image', 12)} 打开 R2 图床管理</button>` : ''}
               <div class="flex-spacer"></div>
               <button class="btn-primary accent" data-action="save-cf-core">${icon('check', 13)} 保存配置</button>
             </div>
             ${state.cfRuntime.workerStatus ? `<div class="ai-hint" style="margin-top:6px">${escapeHTML(state.cfRuntime.workerStatus)}</div>` : ''}
           </div>
+        </div>
+
+        <div class="settings-subhead">${L('设置自动保存到 Cloudflare 云端', 'Automatic Cloud Settings Persistence')}</div>
+        <div class="settings-card">
+          <div class="settings-row">
+            <span class="row-icon">${icon('cloud', 14)}</span>
+            <div class="row-main">
+              <div class="row-title">${L('修改任何设置时自动同步到 CF KV', 'Auto-save all settings to CF KV')}</div>
+              <div class="row-sub">${L('脚本更新、重装或换浏览器后，只需填入上方 CF 地址与密钥即可自动找回 Notion 连接、推送渠道、AI 配置、邮箱、模板与永久高亮', 'Automatically backs up Notion, AI, push channels, mailboxes, templates & highlights to CF KV')}${lastSyncStr ? ` · 最近同步：${escapeHTML(lastSyncStr)}` : ''}</div>
+            </div>
+            <button class="switch${cf.autoCloudSync !== false ? ' on' : ''}" data-action="toggle-cf-auto-sync" role="switch" aria-checked="${cf.autoCloudSync !== false}"></button>
+          </div>
+          ${ready ? `
+            <div class="blocklist-editor" style="padding-top:8px;border-top:1px solid var(--line)">
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <button class="btn-secondary" data-action="cf-settings-push-now" ${state.cfRuntime.autoSyncBusy ? 'disabled' : ''}>
+                  ${state.cfRuntime.autoSyncBusy ? '<span class="spinner"></span> 同步中' : `${icon('upload', 12)} 立即备份到云端`}
+                </button>
+                <button class="btn-secondary" data-action="cf-settings-pull-now" ${state.cfRuntime.autoSyncBusy ? 'disabled' : ''}>
+                  ${icon('download', 12)} 从云端恢复设置
+                </button>
+              </div>
+            </div>
+          ` : ''}
         </div>
       </div>
     `;
@@ -709,8 +1723,10 @@
 
   function renderCFMailSettings() {
     const cf = state.config.cf || CF_DEFAULTS;
-    const addr = cf.mailActiveAddress || '';
-    const msgs = state.cfRuntime.mailMessages || [];
+    const savedAddrs = getSavedMailAddresses();
+    const activeAddr = cf.mailActiveAddress || savedAddrs[0]?.address || '';
+    const counts = state.cfRuntime.mailCounts || {};
+
     ui.subview.innerHTML = `
       ${settingsPageHead(L('CF 临时邮箱与验证码', 'CF Temp Mail & OTP'))}
       <div class="subview-body">
@@ -718,7 +1734,7 @@
           ${icon('mail', 14)}
           <div>
             <strong>${L('随手生成临时邮箱 · 自动提取验证码', 'Instant Temp Mail & Auto OTP Popup')}</strong>
-            <p>${L('在 Cloudflare 域名开启 Email Routing Catch-All 发送到 Worker 后，可无限生成随机后缀邮箱，收到验证码自动弹窗提示。', 'Enable Email Routing Catch-All -> Worker on your CF domain to receive emails and auto-extract OTP codes.')}</p>
+            <p>${L('在 Cloudflare 域名开启 Email Routing Catch-All 发送到 Worker 后，可无限生成随机后缀邮箱，点击任意邮箱右侧「邮件」即可进入对应收件箱查看详情。', 'Enable Email Routing Catch-All -> Worker on your CF domain. Click Mail on any address below to view its inbox & full HTML emails.')}</p>
           </div>
         </div>
         <div class="settings-card">
@@ -729,8 +1745,9 @@
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
               <button class="btn-primary accent" data-action="cf-mail-generate" ${state.cfRuntime.mailBusy ? 'disabled' : ''}>${icon('plus', 12)} 生成随机邮箱</button>
-              ${addr ? `<button class="btn-secondary" data-action="cf-mail-fill">${icon('bolt', 12)} 填入当前网页</button>` : ''}
-              ${addr ? `<button class="btn-secondary" data-action="cf-mail-refresh" ${state.cfRuntime.mailBusy ? 'disabled' : ''}>${icon('refresh', 12)} 刷新收件箱</button>` : ''}
+              ${activeAddr ? `<button class="btn-secondary" data-action="cf-mail-fill">${icon('bolt', 12)} 填入当前网页</button>` : ''}
+              ${savedAddrs.length ? `<button class="btn-secondary" data-action="cf-mail-sync-addrs" ${state.cfRuntime.mailBusy ? 'disabled' : ''}>${icon('refresh', 12)} 刷新列表</button>` : ''}
+              <button class="btn-secondary" data-action="open-cf-page" data-page="cf-mail-docs" data-from="cf-mail">${icon('page', 12)} 接口文档</button>
             </div>
             <div class="settings-row" style="padding:8px 0 0">
               <div class="row-main">
@@ -742,42 +1759,358 @@
           </div>
         </div>
 
-        ${addr ? `
-          <div class="settings-subhead">${L('当前活跃邮箱', 'Active address')}</div>
-          <div class="temp-mail-addr-box">
-            <span class="temp-mail-addr" data-i18n-skip>${escapeHTML(addr)}</span>
-            <button class="bar-chip" data-action="cf-mail-copy-addr">${icon('copy', 11)} 复制</button>
-            ${msgs.length ? `<button class="bar-chip" data-action="cf-mail-clear">${icon('trash', 11)} 清空</button>` : ''}
+        <div class="settings-subhead">${L(`已生成的邮箱 · ${savedAddrs.length}`, `Generated mailboxes · ${savedAddrs.length}`)}</div>
+        ${savedAddrs.length ? `
+          <div class="temp-mail-list">
+            ${savedAddrs.map((entry) => {
+              const itemAddr = entry.address;
+              const isCurrent = itemAddr === activeAddr;
+              const stat = counts[itemAddr] || {};
+              const countNum = Number(stat.count) || 0;
+              return `
+                <div class="temp-mail-item${isCurrent ? ' active' : ''}">
+                  <div class="temp-mail-item-top">
+                    <span class="temp-mail-item-addr" data-i18n-skip title="${escapeAttr(itemAddr)}">${escapeHTML(itemAddr)}</span>
+                    ${isCurrent ? `<span class="temp-mail-active-tag">${L('当前使用', 'Active')}</span>` : ''}
+                  </div>
+                  ${stat.latestCode ? `
+                    <div class="mail-otp-banner" style="margin-bottom:0;padding:4px 8px">
+                      <span>最新验证码：</span>
+                      <span class="mail-otp-code" style="font-size:12.5px" data-i18n-skip>${escapeHTML(stat.latestCode)}</span>
+                      <div class="flex-spacer"></div>
+                      <button type="button" class="bar-chip primary" data-action="cf-mail-copy-code" data-code="${escapeAttr(stat.latestCode)}">${icon('copy', 10)} 复制</button>
+                    </div>
+                  ` : (stat.latestSubject ? `<div style="font-size:11px;color:var(--ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" data-i18n-skip>最新：${escapeHTML(stat.latestSubject)}</div>` : '')}
+                  <div class="temp-mail-item-actions">
+                    <button type="button" class="temp-mail-act-btn" data-action="cf-mail-copy-addr" data-address="${escapeAttr(itemAddr)}">${icon('copy', 11)} 复制</button>
+                    <button type="button" class="temp-mail-act-btn mail-jump" data-action="cf-mail-open-inbox" data-address="${escapeAttr(itemAddr)}">${icon('mail', 11)} 邮件${countNum > 0 ? ` (${countNum})` : ''}</button>
+                    <button type="button" class="temp-mail-act-btn danger" data-action="cf-mail-delete-addr" data-address="${escapeAttr(itemAddr)}">${icon('trash', 11)} 删除</button>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        ` : `
+          <div class="settings-card">
+            <div class="settings-row">
+              <div class="row-sub">${L('还没有生成临时邮箱，点击上方「生成随机邮箱」即可创建并自动展示在这里。', 'No mailboxes generated yet. Click Generate above to create one.')}</div>
+            </div>
+          </div>
+        `}
+      </div>
+    `;
+  }
+
+  function renderCFMailInboxSettings() {
+    const inboxAddr = state.cfRuntime.mailInboxAddress || state.config.cf?.mailActiveAddress || '';
+    const msgs = state.cfRuntime.mailMessages || [];
+    ui.subview.innerHTML = `
+      ${settingsPageHead(L('邮箱收件箱', 'Mailbox Inbox'))}
+      <div class="subview-body">
+        <div class="temp-mail-addr-box" style="margin-bottom:10px;flex-wrap:wrap">
+          <span class="temp-mail-addr" data-i18n-skip>${escapeHTML(inboxAddr || '(未选择邮箱)')}</span>
+          <button type="button" class="bar-chip" data-action="cf-mail-copy-addr" data-address="${escapeAttr(inboxAddr)}">${icon('copy', 11)} 复制</button>
+          <button type="button" class="bar-chip" data-action="cf-mail-refresh" ${state.cfRuntime.mailBusy ? 'disabled' : ''}>${icon('refresh', 11)} 刷新</button>
+          ${msgs.length ? `<button type="button" class="bar-chip" data-action="cf-mail-clear">${icon('trash', 11)} 清空</button>` : ''}
+        </div>
+
+        <div class="settings-subhead">${L(`邮件列表 · 共 ${state.cfRuntime.mailTotal || msgs.length} 封（点击任意邮件查看详情）`, `Messages · ${state.cfRuntime.mailTotal || msgs.length} (Click to read)`)}</div>
+        ${state.cfRuntime.mailBusy && !msgs.length ? `
+          <div class="settings-card"><div class="settings-row"><div class="row-sub"><span class="spinner"></span> ${L('正在拉取该邮箱收件箱…', 'Loading inbox…')}</div></div></div>
+        ` : msgs.length ? `
+          ${msgs.map((m) => {
+            const isHtml = hasEmailHtml(m);
+            const snippet = truncate(getDecodedEmailPlainText(m), 115);
+            return `
+              <div class="mail-list-item" data-action="cf-mail-open-detail" data-id="${escapeAttr(m.id)}" role="button" tabindex="0">
+                <div class="mail-card-head" style="align-items:center">
+                  <div class="mail-subject" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" data-i18n-skip>${escapeHTML(m.subject || '(无主题)')}</div>
+                  ${isHtml ? '<span class="mail-html-tag">HTML</span>' : ''}
+                  <span style="font-size:10px;color:var(--ink-3);flex:none">${escapeHTML(formatRelative(new Date(m.receivedAt || Date.now()).toISOString()))}</span>
+                  ${icon('chevronRight', 12)}
+                </div>
+                <div class="mail-from" data-i18n-skip>${escapeHTML(m.from || '未知发件人')}</div>
+                ${m.code ? `
+                  <div class="mail-otp-banner" style="margin-bottom:5px">
+                    <span>验证码：</span>
+                    <span class="mail-otp-code" data-i18n-skip>${escapeHTML(m.code)}</span>
+                    <div class="flex-spacer"></div>
+                    <button type="button" class="bar-chip primary" data-action="cf-mail-copy-code" data-code="${escapeAttr(m.code)}">${icon('copy', 10)} 复制验证码</button>
+                  </div>
+                ` : ''}
+                <div style="font-size:11.5px;color:var(--ink-2);line-height:1.48" data-i18n-skip>${escapeHTML(snippet || '(点击查看邮件正文)')}</div>
+              </div>
+            `;
+          }).join('')}
+          ${(state.cfRuntime.mailTotalPages || 1) > 1 ? `
+            <div style="display:flex;align-items:center;justify-content:center;gap:10px;margin-top:8px">
+              <button type="button" class="tool-btn" data-action="cf-mail-page" data-page="${Math.max(1, (state.cfRuntime.mailPage || 1) - 1)}" ${(state.cfRuntime.mailPage || 1) <= 1 ? 'disabled' : ''}>上一页</button>
+              <span style="font-size:11px;color:var(--ink-2)">第 ${state.cfRuntime.mailPage || 1} / ${state.cfRuntime.mailTotalPages || 1} 页</span>
+              <button type="button" class="tool-btn" data-action="cf-mail-page" data-page="${Math.min(state.cfRuntime.mailTotalPages || 1, (state.cfRuntime.mailPage || 1) + 1)}" ${(state.cfRuntime.mailPage || 1) >= (state.cfRuntime.mailTotalPages || 1) ? 'disabled' : ''}>下一页</button>
+            </div>
+          ` : ''}
+        ` : `
+          <div class="settings-card">
+            <div class="settings-row">
+              <div class="row-sub">${L('该邮箱暂未收到邮件，发送邮件后点击右上角「刷新」即可查看。', 'No emails in this inbox yet.')}</div>
+            </div>
+          </div>
+        `}
+      </div>
+    `;
+  }
+
+  function buildMailApiEndpointsMeta() {
+    const base = normalizeWorkerBase(state.config?.cf?.workerUrl) || APP.defaultUpdateOrigin || 'https://nqc.mcxlike.com';
+    const dom = String(state.config?.cf?.mailDomain || 'mcxlike.com').trim().replace(/^@+/, '') || 'mcxlike.com';
+    const sampleAddr = state.config?.cf?.mailActiveAddress || `nqc-demo@${dom}`;
+    return {
+      base,
+      docsUrl: `${base}/docs`,
+      openApiUrl: `${base}/api/openapi.json`,
+      endpoints: [
+        {
+          id: 'create',
+          method: 'POST',
+          path: '/api/mail/address',
+          title: '1. 生成临时邮箱',
+          desc: '可选 JSON Body: { "prefix": "自定义前缀", "domain": "' + dom + '" }（传 {} 即自动随机生成）',
+          resp: '返回: { ok, address, domain, createdAt }',
+          curlTpl: `curl -X POST "${base}/api/mail/address" \\\n  -H "Authorization: Bearer __TOKEN__" \\\n  -H "Content-Type: application/json" \\\n  -d '{"prefix":"","domain":"${dom}"}'`
+        },
+        {
+          id: 'latest',
+          method: 'GET',
+          path: '/api/mail/latest',
+          title: '2. 获取最新一封邮件',
+          desc: '必填 Query: ?address=' + sampleAddr + '（可选 &since=毫秒时间戳 仅查新邮件）',
+          resp: '返回: { ok, hasMail, code, verifyUrl, message: { id, from, subject, text, html, receivedAt } }',
+          curlTpl: `curl -G "${base}/api/mail/latest" \\\n  -H "Authorization: Bearer __TOKEN__" \\\n  --data-urlencode "address=${sampleAddr}"`
+        },
+        {
+          id: 'list',
+          method: 'GET',
+          path: '/api/mail/messages',
+          title: '3. 分页获取邮件列表',
+          desc: 'Query: ?address=' + sampleAddr + '&page=1&pageSize=10（pageSize 支持 1~50）',
+          resp: '返回: { ok, page, pageSize, total, totalPages, hasMore, messages: [...] }',
+          curlTpl: `curl -G "${base}/api/mail/messages" \\\n  -H "Authorization: Bearer __TOKEN__" \\\n  --data-urlencode "address=${sampleAddr}" \\\n  -d "page=1&pageSize=10"`
+        },
+        {
+          id: 'del-msg',
+          method: 'DELETE',
+          path: '/api/mail/messages',
+          title: '4. 删除邮件（单封或清空）',
+          desc: 'Query: ?address=' + sampleAddr + '&id=msg-xxx（不传 id 则清空该邮箱内全部邮件）',
+          resp: '返回: { ok, deletedId, remaining, messages }',
+          curlTpl: `curl -X DELETE "${base}/api/mail/messages?address=${encodeURIComponent(sampleAddr)}&id=msg-xxx" \\\n  -H "Authorization: Bearer __TOKEN__"`
+        },
+        {
+          id: 'del-addr',
+          method: 'DELETE',
+          path: '/api/mail/address',
+          title: '5. 删除邮箱',
+          desc: 'Query: ?address=' + sampleAddr + '（彻底销毁该邮箱地址及其收件箱内所有邮件）',
+          resp: '返回: { ok, deletedAddress, remainingAddresses, addresses }',
+          curlTpl: `curl -X DELETE "${base}/api/mail/address?address=${encodeURIComponent(sampleAddr)}" \\\n  -H "Authorization: Bearer __TOKEN__"`
+        }
+      ]
+    };
+  }
+
+  function renderCFMailDocsSettings() {
+    const info = buildMailApiEndpointsMeta();
+    const hasToken = Boolean(String(state.config?.cf?.workerToken || '').trim());
+
+    ui.subview.innerHTML = `
+      ${settingsPageHead(L('临时邮箱 API 接口文档', 'Temp Mail API Docs'))}
+      <div class="subview-body">
+        <div class="version-status-hero" style="margin-bottom:11px">
+          <div style="font-size:12px;font-weight:700;color:var(--ink)">已暴露在线交互式文档与 OpenAPI 3.0 规范</div>
+          <div style="font-size:11px;color:var(--ink-2);line-height:1.5">
+            鉴权支持 <code>Authorization: Bearer &lt;TOKEN&gt;</code>、<code>X-API-Key</code> 或 URL 参数 <code>?token=&lt;TOKEN&gt;</code>。浏览器打开在线文档可直接填入密钥在线调试全部接口。
+          </div>
+          <div style="display:flex;gap:7px;flex-wrap:wrap">
+            <button type="button" class="btn-primary accent" data-action="version-open-code" data-url="${escapeAttr(info.docsUrl)}">${icon('external', 12)} 浏览器打开完整在线文档 (/docs)</button>
+            <button type="button" class="btn-secondary" data-action="version-copy-url" data-url="${escapeAttr(info.docsUrl)}">${icon('copy', 11)} 复制文档地址</button>
+            <button type="button" class="btn-secondary" data-action="version-open-code" data-url="${escapeAttr(info.openApiUrl)}">OpenAPI JSON</button>
+          </div>
+        </div>
+
+        <div class="settings-subhead">核心接口速查（共 5 个）</div>
+        ${info.endpoints.map((ep) => `
+          <div class="api-doc-card">
+            <div class="api-doc-head">
+              <span class="api-method-badge ${ep.method}" data-i18n-skip>${ep.method}</span>
+              <span class="api-path-code" data-i18n-skip>${escapeHTML(ep.path)}</span>
+              <span style="font-size:11.5px;font-weight:650;color:var(--ink);margin-left:auto">${escapeHTML(ep.title)}</span>
+            </div>
+            <div class="api-doc-desc" data-i18n-skip>${escapeHTML(ep.desc)}</div>
+            <div class="api-doc-desc" style="color:var(--ink-3)" data-i18n-skip>${escapeHTML(ep.resp)}</div>
+            <pre class="api-code-pre" data-i18n-skip>${escapeHTML(ep.curlTpl.replace(/__TOKEN__/g, '<AUTH_TOKEN>'))}</pre>
+            <div style="display:flex;justify-content:flex-end;gap:6px">
+              <button type="button" class="r2-mini-btn" data-action="copy-mail-api-curl" data-ep="${escapeAttr(ep.id)}" data-with-token="0">${icon('copy', 10)} 复制示例 cURL</button>
+              ${hasToken ? `<button type="button" class="r2-mini-btn primary" data-action="copy-mail-api-curl" data-ep="${escapeAttr(ep.id)}" data-with-token="1">${icon('bolt', 10)} 复制带密钥 cURL</button>` : ''}
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    `;
+  }
+
+  function renderCFMailDetailSettings() {
+    const msgs = state.cfRuntime.mailMessages || [];
+    const msg = msgs.find((m) => m.id === state.cfRuntime.mailDetailId) || msgs[0] || null;
+    if (!msg) {
+      renderCFMailInboxSettings();
+      return;
+    }
+    const isHtml = hasEmailHtml(msg);
+    const viewMode = isHtml && state.cfRuntime.mailDetailView !== 'text' ? 'html' : 'text';
+    const timeStr = new Date(msg.receivedAt || Date.now()).toLocaleString('zh-CN', { hour12: false });
+    const renderedHtml = viewMode === 'html' ? sanitizeAndTranspileEmailHtml(msg.html || msg.text || '') : '';
+    const plainBody = getDecodedEmailPlainText(msg);
+
+    ui.subview.innerHTML = `
+      ${settingsPageHead(L('邮件详情', 'Email Detail'))}
+      <div class="subview-body">
+        <div class="mail-detail-meta">
+          <div class="mail-detail-title" data-i18n-skip>${escapeHTML(msg.subject || '(无主题)')}</div>
+          <div class="mail-detail-kv"><b>${L('发件人', 'From')}：</b><span data-i18n-skip>${escapeHTML(msg.from || '未知')}</span></div>
+          <div class="mail-detail-kv"><b>${L('收件箱', 'To')}：</b><span data-i18n-skip>${escapeHTML(msg.to || state.cfRuntime.mailInboxAddress || '')}</span></div>
+          <div class="mail-detail-kv"><b>${L('时间', 'Date')}：</b><span data-i18n-skip>${escapeHTML(timeStr)}</span></div>
+          ${msg.code ? `
+            <div class="mail-otp-banner" style="margin-top:4px;margin-bottom:0">
+              <span>提取验证码：</span>
+              <span class="mail-otp-code" data-i18n-skip>${escapeHTML(msg.code)}</span>
+              <div class="flex-spacer"></div>
+              <button type="button" class="bar-chip primary" data-action="cf-mail-copy-code" data-code="${escapeAttr(msg.code)}">${icon('copy', 11)} 复制验证码</button>
+            </div>
+          ` : ''}
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
+            ${msg.verifyUrl ? `<button type="button" class="bar-chip primary" data-action="open-record-url" data-url="${escapeAttr(msg.verifyUrl)}">${icon('external', 11)} 打开激活/验证链接</button>` : ''}
+            <button type="button" class="bar-chip" data-action="cf-mail-save-notion" data-id="${escapeAttr(msg.id)}">${icon('database', 11)} 转存到 Notion</button>
+            <div class="flex-spacer"></div>
+            <button type="button" class="bar-chip" data-action="cf-mail-delete-msg" data-id="${escapeAttr(msg.id)}">${icon('trash', 11)} 删除此邮件</button>
+          </div>
+        </div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;margin:6px 2px 8px">
+          <span class="settings-subhead" style="margin:0">${isHtml ? L('邮件内容（HTML 已安全转译）', 'Content (Transpiled HTML)') : L('邮件正文', 'Message body')}</span>
+          ${isHtml ? `
+            <div class="segmented" role="group">
+              <button type="button" data-action="cf-mail-detail-mode" data-mode="html" class="${viewMode === 'html' ? 'active' : ''}">${L('富文本视图', 'Rich HTML')}</button>
+              <button type="button" data-action="cf-mail-detail-mode" data-mode="text" class="${viewMode === 'text' ? 'active' : ''}">${L('纯文本', 'Plain text')}</button>
+            </div>
+          ` : ''}
+        </div>
+
+        ${viewMode === 'html' && renderedHtml
+          ? `<div class="mail-html-paper" data-i18n-skip>${renderedHtml}</div>`
+          : `<div class="mail-plain-body" data-i18n-skip>${escapeHTML(plainBody || '(邮件正文为空)')}</div>`
+        }
+      </div>
+    `;
+  }
+
+  function renderVersionManagerSettings() {
+    const v = state.versionInfo || {};
+    const origin = resolveUpdateOrigin();
+    const codeUrl = v.codeUrl || `${origin}/code`;
+    const rawUrl = v.rawUrl || `${origin}/script/raw.txt`;
+    const installUrl = v.installUrl || `${origin}/notion-quick-capture.user.js`;
+    const remoteVer = v.remoteVersion || '';
+    const hasUpdate = Boolean(v.hasUpdate && remoteVer);
+    const updatedStr = v.updatedAt ? new Date(v.updatedAt).toLocaleString('zh-CN', { hour12: false }) : '';
+    const sizeStr = v.size ? `${(v.size / 1024).toFixed(1)} KB` : '';
+
+    ui.subview.innerHTML = `
+      ${settingsPageHead(L('版本管理与在线更新', 'Version & Cloud Update'))}
+      <div class="subview-body">
+        <div class="version-status-hero">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <div>
+              <div style="font-size:11px;color:var(--ink-3)">当前已安装版本</div>
+              <div style="font-size:18px;font-weight:750;color:var(--ink);display:flex;align-items:center;gap:8px;margin-top:2px">
+                <span data-i18n-skip>v${escapeHTML(APP.version)}</span>
+                ${hasUpdate
+                  ? `<span class="version-update-badge">发现新版本 v${escapeHTML(remoteVer)}</span>`
+                  : (remoteVer ? `<span class="row-badge on">已是最新版本</span>` : '')}
+              </div>
+            </div>
+            <button type="button" class="btn-secondary" data-action="version-check-now" ${v.checking ? 'disabled' : ''}>
+              ${v.checking ? '<span class="spinner"></span> 检查中…' : `${icon('refresh', 12)} 检查更新`}
+            </button>
+          </div>
+          <div style="font-size:11.5px;color:var(--ink-2)">
+            ${remoteVer
+              ? `Cloudflare 云端最新版本：<b>v${escapeHTML(remoteVer)}</b>${updatedStr ? ` · 发布于 ${escapeHTML(updatedStr)}` : ''}${sizeStr ? ` · ${escapeHTML(sizeStr)}` : ''}`
+              : (v.error ? `<span style="color:var(--red)">检查失败：${escapeHTML(v.error)}</span>` : '正在读取 Cloudflare 云端版本信息…')}
+          </div>
+          <div style="display:flex;gap:7px;flex-wrap:wrap;margin-top:2px">
+            <button type="button" class="btn-primary accent" data-action="version-install-update" data-url="${escapeAttr(installUrl)}">
+              ${icon('bolt', 13)} 一键触发 Tampermonkey 更新
+            </button>
+            <button type="button" class="btn-secondary" data-action="version-open-code" data-url="${escapeAttr(codeUrl)}">
+              ${icon('external', 12)} 浏览器直接查看新版代码
+            </button>
+            <button type="button" class="btn-secondary" data-action="version-copy-code">
+              ${icon('copy', 12)} 一键复制云端最新源码
+            </button>
+          </div>
+        </div>
+
+        ${v.changelog ? `
+          <div class="settings-subhead">最新版本更新说明 (v${escapeHTML(remoteVer || APP.version)})</div>
+          <div class="settings-card" style="margin-bottom:12px">
+            <div style="padding:12px 14px;font-size:12px;line-height:1.62;color:var(--ink-2);white-space:pre-wrap" data-i18n-skip>${escapeHTML(v.changelog)}</div>
           </div>
         ` : ''}
 
-        <div class="settings-subhead">${L(`收件箱 · ${msgs.length}`, `Inbox · ${msgs.length}`)}</div>
-        ${msgs.length ? msgs.map((m) => `
-          <div class="mail-card">
-            <div class="mail-card-head">
-              <div class="mail-subject" data-i18n-skip>${escapeHTML(m.subject || '(无主题)')}</div>
-              <span style="font-size:10px;color:var(--ink-3)">${escapeHTML(formatRelative(new Date(m.receivedAt || Date.now()).toISOString()))}</span>
+        <div class="settings-subhead">Cloudflare 云端代码直链（浏览器访问可直接查看）</div>
+        <div class="settings-card" style="margin-bottom:12px">
+          <div class="tool-card-body">
+            <div>
+              <div style="font-size:11px;font-weight:600;color:var(--ink-2);margin-bottom:4px">在线源码浏览与一键更新页</div>
+              <div class="version-url-row">
+                <span class="version-url-text" data-i18n-skip>${escapeHTML(codeUrl)}</span>
+                <button type="button" class="bar-chip" data-action="version-copy-url" data-url="${escapeAttr(codeUrl)}">${icon('copy', 10)} 复制</button>
+                <button type="button" class="bar-chip primary" data-action="version-open-code" data-url="${escapeAttr(codeUrl)}">${icon('external', 10)} 打开</button>
+              </div>
             </div>
-            <div class="mail-from" data-i18n-skip>${escapeHTML(m.from || '')}</div>
-            ${m.code ? `
-              <div class="mail-otp-banner">
-                <span>验证码：</span>
-                <span class="mail-otp-code" data-i18n-skip>${escapeHTML(m.code)}</span>
-                <div class="flex-spacer"></div>
-                <button class="bar-chip primary" data-action="cf-mail-copy-code" data-code="${escapeAttr(m.code)}">${icon('copy', 11)} 复制验证码</button>
+            <div>
+              <div style="font-size:11px;font-weight:600;color:var(--ink-2);margin-bottom:4px">纯文本源码直链 (Raw)</div>
+              <div class="version-url-row">
+                <span class="version-url-text" data-i18n-skip>${escapeHTML(rawUrl)}</span>
+                <button type="button" class="bar-chip" data-action="version-copy-url" data-url="${escapeAttr(rawUrl)}">${icon('copy', 10)} 复制</button>
+                <button type="button" class="bar-chip" data-action="version-open-code" data-url="${escapeAttr(rawUrl)}">${icon('external', 10)} 查看</button>
               </div>
-            ` : ''}
-            ${m.verifyUrl ? `
-              <div style="margin-bottom:6px">
-                <button class="bar-chip" data-action="open-record-url" data-url="${escapeAttr(m.verifyUrl)}">${icon('external', 11)} 打开激活/验证链接</button>
+            </div>
+            <div>
+              <div style="font-size:11px;font-weight:600;color:var(--ink-2);margin-bottom:4px">Tampermonkey 直装 / 自动更新地址 (.user.js)</div>
+              <div class="version-url-row">
+                <span class="version-url-text" data-i18n-skip>${escapeHTML(installUrl)}</span>
+                <button type="button" class="bar-chip" data-action="version-copy-url" data-url="${escapeAttr(installUrl)}">${icon('copy', 10)} 复制</button>
+                <button type="button" class="bar-chip" data-action="version-install-update" data-url="${escapeAttr(installUrl)}">${icon('bolt', 10)} 更新</button>
               </div>
-            ` : ''}
-            <div class="mail-body-preview" data-i18n-skip>${escapeHTML(truncate(m.text || '', 420))}</div>
-            <div style="margin-top:7px;display:flex;justify-content:flex-end">
-              <button class="bar-chip" data-action="cf-mail-save-notion" data-id="${escapeAttr(m.id)}">${icon('database', 11)} 转存到 Notion</button>
             </div>
           </div>
-        `).join('') : `<div class="settings-card"><div class="settings-row"><div class="row-sub">${addr ? L('暂未收到邮件，发送验证邮件后将自动显示在这里。', 'No emails yet. Send a verification email to see it here.') : L('点击上方「生成随机邮箱」开始接码。', 'Click Generate above to create a temp address.')}</div></div></div>`}
+        </div>
+
+        ${Array.isArray(v.history) && v.history.length > 1 ? `
+          <div class="settings-subhead">云端历史版本记录</div>
+          <div class="settings-card">
+            ${v.history.map((h) => `
+              <div class="settings-row">
+                <div class="row-main">
+                  <div class="row-title" data-i18n-skip>v${escapeHTML(h.version || '')}</div>
+                  <div class="row-sub" data-i18n-skip>${escapeHTML(h.changelog ? truncate(h.changelog, 60) : '常规优化与问题修复')}</div>
+                </div>
+                <span style="font-size:10.5px;color:var(--ink-3)">${h.updatedAt ? escapeHTML(new Date(h.updatedAt).toLocaleDateString('zh-CN')) : ''}</span>
+              </div>
+            `).join('')}
+          </div>
+        ` : ''}
       </div>
     `;
   }
@@ -856,6 +2189,24 @@
             </div>
           </div>
         </div>
+
+        <div class="settings-subhead">${L(`待执行定时推送 · ${(state.cfRuntime.reminders || []).length}`, `Pending Scheduled Pushes · ${(state.cfRuntime.reminders || []).length}`)}</div>
+        <div class="settings-card">
+          ${(state.cfRuntime.reminders || []).length ? (state.cfRuntime.reminders || []).map((rem) => {
+            const dueStr = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(rem.dueAt));
+            const chLabel = Array.isArray(rem.targetChannels) && rem.targetChannels.length ? rem.targetChannels.join('+') : '已启用渠道';
+            return `
+              <div class="settings-row">
+                <span class="row-icon">${icon('clock', 14)}</span>
+                <div class="row-main">
+                  <div class="row-title" data-i18n-skip>${escapeHTML(rem.note || rem.title || '定时推送')}</div>
+                  <div class="row-sub" data-i18n-skip>${escapeHTML(dueStr)} · 推至 ${escapeHTML(chLabel)}${rem.body ? ` · ${escapeHTML(truncate(rem.body, 28))}` : ''}</div>
+                </div>
+                <button class="row-action" data-action="cancel-cf-reminder" data-id="${escapeAttr(rem.id)}">取消</button>
+              </div>
+            `;
+          }).join('') : `<div class="settings-row"><div class="row-sub">暂无待推送任务。在网页选中任意文字后点击「定时推送」即可添加。</div></div>`}
+        </div>
       </div>
     `;
   }
@@ -912,6 +2263,299 @@
               <button class="btn-primary accent" data-action="cf-sync-push" ${state.cfRuntime.syncBusy ? 'disabled' : ''}>${icon('upload', 12)} 加密上传本机配置</button>
             </div>
           </div>
+        </div>
+      </div>
+    `;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Main Panel "工具" (Tools) Workbench Tab
+  // ---------------------------------------------------------------------------
+
+  async function uploadDirectToolImageToR2(file) {
+    if (!file) return;
+    if (!cfWorkerReady()) {
+      toast(L('请先在上方填写并保存 Cloudflare Worker 地址与密钥', 'Save CF Worker URL & token above first'), { type: 'error' });
+      return;
+    }
+    const loadingToast = toast(L('正在上传图片到 CF R2…', 'Uploading image to CF R2…'), { timeout: 20000 });
+    try {
+      const uploaded = await uploadFileToCFR2(file);
+      state.cfRuntime.lastR2Url = uploaded.url;
+      state.cfRuntime.lastR2Markdown = uploaded.markdown;
+      await copyText(uploaded.markdown);
+      if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+      removeToast(loadingToast);
+      toast(L('已上传 R2 图床并复制 Markdown 外链！', 'Uploaded to R2 & copied Markdown!'), {
+        type: 'success',
+        actionLabel: L('查看原图', 'Open'),
+        onAction: () => openExternal(uploaded.url)
+      });
+    } catch (err) {
+      removeToast(loadingToast);
+      toast(err.message || L('上传 R2 失败', 'R2 upload failed'), { type: 'error' });
+    }
+  }
+
+  function renderCFR2GallerySettings() {
+    const cf = state.config.cf || CF_DEFAULTS;
+    const layout = ['grid-2', 'grid-3', 'list'].includes(cf.r2Layout) ? cf.r2Layout : 'grid-2';
+    const sortBy = cf.r2SortBy || 'time-desc';
+    const allItems = state.cfRuntime.r2Items || [];
+    const items = getSortedFilteredR2Items();
+    const totalBytes = allItems.reduce((sum, it) => sum + (Number(it.size) || 0), 0);
+
+    ui.subview.innerHTML = `
+      ${settingsPageHead(L('CF R2 图床管理', 'CF R2 Image Host'))}
+      <div class="subview-body">
+        <div class="r2-toolbar">
+          <div class="r2-toolbar-row">
+            <input class="r2-search-input blocklist-input" type="search" style="flex:1;min-width:120px;height:31px" placeholder="${L('搜索图片名称…', 'Search image name…')}" value="${escapeAttr(state.cfRuntime.r2Search || '')}" />
+            <input type="file" class="r2-gallery-file-input" accept="image/*" multiple hidden />
+            <button type="button" class="tool-btn primary" style="height:31px" data-action="r2-pick-upload">${icon('upload', 12)} ${L('上传图片', 'Upload')}</button>
+            <button type="button" class="tool-btn" style="height:31px;padding:0 9px" data-action="r2-refresh-list" ${state.cfRuntime.r2Busy ? 'disabled' : ''} title="${L('刷新图床列表', 'Refresh')}">${icon('refresh', 12)}</button>
+          </div>
+          <div class="r2-toolbar-row" style="justify-content:space-between">
+            <div class="segmented" role="group" aria-label="${L('排列布局', 'Layout')}">
+              <button type="button" data-action="r2-set-layout" data-layout="grid-2" class="${layout === 'grid-2' ? 'active' : ''}">${L('大图', 'Cards')}</button>
+              <button type="button" data-action="r2-set-layout" data-layout="grid-3" class="${layout === 'grid-3' ? 'active' : ''}">${L('宫格', 'Grid')}</button>
+              <button type="button" data-action="r2-set-layout" data-layout="list" class="${layout === 'list' ? 'active' : ''}">${L('列表', 'List')}</button>
+            </div>
+            <select class="r2-sort-select" aria-label="${L('排序方式', 'Sort by')}">
+              <option value="time-desc" ${sortBy === 'time-desc' ? 'selected' : ''}>${L('按时间：最新上传', 'Newest first')}</option>
+              <option value="time-asc" ${sortBy === 'time-asc' ? 'selected' : ''}>${L('按时间：最早上传', 'Oldest first')}</option>
+              <option value="name-asc" ${sortBy === 'name-asc' ? 'selected' : ''}>${L('按名称：A → Z', 'Name A → Z')}</option>
+              <option value="name-desc" ${sortBy === 'name-desc' ? 'selected' : ''}>${L('按名称：Z → A', 'Name Z → A')}</option>
+              <option value="size-desc" ${sortBy === 'size-desc' ? 'selected' : ''}>${L('按大小：从大到小', 'Largest first')}</option>
+              <option value="size-asc" ${sortBy === 'size-asc' ? 'selected' : ''}>${L('按大小：从小到大', 'Smallest first')}</option>
+            </select>
+          </div>
+          <div style="font-size:10.5px;color:var(--ink-3);display:flex;justify-content:space-between;padding:0 2px">
+            <span>${L(`共 ${allItems.length} 张图片${state.cfRuntime.r2Search ? `（筛选出 ${items.length} 张）` : ''} · 总计 ${formatFileSize(totalBytes)}`, `${allItems.length} images · ${formatFileSize(totalBytes)}`)}</span>
+            <span>${L('点击缩略图可放大预览', 'Click image to zoom')}</span>
+          </div>
+        </div>
+
+        ${state.cfRuntime.r2Busy && !items.length ? `
+          <div class="settings-card"><div class="settings-row"><div class="row-sub"><span class="spinner"></span> ${L('正在加载 R2 图床图片列表…', 'Loading R2 images…')}</div></div></div>
+        ` : items.length ? `
+          <div class="r2-gallery layout-${layout}">
+            ${items.map((it) => {
+              const dateLabel = it.uploadedAt ? new Date(it.uploadedAt).toLocaleDateString('zh-CN') : '';
+              const sizeLabel = it.size ? formatFileSize(it.size) : '';
+              if (layout === 'grid-3') {
+                return `
+                  <div class="r2-item-card">
+                    <button type="button" class="r2-thumb-btn" data-action="r2-preview-img" data-key="${escapeAttr(it.key)}" title="${escapeAttr(it.name)}">
+                      <img class="r2-thumb-img" src="${escapeAttr(it.url)}" alt="${escapeAttr(it.name)}" loading="lazy" />
+                    </button>
+                    <div class="r2-item-body" style="padding:6px 6px 7px">
+                      <div class="r2-item-name" style="font-size:10.5px" data-i18n-skip title="${escapeAttr(it.name)}">${escapeHTML(it.name)}</div>
+                      <div class="r2-item-actions" style="justify-content:space-between">
+                        <button type="button" class="r2-mini-btn primary" data-action="r2-copy-md" data-key="${escapeAttr(it.key)}" title="复制 Markdown">MD</button>
+                        <button type="button" class="r2-mini-btn" data-action="r2-copy-url" data-key="${escapeAttr(it.key)}" title="复制直链">链</button>
+                        <button type="button" class="r2-mini-btn" data-action="r2-edit-name" data-key="${escapeAttr(it.key)}" title="编辑名称">${icon('edit', 10)}</button>
+                        <button type="button" class="r2-mini-btn danger" data-action="r2-delete-item" data-key="${escapeAttr(it.key)}" title="删除">${icon('trash', 10)}</button>
+                      </div>
+                    </div>
+                  </div>
+                `;
+              }
+              return `
+                <div class="r2-item-card">
+                  <button type="button" class="r2-thumb-btn" data-action="r2-preview-img" data-key="${escapeAttr(it.key)}" title="${L('点击放大预览', 'Click to zoom')}">
+                    <img class="r2-thumb-img" src="${escapeAttr(it.url)}" alt="${escapeAttr(it.name)}" loading="lazy" />
+                  </button>
+                  <div class="r2-item-body">
+                    <div class="r2-item-name" data-i18n-skip title="${escapeAttr(it.name)}">${escapeHTML(it.name)}</div>
+                    <div class="r2-item-meta" data-i18n-skip>
+                      <span>${escapeHTML(sizeLabel)}</span>
+                      <span>${escapeHTML(dateLabel)}</span>
+                    </div>
+                    <div class="r2-item-actions">
+                      <button type="button" class="r2-mini-btn primary" data-action="r2-copy-md" data-key="${escapeAttr(it.key)}">${icon('copy', 10)} MD</button>
+                      <button type="button" class="r2-mini-btn" data-action="r2-copy-url" data-key="${escapeAttr(it.key)}">${L('链接', 'URL')}</button>
+                      <button type="button" class="r2-mini-btn" data-action="r2-edit-name" data-key="${escapeAttr(it.key)}" title="${L('编辑名称', 'Rename')}">${icon('edit', 10)}${layout === 'list' ? ` ${L('改名', 'Rename')}` : ''}</button>
+                      <button type="button" class="r2-mini-btn danger" data-action="r2-delete-item" data-key="${escapeAttr(it.key)}" title="${L('删除图片', 'Delete')}">${icon('trash', 10)}</button>
+                    </div>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        ` : `
+          <div class="settings-card">
+            <div class="settings-row">
+              <div class="row-sub">${state.cfRuntime.r2Search ? L('没有匹配搜索词的图片。', 'No images match your search.') : L('图床里还没有图片。点击右上角「上传图片」，或在网页大图悬停点击「存入图床」即可保存。', 'No images in R2 yet. Click Upload above or hover any webpage image and click Save to R2.')}</div>
+            </div>
+          </div>
+        `}
+      </div>
+    `;
+  }
+
+  function renderToolsPane() {
+    if (!ui.toolsPane) return;
+    const cf = state.config.cf || CF_DEFAULTS;
+    const ready = cfWorkerReady();
+    if (ready && !state.cfRuntime.r2Loaded && !state.cfRuntime.r2Busy) {
+      loadR2GalleryItems({ silent: true });
+    }
+    if (ready && !state.cfRuntime.mailAddrsLoaded && !state.cfRuntime.mailBusy) {
+      syncTempMailAddresses({ silent: true });
+    }
+    const addr = cf.mailActiveAddress || '';
+    const latestMail = (state.cfRuntime.mailMessages || [])[0] || null;
+    const r2Count = (state.cfRuntime.r2Items || []).length;
+    const pageEntry = typeof currentPageStoreEntry === 'function' ? currentPageStoreEntry() : null;
+    const pageHighlights = Array.isArray(pageEntry?.highlights) ? pageEntry.highlights : [];
+    const bm = pageEntry?.bookmark || null;
+    const selText = String(state.selection?.text || '').trim();
+
+    ui.toolsPane.innerHTML = `
+      ${selText ? `
+        <div class="settings-card" style="margin-bottom:12px">
+          <div class="tool-card-body">
+            <div style="font-size:11px;font-weight:650;color:var(--accent-strong)">当前选中片段快捷操作</div>
+            <div style="font-size:11.5px;color:var(--ink-2)" data-i18n-skip>“${escapeHTML(truncate(selText, 68))}”</div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px">
+              <button type="button" class="tool-btn primary" data-action="schedule-selection-push">${icon('bell', 12)} 定时推送</button>
+              <button type="button" class="tool-btn" data-action="tools-forward-selection">${icon('bolt', 12)} 立即转发</button>
+              <button type="button" class="tool-btn" data-action="quick-highlight-selection">${icon('highlight', 12)} 原位高亮</button>
+              ${state.config.forwarders?.ankiEnabled ? `<button type="button" class="tool-btn" data-action="tools-anki-selection">${icon('bolt', 12)} 制卡进 Anki</button>` : ''}
+            </div>
+          </div>
+        </div>
+      ` : ''}
+
+      <div class="settings-subhead" style="margin-top:2px">Cloudflare 云端状态</div>
+      <div class="settings-card" style="margin-bottom:12px">
+        ${ready ? `
+          <div class="settings-row">
+            <span class="row-icon">${icon('cloud', 14)}</span>
+            <div class="row-main">
+              <div class="row-title" data-i18n-skip>${escapeHTML(hostnameOf(cf.workerUrl) || cf.workerUrl)}</div>
+              <div class="row-sub">云端已连接 · 免费 AI 已自动启用 · 全部设置自动云端保存</div>
+            </div>
+            <button class="row-action" data-action="open-cf-page" data-page="cf-core">管理 ${icon('chevronRight', 11)}</button>
+          </div>
+        ` : `
+          <div class="tool-card-body">
+            <div style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:620;color:var(--ink)">
+              ${icon('cloud', 14)}
+              <span>快速连接你的 Cloudflare Worker</span>
+            </div>
+            <div class="cf-preset-grid" style="margin-bottom:0">
+              <input class="tools-cf-url blocklist-input" type="url" spellcheck="false" placeholder="https://nqc.mcxlike.com" value="${escapeAttr(cf.workerUrl || '')}" />
+              <input class="tools-cf-token blocklist-input" type="password" spellcheck="false" placeholder="AUTH_TOKEN 密钥" value="${escapeAttr(cf.workerToken || '')}" />
+            </div>
+            <button class="btn-primary accent" style="width:100%;height:35px" data-action="tools-save-cf-quick">${icon('check', 13)} 保存并启用云端工具</button>
+          </div>
+        `}
+      </div>
+
+      <div class="settings-subhead">临时邮箱接码</div>
+      <div class="settings-card" style="margin-bottom:12px">
+        <div class="tool-card-body">
+          ${addr ? `
+            <div style="display:flex;align-items:center;gap:6px">
+              <span class="temp-mail-addr" data-i18n-skip>${escapeHTML(addr)}</span>
+              <button type="button" class="tool-btn" style="height:26px;padding:0 9px" data-action="cf-mail-copy-addr">${icon('copy', 11)} 复制</button>
+              <button type="button" class="tool-btn" style="height:26px;padding:0 9px" data-action="cf-mail-fill">${icon('bolt', 11)} 填入网页</button>
+            </div>
+          ` : ''}
+          ${latestMail?.code ? `
+            <div class="mail-otp-banner" style="margin-bottom:0">
+              <span>最新验证码：</span>
+              <span class="mail-otp-code" data-i18n-skip>${escapeHTML(latestMail.code)}</span>
+              <div class="flex-spacer"></div>
+              <button type="button" class="tool-btn primary" style="height:25px;padding:0 9px" data-action="cf-mail-copy-code" data-code="${escapeAttr(latestMail.code)}">复制</button>
+            </div>
+          ` : ''}
+          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
+            <button type="button" class="tool-btn primary" data-action="cf-mail-generate">${icon('plus', 12)} 随机生成邮箱</button>
+            ${addr ? `<button type="button" class="tool-btn" data-action="cf-mail-open-inbox" data-address="${escapeAttr(addr)}">${icon('mail', 12)} 当前收件箱</button>` : ''}
+            <button type="button" class="tool-btn" data-action="open-cf-page" data-page="cf-mail">管理邮箱 (${getSavedMailAddresses().length})</button>
+            <button type="button" class="tool-btn" data-action="open-cf-page" data-page="cf-mail-docs" data-from="tools">${icon('page', 12)} 接口文档</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-subhead">R2 永久图床管理</div>
+      <div class="settings-card" style="margin-bottom:12px">
+        <div class="tool-card-body">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <div style="font-size:11.5px;color:var(--ink-2)">独立存储在你的 Cloudflare R2 图床（与 Notion 记录分开管理，支持本页直接 ⌘/Ctrl+V 粘贴上传）</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
+            <button type="button" class="tool-btn primary" data-action="open-cf-page" data-page="cf-r2-gallery">${icon('image', 12)} 图床管理${state.cfRuntime.r2Loaded ? ` (${r2Count})` : ''}</button>
+            <input type="file" class="tools-r2-file-input" accept="image/*" multiple hidden />
+            <button type="button" class="tool-btn" data-action="tools-pick-r2-file">${icon('upload', 12)} 上传图片并复制 MD</button>
+          </div>
+          ${state.cfRuntime.lastR2Markdown ? `
+            <div class="share-result-box" style="margin-top:2px">
+              <span class="share-result-url" data-i18n-skip>${escapeHTML(state.cfRuntime.lastR2Markdown)}</span>
+              <button type="button" class="tool-btn" style="height:24px;padding:0 8px;font-size:10.5px" data-action="copy-last-r2-md">${icon('copy', 10)} 复制</button>
+            </div>
+          ` : ''}
+        </div>
+      </div>
+
+      <div class="settings-subhead">阅读增强 · 提醒日报 · 多端联动</div>
+      <div class="settings-card">
+        <div class="settings-row">
+          <span class="row-icon">${icon('bookmark', 14)}</span>
+          <div class="row-main">
+            <div class="row-title">本页阅读进度与高亮</div>
+            <div class="row-sub">${bm ? `已存进度 ${Math.round((bm.ratio || 0) * 100)}%` : '尚未记录进度'} · 本页高亮 ${pageHighlights.length} 处</div>
+          </div>
+          ${pageHighlights.length ? `<button class="row-action" data-action="clear-page-highlights">清高亮</button>` : ''}
+          ${bm ? `<button class="row-action" data-action="jump-reading-bookmark">续读</button>` : ''}
+          <button class="row-action" data-action="save-reading-bookmark">记进度</button>
+        </div>
+        ${isLinuxDoTopicPage() ? `
+          <div class="settings-row">
+            <span class="row-icon">${icon('inbox', 14)}</span>
+            <div class="row-main">
+              <div class="row-title">Linux.do 本帖一键归档</div>
+              <div class="row-sub">提取楼主正文、代码配图与高赞回复存入 Notion</div>
+            </div>
+            <button class="row-action" data-action="linuxdo-save-op">存主楼</button>
+            <button class="row-action" data-action="linuxdo-save-full">含高赞回复</button>
+          </div>
+        ` : ''}
+        <div class="settings-row">
+          <span class="row-icon">${icon('bell', 14)}</span>
+          <div class="row-main">
+            <div class="row-title">定时推送 & 每日知识日报</div>
+            <div class="row-sub">飞书 / 邮件 / 企业微信 · 日报当前${cf.digestEnabled ? '已开启' : '关闭'}</div>
+          </div>
+          <button class="row-action" data-action="schedule-selection-push">新建推送</button>
+          <button class="row-action" data-action="open-cf-page" data-page="cf-cron">渠道 ${icon('chevronRight', 11)}</button>
+        </div>
+        <div class="settings-row">
+          <span class="row-icon">${icon('bolt', 14)}</span>
+          <div class="row-main">
+            <div class="row-title">多端联动转发槽</div>
+            <div class="row-sub">Obsidian / Telegram / 飞书 / 企业微信 / Anki</div>
+          </div>
+          <button class="row-action" data-action="open-cf-page" data-page="forwarders">配置 ${icon('chevronRight', 11)}</button>
+        </div>
+        <div class="settings-row">
+          <span class="row-icon">${icon('lock', 14)}</span>
+          <div class="row-main">
+            <div class="row-title">CF KV 多设备加密云同步</div>
+            <div class="row-sub">AES-GCM 端到端加密备份与恢复配置</div>
+          </div>
+          <button class="row-action" data-action="open-cf-page" data-page="cf-sync">同步 ${icon('chevronRight', 11)}</button>
+        </div>
+        <div class="settings-row">
+          <span class="row-icon">${icon('sparkle', 14)}</span>
+          <div class="row-main">
+            <div class="row-title">Cloudflare 免费 AI 模型</div>
+            <div class="row-sub">${ready ? `已自动启用 · 当前 ${escapeHTML(shortCFModelLabel(cf.aiModel || '@cf/meta/llama-3.3-70b-instruct-fp8-fast'))}` : '连接 CF 后自动免配置启用免费翻译与问答大模型'}</div>
+          </div>
+          <button class="row-action" data-action="open-ai-settings" data-from="settings">${ready ? '切换模型' : '去配置'} ${icon('chevronRight', 11)}</button>
         </div>
       </div>
     `;

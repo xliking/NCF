@@ -32,7 +32,19 @@
           });
         }
       }, 450);
+      setTimeout(() => restorePageHighlights(), 1600);
+      setTimeout(() => restorePageHighlights(), 3400);
       startTempMailAutoPoll();
+      setTimeout(() => {
+        if (typeof cfWorkerReady === 'function' && cfWorkerReady() && typeof pullAndMergeAutoCloudSettings === 'function') {
+          pullAndMergeAutoCloudSettings({ silent: true });
+        }
+      }, 650);
+      setTimeout(() => {
+        if (typeof checkScriptVersion === 'function') {
+          checkScriptVersion({ silent: true });
+        }
+      }, 900);
       if (!state.config.databaseId && !state.config.welcomeDismissed) {
         setTimeout(() => {
           if (!state.setup.open && !state.panelOpen && document.visibilityState !== 'hidden') {
@@ -46,7 +58,7 @@
       window.__NQC_READY__ = true;
       document.documentElement.setAttribute('data-nqc-ready', '1');
     } catch (error) {
-      console.error('[Notion 速记] boot failed', error);
+      console.error('[NCF] boot failed', error);
     }
   }
 
@@ -97,6 +109,7 @@
       GM_registerMenuCommand(L('询问 AI', 'Ask AI'), () => menuAskSelection());
       GM_registerMenuCommand(L('记录当前阅读进度书签', 'Save reading bookmark'), () => saveReadingProgressBookmark());
       GM_registerMenuCommand(L('打开 CF 临时邮箱', 'Open CF Temp Mail'), () => openTempMailView());
+      GM_registerMenuCommand(L('版本管理 / 检查在线更新', 'Check for updates'), () => openVersionManager());
       if (isLinuxDoTopicPage()) {
         GM_registerMenuCommand('归档当前 Linux.do 帖子（主楼+精选回复）', () => archiveLinuxDoTopic('full'));
       }
@@ -130,6 +143,8 @@
       jumpToReadingBookmark,
       restorePageHighlights,
       archiveLinuxDoTopic,
+      pushAutoCloudSettingsNow,
+      pullAndMergeAutoCloudSettings,
       showMini(text, rect) {
         const safeRect = rect || {
           left: Math.max(24, window.innerWidth / 2 - 120),

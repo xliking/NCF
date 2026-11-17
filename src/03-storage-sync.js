@@ -94,12 +94,34 @@
       : [];
     const savedCf = saved?.cf && typeof saved.cf === 'object' ? saved.cf : {};
     const savedNotify = savedCf.notifyChannels && typeof savedCf.notifyChannels === 'object' ? savedCf.notifyChannels : {};
+    const seenAddrs = new Set();
+    const normMailAddrs = [];
+    const rawMailAddrs = Array.isArray(savedCf.mailAddresses) ? savedCf.mailAddresses : [];
+    for (const item of rawMailAddrs) {
+      const addr = String(typeof item === 'string' ? item : item?.address || '').trim().toLowerCase();
+      if (!addr || !addr.includes('@') || seenAddrs.has(addr)) continue;
+      seenAddrs.add(addr);
+      normMailAddrs.push({
+        address: addr,
+        createdAt: Number(item?.createdAt) || Date.now()
+      });
+    }
+    const activeAddr = String(savedCf.mailActiveAddress || '').trim().toLowerCase();
+    if (activeAddr && activeAddr.includes('@') && !seenAddrs.has(activeAddr)) {
+      normMailAddrs.unshift({ address: activeAddr, createdAt: Date.now() });
+    }
     config.cf = Object.assign({}, CF_DEFAULTS, savedCf, {
       digestEnabled: Boolean(savedCf.digestEnabled), // Explicit opt-in only
       r2Enabled: Boolean(savedCf.r2Enabled),
+      autoCloudSync: savedCf.autoCloudSync !== false,
+      r2Layout: ['grid-2', 'grid-3', 'list'].includes(savedCf.r2Layout) ? savedCf.r2Layout : 'grid-2',
+      r2SortBy: ['time-desc', 'time-asc', 'name-asc', 'name-desc', 'size-desc', 'size-asc'].includes(savedCf.r2SortBy) ? savedCf.r2SortBy : 'time-desc',
       mailAutoPoll: savedCf.mailAutoPoll !== false,
+      mailActiveAddress: activeAddr || (normMailAddrs[0]?.address || ''),
+      mailAddresses: normMailAddrs.slice(0, 100),
       notifyChannels: Object.assign({}, CF_NOTIFY_DEFAULTS, savedNotify)
     });
+    config.configUpdatedAt = Number(saved?.configUpdatedAt) || 0;
     const savedFwd = saved?.forwarders && typeof saved.forwarders === 'object' ? saved.forwarders : {};
     config.forwarders = Object.assign({}, FORWARDER_DEFAULTS, savedFwd);
     config.memoryWakeup = saved?.memoryWakeup !== false;
@@ -116,14 +138,18 @@
 
   let suppressStorageSync = false;
 
-  function saveConfig(patch) {
+  function saveConfig(patch, options = {}) {
     // Merge against latest stored config first so concurrent edits in other
     // tabs (e.g. adding a template or blocklist entry) are never overwritten.
     const latestStored = storage.get(APP.storageKey, null);
     const base = latestStored && typeof latestStored === 'object'
       ? normalizeConfigObject(latestStored)
       : state.config;
-    state.config = normalizeConfigObject(Object.assign({}, base, state.config, patch || {}));
+    const stampedPatch = Object.assign({}, patch || {});
+    if (!options.fromCloudSync) {
+      stampedPatch.configUpdatedAt = Date.now();
+    }
+    state.config = normalizeConfigObject(Object.assign({}, base, state.config, stampedPatch));
     suppressStorageSync = true;
     try {
       storage.set(APP.storageKey, state.config);
@@ -132,6 +158,9 @@
     }
     applyTheme();
     updateConnectionUi();
+    if (!options.fromCloudSync && typeof scheduleAutoCloudSettingsPush === 'function') {
+      scheduleAutoCloudSettingsPush();
+    }
   }
 
   function loadCache() {
@@ -160,7 +189,7 @@
     state.pageStore = pageStore && typeof pageStore === 'object' ? pageStore : {};
   }
 
-  function persistPageStore() {
+  function persistPageStore(options = {}) {
     const latest = storage.get(APP.highlightsKey, {});
     const merged = Object.assign({}, latest && typeof latest === 'object' ? latest : {}, state.pageStore || {});
     // Keep at most 180 recent page entries to prevent storage bloat
@@ -174,6 +203,9 @@
       storage.set(APP.highlightsKey, state.pageStore);
     } finally {
       suppressStorageSync = false;
+    }
+    if (!options.fromCloudSync && typeof scheduleAutoCloudSettingsPush === 'function') {
+      scheduleAutoCloudSettingsPush();
     }
   }
 
@@ -205,7 +237,7 @@
     updateConnectionUi();
   }
 
-  function persistMeta() {
+  function persistMeta(options = {}) {
     const latest = storage.get(APP.metaKey, {});
     const base = latest && typeof latest === 'object' ? latest : {};
     const merged = Object.assign({}, base);
@@ -221,6 +253,9 @@
       storage.set(APP.metaKey, state.meta);
     } finally {
       suppressStorageSync = false;
+    }
+    if (!options.fromCloudSync && typeof scheduleAutoCloudSettingsPush === 'function') {
+      scheduleAutoCloudSettingsPush();
     }
   }
 

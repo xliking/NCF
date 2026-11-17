@@ -130,28 +130,18 @@
     if (type.input && !content && !hasFile) throw new Error(L('内容不能为空', 'Content cannot be empty'));
 
     let fileUploadId = '';
-    let r2ImageUrl = '';
-    const useR2 = hasFile && state.config.cf?.r2Enabled && typeof cfWorkerReady === 'function' && cfWorkerReady();
     if (hasFile) {
-      if (useR2) {
-        const uploaded = await uploadFileToCFR2(options.file);
-        r2ImageUrl = uploaded.url;
-      } else {
-        fileUploadId = await uploadFileToNotion(options.file);
-      }
+      // Strictly upload directly to Notion (keep Notion notes & CF R2 image host completely separate)
+      fileUploadId = await uploadFileToNotion(options.file);
     }
-    const contentForRecord = r2ImageUrl
-      ? (content ? `${r2ImageUrl}\n${content}` : r2ImageUrl)
-      : (content || (hasFile ? options.file.name : ''));
+    const contentForRecord = content || (hasFile ? options.file.name : '');
     const tags = Array.isArray(options.tags) ? options.tags : parseTags(options.tags || '');
     const favorite = Boolean(options.favorite);
 
     const blocks = Array.isArray(options.prebuiltBlocks) && options.prebuiltBlocks.length
       ? options.prebuiltBlocks
       : hasFile
-        ? (r2ImageUrl
-            ? [buildBlock('image', contentForRecord)]
-            : [buildBlock('image', content, { fileUploadId, hasUploadedFileName: !content })])
+        ? [buildBlock('image', content, { fileUploadId, hasUploadedFileName: !content })]
         : buildBlocks(type.id, contentForRecord, {
             language: options.language || state.composer.language || 'plain text',
             checked: Boolean(options.checked)
@@ -183,7 +173,7 @@
 
     if (hasFile) {
       try {
-        const previewUrl = r2ImageUrl || URL.createObjectURL(options.file);
+        const previewUrl = URL.createObjectURL(options.file);
         state.mediaCache[page.id] = {
           urls: [previewUrl],
           expiresAt: Date.now() + 6 * 3600 * 1000
@@ -624,8 +614,8 @@
       <div class="setup-head">
         <div class="brand-mark">${icon('logo', 17)}</div>
         <div class="setup-brand">
-          <div class="setup-brand-name">Notion 速记</div>
-          <div class="setup-brand-sub">Quick Capture</div>
+          <div class="setup-brand-name">NCF</div>
+          <div class="setup-brand-sub">Notion × Cloudflare</div>
         </div>
         <div class="setup-steps">${setupStepDots()}</div>
         <button class="setup-close" data-action="close-setup" aria-label="关闭">${icon('close', 15)}</button>

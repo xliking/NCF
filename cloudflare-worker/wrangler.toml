@@ -2,9 +2,9 @@ name = "notion-quick-capture-worker"
 main = "worker.js"
 compatibility_date = "2025-02-01"
 
-# 1. Cron 定时器（每 5 分钟检查一次到期提醒胶囊与每日知识日报）
+# 1. Cron 定时器（每 1 分钟精准检查一次到期定时推送与每日知识日报）
 [triggers]
-crons = ["*/5 * * * *"]
+crons = ["* * * * *"]
 
 # 2. 绑定 Cloudflare 免费 Workers AI（用于每日知识日报总结与可选 AI 代理）
 [ai]
