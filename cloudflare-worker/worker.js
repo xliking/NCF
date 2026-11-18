@@ -847,6 +847,187 @@ function renderCodeViewerPageHTML(meta, code, origin) {
 }
 
 // ============================================================================
+// [#Onboarding] Beginner 2-Step Visual Setup & 1-Click Auto-Connect (`/setup`)
+// ============================================================================
+
+function renderSetupOnboardingHTML(origin, env) {
+  const base = escapeHTML(origin);
+  const kvOk = Boolean(env.KV);
+  const aiOk = Boolean(env.AI);
+  const r2Ok = Boolean(env.R2_BUCKET);
+  const mailDom = escapeHTML(env.MAIL_DOMAIN || '');
+
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>NCF · 新手一键安装与自动连接向导</title>
+  <style>
+    :root{color-scheme:light dark;--bg:#f6f3ee;--card:#fffdfa;--ink:#1f1d1a;--sub:#787166;--line:#e7e0d5;--accent:#dd6848;--green:#1f9d63;--code-bg:#191816;--code-ink:#f3efe8}
+    @media(prefers-color-scheme:dark){:root{--bg:#141311;--card:#1e1c19;--ink:#f3efe8;--sub:#9c9488;--line:#312d28;--code-bg:#11100e}}
+    *{box-sizing:border-box}
+    body{margin:0;padding:34px 18px 60px;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;line-height:1.62}
+    .wrap{max-width:740px;margin:0 auto;display:flex;flex-direction:column;gap:16px}
+    .hero,.step-card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:22px 24px;box-shadow:0 12px 34px -22px rgba(0,0,0,.14)}
+    .brand{display:flex;align-items:center;gap:11px;margin-bottom:10px}
+    .logo{padding:5px 10px;border-radius:10px;background:#1f1d1a;color:#fff;font-weight:900;font-size:14px;letter-spacing:.04em}
+    h1{margin:0;font-size:20px}
+    .sub{font-size:13.5px;color:var(--sub);margin:4px 0 0}
+    .caps{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+    .cap{font-size:12px;font-weight:600;padding:4px 10px;border-radius:99px;border:1px solid var(--line);background:var(--bg)}
+    .cap.ok{border-color:rgba(31,157,99,.35);background:rgba(31,157,99,.1);color:var(--green)}
+    .step-num{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:50%;background:var(--accent);color:#fff;font-size:12.5px;font-weight:800;margin-right:8px}
+    h2{margin:0 0 8px;font-size:16px;display:flex;align-items:center}
+    .desc{font-size:13px;color:var(--sub);margin-bottom:14px}
+    .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+    .inp{flex:1;min-width:210px;height:40px;padding:0 13px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font-size:13.5px}
+    .btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;height:40px;padding:0 18px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink);font-size:13.5px;font-weight:650;text-decoration:none;cursor:pointer}
+    .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+    .btn:hover{opacity:.92}
+    .detect{font-size:12.5px;padding:8px 12px;border-radius:10px;background:var(--bg);border:1px solid var(--line);margin-top:12px}
+    .detect.ready{border-color:rgba(31,157,99,.38);background:rgba(31,157,99,.09);color:var(--green);font-weight:600}
+    .code-box{margin-top:12px;padding:12px 14px;border-radius:11px;background:var(--code-bg);color:var(--code-ink);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;word-break:break-all;display:none}
+    .status-msg{font-size:13px;margin-top:10px;font-weight:600}
+    .links{display:flex;gap:14px;flex-wrap:wrap;justify-content:center;font-size:12.5px;color:var(--sub);margin-top:6px}
+    .links a{color:var(--accent);text-decoration:none;font-weight:600}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <section class="hero">
+      <div class="brand">
+        <span class="logo">NCF</span>
+        <div>
+          <h1>恭喜！你的 NCF 云端服务已就绪</h1>
+          <div class="sub">服务端地址：<b>${base}</b></div>
+        </div>
+      </div>
+      <div class="caps">
+        <span class="cap ${kvOk ? 'ok' : ''}">${kvOk ? '✅ KV 云端同步与邮箱存储已绑定' : '⚠️ KV 未绑定'}</span>
+        <span class="cap ${aiOk ? 'ok' : ''}">${aiOk ? '✅ Workers AI 免费大模型已绑定' : '⚪ Workers AI 未绑定'}</span>
+        <span class="cap ${r2Ok ? 'ok' : ''}">${r2Ok ? '✅ R2 永久图床已绑定' : '⚪ R2 图床未开启（可选）'}</span>
+        ${mailDom ? `<span class="cap ok">✅ 临时邮箱域名 @${mailDom}</span>` : ''}
+      </div>
+    </section>
+
+    <section class="step-card">
+      <h2><span class="step-num">1</span>安装 Tampermonkey 与 NCF 脚本</h2>
+      <div class="desc">先确保浏览器已装好 <a href="https://www.tampermonkey.net/" target="_blank" rel="noopener" style="color:var(--accent)">Tampermonkey 篡改猴扩展</a>，然后点击下方按钮一键安装你专属托管的 NCF 脚本（安装完成后刷新一下本页面）：</div>
+      <div class="row">
+        <a class="btn primary" href="/ncf.user.js">⚡ 一键安装 NCF 油猴脚本</a>
+        <button class="btn" type="button" onclick="location.reload()">🔄 我已安装，刷新检测</button>
+      </div>
+      <div id="nqc-detect" class="detect">⏳ 正在检测当前页面是否已运行 NCF 油猴脚本…</div>
+    </section>
+
+    <section class="step-card">
+      <h2><span class="step-num">2</span>输入你设置的密码，一键自动连接</h2>
+      <div class="desc">输入你在部署时设置的 <code>AUTH_TOKEN</code> 密码，点击按钮即可<strong>自动将当前浏览器的 NCF 插件连接至本云端</strong>（免去手动去设置里复制粘贴地址与密钥），同时生成跨设备「一键连接口令」：</div>
+      <div class="row">
+        <input id="auth-inp" class="inp" type="password" placeholder="输入你设置的 AUTH_TOKEN 连接密码…" autocomplete="off" />
+        <button id="auto-btn" class="btn primary" type="button">🚀 验证并一键自动连接 NCF</button>
+      </div>
+      <div id="status-msg" class="status-msg"></div>
+      <div id="conn-code-wrap" class="code-box">
+        <div style="color:#b7b0a4;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center">
+          <span>📋 跨浏览器「一键连接口令」（换电脑时直接粘贴进 NCF 地址栏即可自动填好地址+密码）：</span>
+          <button id="copy-conn-btn" type="button" style="padding:3px 9px;border-radius:6px;border:1px solid rgba(255,255,255,.22);background:transparent;color:#fff;cursor:pointer;font-size:11.5px">复制口令</button>
+        </div>
+        <div id="conn-code-text"></div>
+      </div>
+    </section>
+
+    <div class="links">
+      <a href="/code">📄 在线查看脚本源码 (/code)</a>
+      <span>·</span>
+      <a href="/docs">📬 临时邮箱开放 API 文档 (/docs)</a>
+      <span>·</span>
+      <a href="https://github.com/xliking/Notion_Quick_Capture" target="_blank" rel="noopener">⭐ GitHub 仓库与文档</a>
+    </div>
+  </div>
+
+  <script>
+    (function(){
+      var detectEl = document.getElementById('nqc-detect');
+      function checkInstalled(){
+        if (document.documentElement.getAttribute('data-nqc-ready') === '1' || window.__NQC_READY__) {
+          detectEl.className = 'detect ready';
+          detectEl.textContent = '✅ 已检测到当前浏览器正在运行 NCF 脚本！现在直接在下方第 2 步输入密码点一键连接即可。';
+          return true;
+        }
+        return false;
+      }
+      if (!checkInstalled()) {
+        setTimeout(function(){
+          if (!checkInstalled()) {
+            detectEl.textContent = '💡 暂未检测到 NCF 脚本运行。请先点击上方按钮安装脚本，安装后点「我已安装，刷新检测」（或使用下方生成的连接口令手动粘贴）。';
+          }
+        }, 1200);
+      }
+
+      var inp = document.getElementById('auth-inp');
+      var btn = document.getElementById('auto-btn');
+      var msg = document.getElementById('status-msg');
+      var codeWrap = document.getElementById('conn-code-wrap');
+      var codeText = document.getElementById('conn-code-text');
+      var copyBtn = document.getElementById('copy-conn-btn');
+
+      btn.addEventListener('click', function(){
+        var token = (inp.value || '').trim();
+        if (!token) {
+          msg.style.color = '#cf4e40';
+          msg.textContent = '请先输入你设置的 AUTH_TOKEN 密码';
+          return;
+        }
+        btn.disabled = true;
+        msg.style.color = 'inherit';
+        msg.textContent = '正在验证云端密钥…';
+        fetch('/api/ping', { headers: { Authorization: 'Bearer ' + token } })
+          .then(function(r){ return r.json().then(function(j){ return { ok: r.ok && j.ok, j: j }; }); })
+          .then(function(res){
+            btn.disabled = false;
+            if (!res.ok) {
+              msg.style.color = '#cf4e40';
+              msg.textContent = '❌ 密码验证未通过：' + ((res.j && res.j.error) || '请确认输入的 AUTH_TOKEN 与部署时设置的一致');
+              return;
+            }
+            var connCode = 'ncf://connect?url=' + encodeURIComponent(location.origin) + '&token=' + encodeURIComponent(token);
+            codeText.textContent = connCode;
+            codeWrap.style.display = 'block';
+
+            if (checkInstalled()) {
+              window.dispatchEvent(new CustomEvent('ncf:auto-connect', {
+                detail: { workerUrl: location.origin, workerToken: token }
+              }));
+              msg.style.color = '#1f9d63';
+              msg.textContent = '🎉 验证通过！已自动唤醒并连接当前浏览器的 NCF 插件（免费 AI 与云端设置保存已全部开启）！';
+            } else {
+              navigator.clipboard.writeText(connCode).catch(function(){});
+              msg.style.color = '#1f9d63';
+              msg.textContent = '✅ 密码验证通过！已生成并复制下方「一键连接口令」，安装完脚本后粘贴进 NCF 地址栏即可一键连接！';
+            }
+          })
+          .catch(function(e){
+            btn.disabled = false;
+            msg.style.color = '#cf4e40';
+            msg.textContent = '请求失败：' + e.message;
+          });
+      });
+
+      copyBtn.addEventListener('click', function(){
+        navigator.clipboard.writeText(codeText.textContent || '').then(function(){
+          copyBtn.textContent = '✓ 已复制！';
+          setTimeout(function(){ copyBtn.textContent = '复制口令'; }, 2000);
+        });
+      });
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+// ============================================================================
 // [#4 Docs] Temp Mail REST API OpenAPI 3.0 Spec & Interactive Docs Page
 // ============================================================================
 
@@ -1493,7 +1674,12 @@ export default {
         });
       }
 
-      // Public Route 4: Temp Mail API Documentation (`/docs`, `/api/docs`, `/api/openapi.json`)
+      // Public Route 4: Beginner Visual Setup & 1-Click Auto-Connect (`/setup`)
+      if ((method === 'GET' || method === 'HEAD') && (path === '/setup' || path === '/guide' || path === '/init')) {
+        return htmlResponse(renderSetupOnboardingHTML(url.origin, env), 200, { 'Cache-Control': 'no-cache' });
+      }
+
+      // Public Route 5: Temp Mail API Documentation (`/docs`, `/api/docs`, `/api/openapi.json`)
       if ((method === 'GET' || method === 'HEAD') && (path === '/docs' || path === '/api/docs')) {
         return htmlResponse(renderTempMailApiDocsHTML(url.origin, env.MAIL_DOMAIN || 'mcxlike.com'), 200, { 'Cache-Control': 'no-cache' });
       }
@@ -1510,7 +1696,8 @@ export default {
         }
         return jsonResponse({
           ok: true,
-          service: 'notion-quick-capture-worker',
+          service: 'ncf-worker',
+          setupUrl: `${url.origin}/setup`,
           docsUrl: `${url.origin}/docs`,
           openapiUrl: `${url.origin}/api/openapi.json`,
           capabilities: {

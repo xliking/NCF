@@ -1990,8 +1990,13 @@
         break;
       }
       case 'save-cf-core': {
-        const workerUrl = String(ui.subview?.querySelector('.cf-worker-url')?.value || '').trim();
-        const workerToken = String(ui.subview?.querySelector('.cf-worker-token')?.value || '').trim();
+        let workerUrl = String(ui.subview?.querySelector('.cf-worker-url')?.value || '').trim();
+        let workerToken = String(ui.subview?.querySelector('.cf-worker-token')?.value || '').trim();
+        const parsedQuick = parseCFQuickConnectString(workerUrl) || parseCFQuickConnectString(workerToken);
+        if (parsedQuick) {
+          workerUrl = parsedQuick.workerUrl;
+          workerToken = parsedQuick.workerToken;
+        }
         const r2PublicBase = String(ui.subview?.querySelector('.cf-r2-base')?.value || '').trim();
         saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2PublicBase }) }, { fromCloudSync: true });
         renderComposer();
@@ -2472,10 +2477,15 @@
         break;
       }
       case 'tools-save-cf-quick': {
-        const workerUrl = String(ui.toolsPane?.querySelector('.tools-cf-url')?.value || '').trim();
-        const workerToken = String(ui.toolsPane?.querySelector('.tools-cf-token')?.value || '').trim();
+        let workerUrl = String(ui.toolsPane?.querySelector('.tools-cf-url')?.value || '').trim();
+        let workerToken = String(ui.toolsPane?.querySelector('.tools-cf-token')?.value || '').trim();
+        const parsedQuick = parseCFQuickConnectString(workerUrl) || parseCFQuickConnectString(workerToken);
+        if (parsedQuick) {
+          workerUrl = parsedQuick.workerUrl;
+          workerToken = parsedQuick.workerToken;
+        }
         if (!workerUrl || !workerToken) {
-          toast(L('请填写 Worker 地址与访问密钥', 'Enter Worker URL and AUTH_TOKEN'), { type: 'error' });
+          toast(L('请填写 Worker 地址与访问密钥（或直接粘贴 ncf:// 一键连接口令）', 'Enter Worker URL and AUTH_TOKEN'), { type: 'error' });
           break;
         }
         saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2Enabled: true }) }, { fromCloudSync: true });
@@ -2891,11 +2901,31 @@
       return;
     }
 
+    if (target.classList.contains('tools-cf-url') || target.classList.contains('tools-cf-token')) {
+      const parsed = parseCFQuickConnectString(target.value);
+      if (parsed) {
+        const urlEl = ui.toolsPane?.querySelector('.tools-cf-url');
+        const tokEl = ui.toolsPane?.querySelector('.tools-cf-token');
+        if (urlEl) urlEl.value = parsed.workerUrl;
+        if (tokEl) tokEl.value = parsed.workerToken;
+        toast(L('已识别一键连接口令，点击下方「保存并启用云端工具」即可连接！', 'Parsed quick-connect string! Click Save below.'), { type: 'success' });
+      }
+      return;
+    }
+
     if (state.view === 'settings' && state.settingsPage === 'cf-core' && /^cf-(worker|r2)-/.test(Array.from(target.classList).find((c) => c.startsWith('cf-')) || '')) {
-      const workerUrl = String(ui.subview?.querySelector('.cf-worker-url')?.value ?? state.config.cf?.workerUrl ?? '').trim();
-      const workerToken = String(ui.subview?.querySelector('.cf-worker-token')?.value ?? state.config.cf?.workerToken ?? '').trim();
+      const urlEl = ui.subview?.querySelector('.cf-worker-url');
+      const tokEl = ui.subview?.querySelector('.cf-worker-token');
+      const parsed = parseCFQuickConnectString(target.value);
+      if (parsed) {
+        if (urlEl) urlEl.value = parsed.workerUrl;
+        if (tokEl) tokEl.value = parsed.workerToken;
+        toast(L('已识别一键连接口令，点击「保存配置」即可连接！', 'Parsed quick-connect string! Click Save.'), { type: 'success' });
+      }
+      const workerUrl = String(urlEl?.value ?? state.config.cf?.workerUrl ?? '').trim();
+      const workerToken = String(tokEl?.value ?? state.config.cf?.workerToken ?? '').trim();
       const r2PublicBase = String(ui.subview?.querySelector('.cf-r2-base')?.value ?? state.config.cf?.r2PublicBase ?? '').trim();
-      saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2PublicBase }) });
+      saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2PublicBase }) }, { fromCloudSync: true });
       return;
     }
 

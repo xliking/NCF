@@ -12,7 +12,22 @@
 
 ---
 
-## 方式一：网页控制台 3 分钟零命令行部署（推荐）
+## 🌟 方式零：GitHub Actions 零命令行全自动部署（最适合新手小白！）
+
+无需本地装 Node.js / Wrangler，无需手动查 `Account ID`，无需自己去控制台建 KV 或 R2！[`../.github/workflows/deploy-cloudflare.yml`](../.github/workflows/deploy-cloudflare.yml) 配合 [`../tools/auto-deploy-cf.mjs`](../tools/auto-deploy-cf.mjs) 会自动完成一切：
+
+1. **Fork 本仓库** 到你的 GitHub 账号。
+2. 进入仓库 **Settings → Secrets and variables → Actions → New repository secret**，添加 **2 个密钥**：
+   - `CF_API_TOKEN`：前往 [Cloudflare API Tokens](https://dash.cloudflare.com/profile/api-tokens) → **Create Token** → 选择 **Edit Cloudflare Workers** 模板（建议在 Permissions 追加 `Account - Workers R2 Storage - Edit` 和 `Account - Workers AI - Read`；Account Resources 选 `All accounts`，Zone Resources 选 `All zones`）。
+   - `AUTH_TOKEN`：你自己随便起一串访问密码（如 `ncf_secret_123456`）。
+3. 进入仓库顶部的 **Actions** → 选择 **🚀 一键部署 NCF 到 Cloudflare（小白免配置）** → 点击 **Run workflow**。
+4. 部署完成后打开运行页面的 Summary 摘要，点击里面的 **`https://<你的Worker>/setup`** 向导链接：
+   - 一键安装专属于你的油猴脚本（自动指向你自己的更新源）
+   - 输入 `AUTH_TOKEN` 点击 **「🚀 验证并一键自动连接 NCF」**，插件会自动完成绑定！
+
+---
+
+## 方式一：网页控制台手动部署
 
 1. **创建 KV 与 R2**
    - 登录 Cloudflare 控制台 → **Storage & Databases → KV** → *Create a namespace*，名称填 `nqc-kv`。

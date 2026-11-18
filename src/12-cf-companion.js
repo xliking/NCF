@@ -13,6 +13,37 @@
     }
   }
 
+  function parseCFQuickConnectString(raw) {
+    const str = String(raw || '').trim();
+    if (!str) return null;
+    if (/^ncf:\/\/connect\b/i.test(str)) {
+      try {
+        const qIndex = str.indexOf('?');
+        const params = new URLSearchParams(qIndex >= 0 ? str.slice(qIndex + 1) : '');
+        const workerUrl = normalizeWorkerBase(params.get('url') || '');
+        const workerToken = String(params.get('token') || '').trim();
+        if (workerUrl && workerToken) return { workerUrl, workerToken };
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  function renderBeginnerActionsGuideHTML() {
+    return `
+      <details style="margin-top:8px;padding:9px 11px;border-radius:10px;border:1px dashed var(--line-strong);background:var(--card-2);font-size:11.5px;line-height:1.62;color:var(--ink-2)">
+        <summary style="cursor:pointer;font-weight:650;color:var(--accent-strong);user-select:none">🐣 我是新手小白：如何 3 分钟用 GitHub Actions 零命令行自动部署？</summary>
+        <ol style="margin:8px 0 4px 18px;padding:0;display:flex;flex-direction:column;gap:5px">
+          <li>打开仓库 <a href="${APP.repoUrl}" target="_blank" rel="noopener" style="color:var(--accent-strong);font-weight:600">GitHub 主页</a> 点击右上角 <b>Fork</b> 到你的账号。</li>
+          <li>在你 Fork 的仓库点 <b>Settings → Secrets and variables → Actions → New repository secret</b>，只填 2 个值：
+            <div style="margin-top:3px">• <code>CF_API_TOKEN</code>：打开 <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener" style="color:var(--accent-strong)">Cloudflare API Tokens</a> → <b>Create Token</b> → 选 <b>Edit Cloudflare Workers</b> 模板（推荐顺手加上 R2 Storage: Edit 与 Workers AI: Read）生成复制（<b>无需手动找 Account ID 或建 KV/R2！</b>）</div>
+            <div>• <code>AUTH_TOKEN</code>：自己随便起一个连接密码（比如 <code>ncf_888888</code>）。</div>
+          </li>
+          <li>点仓库顶部的 <b>▶ Actions</b> → 选左侧 <b>🚀 一键部署 NCF 到 Cloudflare</b> → 点 <b>Run workflow</b>！跑完后点开生成的 <code>/setup</code> 引导页即可<strong>一键自动连接本插件</strong>（也支持把 <code>ncf://connect?...</code> 口令直接粘贴到上方地址框）。</li>
+        </ol>
+      </details>
+    `;
+  }
+
   function cfWorkerReady() {
     const cf = state.config?.cf || {};
     return Boolean(normalizeWorkerBase(cf.workerUrl) && String(cf.workerToken || '').trim());
@@ -1671,8 +1702,8 @@
         <div class="settings-card">
           <div class="blocklist-editor">
             <div class="settings-form-field">
-              <label>Worker 地址</label>
-              <input class="cf-worker-url blocklist-input" type="url" spellcheck="false" autocomplete="off" placeholder="https://nqc-worker.yourname.workers.dev" value="${escapeAttr(cf.workerUrl || '')}" />
+              <label>Worker 地址（支持直接粘贴 ncf://connect?... 一键连接口令）</label>
+              <input class="cf-worker-url blocklist-input" type="text" spellcheck="false" autocomplete="off" placeholder="https://ncf-worker.yourname.workers.dev 或粘贴 ncf:// 口令" value="${escapeAttr(cf.workerUrl || '')}" />
             </div>
             <div class="settings-form-field">
               <label>Worker 访问密钥 (AUTH_TOKEN)</label>
@@ -1691,6 +1722,7 @@
               <button class="btn-primary accent" data-action="save-cf-core">${icon('check', 13)} 保存配置</button>
             </div>
             ${state.cfRuntime.workerStatus ? `<div class="ai-hint" style="margin-top:6px">${escapeHTML(state.cfRuntime.workerStatus)}</div>` : ''}
+            ${!ready ? renderBeginnerActionsGuideHTML() : ''}
           </div>
         </div>
 
@@ -2446,10 +2478,11 @@
               <span>快速连接你的 Cloudflare Worker</span>
             </div>
             <div class="cf-preset-grid" style="margin-bottom:0">
-              <input class="tools-cf-url blocklist-input" type="url" spellcheck="false" placeholder="https://nqc.mcxlike.com" value="${escapeAttr(cf.workerUrl || '')}" />
+              <input class="tools-cf-url blocklist-input" type="text" spellcheck="false" placeholder="Worker 地址 或粘贴 ncf:// 口令" value="${escapeAttr(cf.workerUrl || '')}" />
               <input class="tools-cf-token blocklist-input" type="password" spellcheck="false" placeholder="AUTH_TOKEN 密钥" value="${escapeAttr(cf.workerToken || '')}" />
             </div>
             <button class="btn-primary accent" style="width:100%;height:35px" data-action="tools-save-cf-quick">${icon('check', 13)} 保存并启用云端工具</button>
+            ${renderBeginnerActionsGuideHTML()}
           </div>
         `}
       </div>

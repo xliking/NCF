@@ -4,7 +4,7 @@
 // @namespace    https://github.com/xliking/Notion_Quick_Capture
 // @homepage     https://github.com/xliking/Notion_Quick_Capture
 // @supportURL   https://github.com/xliking/Notion_Quick_Capture/issues
-// @version      1.2.1
+// @version      1.2.2
 // @updateURL    https://nqc.mcxlike.com/notion-quick-capture.user.js
 // @downloadURL  https://nqc.mcxlike.com/notion-quick-capture.user.js
 // @description  NCF（Notion × Cloudflare）一体化网页知识与云端效率工作台：网页划词存入 Notion、临时/永久原位高亮、断点续读书签、零配置 Cloudflare 免费 AI 流式问答与翻译、R2 永久图床管理、CF 临时邮箱接码（含 HTML 转译与开放 API）、全部设置自动云端持久化、Cron 多渠道定时推送与每日日报、阅后即焚短链、Linux.do 整帖归档及 Obsidian/飞书/企微/TG/Anki 联动。
@@ -55,7 +55,7 @@
   const APP = Object.freeze({
     name: 'NCF',
     shortName: 'NCF',
-    version: '1.2.1',
+    version: '1.2.2',
     defaultUpdateOrigin: 'https://nqc.mcxlike.com',
     notionVersion: '2022-06-28',
     apiBase: 'https://api.notion.com/v1',
@@ -17508,8 +17508,13 @@
         break;
       }
       case 'save-cf-core': {
-        const workerUrl = String(ui.subview?.querySelector('.cf-worker-url')?.value || '').trim();
-        const workerToken = String(ui.subview?.querySelector('.cf-worker-token')?.value || '').trim();
+        let workerUrl = String(ui.subview?.querySelector('.cf-worker-url')?.value || '').trim();
+        let workerToken = String(ui.subview?.querySelector('.cf-worker-token')?.value || '').trim();
+        const parsedQuick = parseCFQuickConnectString(workerUrl) || parseCFQuickConnectString(workerToken);
+        if (parsedQuick) {
+          workerUrl = parsedQuick.workerUrl;
+          workerToken = parsedQuick.workerToken;
+        }
         const r2PublicBase = String(ui.subview?.querySelector('.cf-r2-base')?.value || '').trim();
         saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2PublicBase }) }, { fromCloudSync: true });
         renderComposer();
@@ -17990,10 +17995,15 @@
         break;
       }
       case 'tools-save-cf-quick': {
-        const workerUrl = String(ui.toolsPane?.querySelector('.tools-cf-url')?.value || '').trim();
-        const workerToken = String(ui.toolsPane?.querySelector('.tools-cf-token')?.value || '').trim();
+        let workerUrl = String(ui.toolsPane?.querySelector('.tools-cf-url')?.value || '').trim();
+        let workerToken = String(ui.toolsPane?.querySelector('.tools-cf-token')?.value || '').trim();
+        const parsedQuick = parseCFQuickConnectString(workerUrl) || parseCFQuickConnectString(workerToken);
+        if (parsedQuick) {
+          workerUrl = parsedQuick.workerUrl;
+          workerToken = parsedQuick.workerToken;
+        }
         if (!workerUrl || !workerToken) {
-          toast(L('请填写 Worker 地址与访问密钥', 'Enter Worker URL and AUTH_TOKEN'), { type: 'error' });
+          toast(L('请填写 Worker 地址与访问密钥（或直接粘贴 ncf:// 一键连接口令）', 'Enter Worker URL and AUTH_TOKEN'), { type: 'error' });
           break;
         }
         saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2Enabled: true }) }, { fromCloudSync: true });
@@ -18409,11 +18419,31 @@
       return;
     }
 
+    if (target.classList.contains('tools-cf-url') || target.classList.contains('tools-cf-token')) {
+      const parsed = parseCFQuickConnectString(target.value);
+      if (parsed) {
+        const urlEl = ui.toolsPane?.querySelector('.tools-cf-url');
+        const tokEl = ui.toolsPane?.querySelector('.tools-cf-token');
+        if (urlEl) urlEl.value = parsed.workerUrl;
+        if (tokEl) tokEl.value = parsed.workerToken;
+        toast(L('已识别一键连接口令，点击下方「保存并启用云端工具」即可连接！', 'Parsed quick-connect string! Click Save below.'), { type: 'success' });
+      }
+      return;
+    }
+
     if (state.view === 'settings' && state.settingsPage === 'cf-core' && /^cf-(worker|r2)-/.test(Array.from(target.classList).find((c) => c.startsWith('cf-')) || '')) {
-      const workerUrl = String(ui.subview?.querySelector('.cf-worker-url')?.value ?? state.config.cf?.workerUrl ?? '').trim();
-      const workerToken = String(ui.subview?.querySelector('.cf-worker-token')?.value ?? state.config.cf?.workerToken ?? '').trim();
+      const urlEl = ui.subview?.querySelector('.cf-worker-url');
+      const tokEl = ui.subview?.querySelector('.cf-worker-token');
+      const parsed = parseCFQuickConnectString(target.value);
+      if (parsed) {
+        if (urlEl) urlEl.value = parsed.workerUrl;
+        if (tokEl) tokEl.value = parsed.workerToken;
+        toast(L('已识别一键连接口令，点击「保存配置」即可连接！', 'Parsed quick-connect string! Click Save.'), { type: 'success' });
+      }
+      const workerUrl = String(urlEl?.value ?? state.config.cf?.workerUrl ?? '').trim();
+      const workerToken = String(tokEl?.value ?? state.config.cf?.workerToken ?? '').trim();
       const r2PublicBase = String(ui.subview?.querySelector('.cf-r2-base')?.value ?? state.config.cf?.r2PublicBase ?? '').trim();
-      saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2PublicBase }) });
+      saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2PublicBase }) }, { fromCloudSync: true });
       return;
     }
 
@@ -18954,6 +18984,37 @@
     } catch (_) {
       return '';
     }
+  }
+
+  function parseCFQuickConnectString(raw) {
+    const str = String(raw || '').trim();
+    if (!str) return null;
+    if (/^ncf:\/\/connect\b/i.test(str)) {
+      try {
+        const qIndex = str.indexOf('?');
+        const params = new URLSearchParams(qIndex >= 0 ? str.slice(qIndex + 1) : '');
+        const workerUrl = normalizeWorkerBase(params.get('url') || '');
+        const workerToken = String(params.get('token') || '').trim();
+        if (workerUrl && workerToken) return { workerUrl, workerToken };
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  function renderBeginnerActionsGuideHTML() {
+    return `
+      <details style="margin-top:8px;padding:9px 11px;border-radius:10px;border:1px dashed var(--line-strong);background:var(--card-2);font-size:11.5px;line-height:1.62;color:var(--ink-2)">
+        <summary style="cursor:pointer;font-weight:650;color:var(--accent-strong);user-select:none">🐣 我是新手小白：如何 3 分钟用 GitHub Actions 零命令行自动部署？</summary>
+        <ol style="margin:8px 0 4px 18px;padding:0;display:flex;flex-direction:column;gap:5px">
+          <li>打开仓库 <a href="${APP.repoUrl}" target="_blank" rel="noopener" style="color:var(--accent-strong);font-weight:600">GitHub 主页</a> 点击右上角 <b>Fork</b> 到你的账号。</li>
+          <li>在你 Fork 的仓库点 <b>Settings → Secrets and variables → Actions → New repository secret</b>，只填 2 个值：
+            <div style="margin-top:3px">• <code>CF_API_TOKEN</code>：打开 <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener" style="color:var(--accent-strong)">Cloudflare API Tokens</a> → <b>Create Token</b> → 选 <b>Edit Cloudflare Workers</b> 模板（推荐顺手加上 R2 Storage: Edit 与 Workers AI: Read）生成复制（<b>无需手动找 Account ID 或建 KV/R2！</b>）</div>
+            <div>• <code>AUTH_TOKEN</code>：自己随便起一个连接密码（比如 <code>ncf_888888</code>）。</div>
+          </li>
+          <li>点仓库顶部的 <b>▶ Actions</b> → 选左侧 <b>🚀 一键部署 NCF 到 Cloudflare</b> → 点 <b>Run workflow</b>！跑完后点开生成的 <code>/setup</code> 引导页即可<strong>一键自动连接本插件</strong>（也支持把 <code>ncf://connect?...</code> 口令直接粘贴到上方地址框）。</li>
+        </ol>
+      </details>
+    `;
   }
 
   function cfWorkerReady() {
@@ -20614,8 +20675,8 @@
         <div class="settings-card">
           <div class="blocklist-editor">
             <div class="settings-form-field">
-              <label>Worker 地址</label>
-              <input class="cf-worker-url blocklist-input" type="url" spellcheck="false" autocomplete="off" placeholder="https://nqc-worker.yourname.workers.dev" value="${escapeAttr(cf.workerUrl || '')}" />
+              <label>Worker 地址（支持直接粘贴 ncf://connect?... 一键连接口令）</label>
+              <input class="cf-worker-url blocklist-input" type="text" spellcheck="false" autocomplete="off" placeholder="https://ncf-worker.yourname.workers.dev 或粘贴 ncf:// 口令" value="${escapeAttr(cf.workerUrl || '')}" />
             </div>
             <div class="settings-form-field">
               <label>Worker 访问密钥 (AUTH_TOKEN)</label>
@@ -20634,6 +20695,7 @@
               <button class="btn-primary accent" data-action="save-cf-core">${icon('check', 13)} 保存配置</button>
             </div>
             ${state.cfRuntime.workerStatus ? `<div class="ai-hint" style="margin-top:6px">${escapeHTML(state.cfRuntime.workerStatus)}</div>` : ''}
+            ${!ready ? renderBeginnerActionsGuideHTML() : ''}
           </div>
         </div>
 
@@ -21389,10 +21451,11 @@
               <span>快速连接你的 Cloudflare Worker</span>
             </div>
             <div class="cf-preset-grid" style="margin-bottom:0">
-              <input class="tools-cf-url blocklist-input" type="url" spellcheck="false" placeholder="https://nqc.mcxlike.com" value="${escapeAttr(cf.workerUrl || '')}" />
+              <input class="tools-cf-url blocklist-input" type="text" spellcheck="false" placeholder="Worker 地址 或粘贴 ncf:// 口令" value="${escapeAttr(cf.workerUrl || '')}" />
               <input class="tools-cf-token blocklist-input" type="password" spellcheck="false" placeholder="AUTH_TOKEN 密钥" value="${escapeAttr(cf.workerToken || '')}" />
             </div>
             <button class="btn-primary accent" style="width:100%;height:35px" data-action="tools-save-cf-quick">${icon('check', 13)} 保存并启用云端工具</button>
+            ${renderBeginnerActionsGuideHTML()}
           </div>
         `}
       </div>
@@ -23103,13 +23166,30 @@
           checkScriptVersion({ silent: true });
         }
       }, 900);
-      if (!state.config.databaseId && !state.config.welcomeDismissed) {
+      if (!state.config.databaseId && !state.config.welcomeDismissed && location.pathname !== '/setup') {
         setTimeout(() => {
           if (!state.setup.open && !state.panelOpen && document.visibilityState !== 'hidden') {
             openSetup(1);
           }
         }, 1000);
       }
+      window.addEventListener('ncf:auto-connect', (ev) => {
+        const detail = ev?.detail || {};
+        const workerUrl = normalizeWorkerBase(detail.workerUrl || '');
+        const workerToken = String(detail.workerToken || '').trim();
+        if (!workerUrl || !workerToken || workerUrl !== normalizeWorkerBase(location.origin)) return;
+        cfWorkerRequest('GET', '/api/ping', undefined, { workerUrl, workerToken })
+          .then(async () => {
+            saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2Enabled: true }) }, { fromCloudSync: true });
+            await pullAndMergeAutoCloudSettings({ workerUrl, workerToken, onConnect: true, silent: true });
+            openPanel('tools', { allowDisconnected: true });
+            renderToolsPane();
+            toast(L('🎉 NCF 云端已自动连接成功！免费 AI 与云端设置保存已全部开启', 'NCF Cloud connected automatically!'), { type: 'success', duration: 6000 });
+          })
+          .catch((err) => {
+            toast(err.message || L('自动连接验证失败', 'Auto-connect failed'), { type: 'error' });
+          });
+      });
       exposeApi();
       registerMenuCommands();
       if (DEMO) demoHooks();

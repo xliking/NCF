@@ -45,13 +45,30 @@
           checkScriptVersion({ silent: true });
         }
       }, 900);
-      if (!state.config.databaseId && !state.config.welcomeDismissed) {
+      if (!state.config.databaseId && !state.config.welcomeDismissed && location.pathname !== '/setup') {
         setTimeout(() => {
           if (!state.setup.open && !state.panelOpen && document.visibilityState !== 'hidden') {
             openSetup(1);
           }
         }, 1000);
       }
+      window.addEventListener('ncf:auto-connect', (ev) => {
+        const detail = ev?.detail || {};
+        const workerUrl = normalizeWorkerBase(detail.workerUrl || '');
+        const workerToken = String(detail.workerToken || '').trim();
+        if (!workerUrl || !workerToken || workerUrl !== normalizeWorkerBase(location.origin)) return;
+        cfWorkerRequest('GET', '/api/ping', undefined, { workerUrl, workerToken })
+          .then(async () => {
+            saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2Enabled: true }) }, { fromCloudSync: true });
+            await pullAndMergeAutoCloudSettings({ workerUrl, workerToken, onConnect: true, silent: true });
+            openPanel('tools', { allowDisconnected: true });
+            renderToolsPane();
+            toast(L('🎉 NCF 云端已自动连接成功！免费 AI 与云端设置保存已全部开启', 'NCF Cloud connected automatically!'), { type: 'success', duration: 6000 });
+          })
+          .catch((err) => {
+            toast(err.message || L('自动连接验证失败', 'Auto-connect failed'), { type: 'error' });
+          });
+      });
       exposeApi();
       registerMenuCommands();
       if (DEMO) demoHooks();

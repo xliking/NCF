@@ -85,22 +85,47 @@ flowchart LR
 
 ---
 
-## 快速安装与部署
+## 快速安装与部署（新手 3 分钟零命令行搞定）
 
-### 第一步：安装油猴脚本
-1. 在浏览器安装 [Tampermonkey](https://www.tampermonkey.net/)。
-2. 直接访问你的云端安装地址（如 `https://你的Worker域名/notion-quick-capture.user.js` 或 `/ncf.user.js`），或将仓库内的 [`notion-quick-capture.user.js`](notion-quick-capture.user.js) 拖入浏览器安装。
+### 🌟 方式 A：GitHub Actions 一键全自动部署（强烈推荐新手小白！）
 
-### 第二步：连接 Notion 数据库（可选但推荐）
+> **无需安装任何本地环境、无需敲一行命令、无需手动查找 Account ID、无需手动创建 KV 命名空间或 R2 存储桶！**
+
+1. **Fork 本仓库**：点击本页面右上角的 **Fork** 按钮，将仓库复制到你自己的 GitHub 账号下。
+2. **只填 2 个 GitHub Secrets**：
+   在你 Fork 后的仓库顶部打开 **`Settings` → `Secrets and variables` → `Actions` → `New repository secret`**：
+   - **第 1 个 Secret —— `CF_API_TOKEN`**（让 Actions 自动帮你在 Cloudflare 创建和绑定资源）：
+     1. 点击打开 [Cloudflare API 令牌页面](https://dash.cloudflare.com/profile/api-tokens) → 点击 **Create Token（创建令牌）**
+     2. 找到 **Edit Cloudflare Workers（编辑 Cloudflare Workers）** 模板 → 点击右侧 **Use template（使用模板）**
+     3. *(推荐顺手点两下以自动开启图床和免费 AI)*：在页面上方 **Permissions（权限）** 处点击 `+ Add more`，多加两条：
+        - `Account（账户）` - `Workers R2 Storage` - `Edit（编辑）`
+        - `Account（账户）` - `Workers AI` - `Read（读取）`
+     4. 下方 **Account Resources** 选 `Include - All accounts`，**Zone Resources** 选 `Include - All zones` → 点击底部 **Continue to summary → Create Token**，复制生成的那串 `cfat_...` 填入即可！
+   - **第 2 个 Secret —— `AUTH_TOKEN`**（你自己给云端服务设的连接密码）：
+     - 自己随便设一串好记的密码（例如 `ncf_my_secret_888`），填进去保存即可！
+3. **点击 Actions 一键运行**：
+   - 打开你仓库顶部的 **`▶ Actions`** 标签页（如提示启用 Workflows 点击绿色按钮启用）
+   - 点击左侧 **`🚀 一键部署 NCF 到 Cloudflare（小白免配置）`** → 点击右侧 **`Run workflow`**（如需绑定自定义二级域名或邮箱域名也可在弹窗里选填，不填则自动分配免费 `workers.dev` 域名）
+4. **打开 `/setup` 向导页 10 秒完成安装与自动连接**：
+   - 等待约 20 秒变成绿色 ✅，点进本次运行记录底部的 **Summary 摘要面板**，点击里面的 **`https://xxx.workers.dev/setup`** 专属引导链接：
+   - 点 **「第 1 步：⚡ 一键安装 NCF 油猴脚本」**（需先装好 [Tampermonkey](https://www.tampermonkey.net/) 扩展）
+   - 输入你刚才设的 `AUTH_TOKEN` 密码，点 **「第 2 步：🚀 验证并一键自动连接 NCF」** —— 浏览器上的 NCF 插件会自动唤醒并完成全套连接（连面板设置都不用自己手动去填！换电脑时还可直接粘贴 `ncf://connect?...` 一键口令）！
+   - **后续升级同样全自动**：以后上游有新功能，你只需在 GitHub 点一下 **Sync fork**，Actions 就会自动把最新服务端与脚本同步部署到你的 Cloudflare！
+
+---
+
+### 连接 Notion 速记库（可选但强烈推荐）
 1. 打开 [Notion Developer Connections](https://app.notion.com/developers/connections) → **New connection**，认证方式选 **API token**（内部集成，不要选 OAuth），开启 `Read / Update / Insert content`。
 2. 在 Notion 目标页面右上角 `··· → Connections` 授权给刚刚创建的集成。
-3. 打开网页右侧 `NCF` 悬浮球，按向导粘贴 `ntn_...` Token 并选择页面，即可自动创建「速记收件箱」数据库。
+3. 打开网页右侧 `NCF` 悬浮球，按向导粘贴 `ntn_...` Token 并选择页面，即可自动创建「速记收件箱」数据库（且连接信息会自动备份到你的 Cloudflare 云端）。
 
-### 第三步：部署 Cloudflare 服务端（3 分钟全免费解锁全套云能力）
-详见 [`cloudflare-worker/README.md`](cloudflare-worker/README.md)：
-1. 在 Cloudflare 创建 KV 命名空间 `KV` 与 R2 存储桶 `R2_BUCKET`，部署 [`cloudflare-worker/worker.js`](cloudflare-worker/worker.js)，绑定 Workers AI 变量 `AI` 并设置访问密钥 `AUTH_TOKEN`。
-2. （可选）添加 Cron Trigger `*/1 * * * *` 或 `*/5 * * * *` 开启定时推送；在域名 Email Routing 开启 Catch-All 路由到该 Worker 开启无限临时邮箱。
-3. 打开 `NCF → 工具`（或 `设置 → CF Worker 连接配置`），填入 Worker 地址与 `AUTH_TOKEN` 保存——**免费 AI、R2 图床、临时邮箱与全量设置云端自动备份即刻全部就绪！**
+---
+
+### 方式 B：手动控制台或本地命令行部署（进阶用户）
+详见 [`cloudflare-worker/README.md`](cloudflare-worker/README.md)，也可在本地仅凭一条命令免 Wrangler 完成全自动创建与部署：
+```bash
+CF_API_TOKEN="你的CF令牌" AUTH_TOKEN="你的自定义密码" node tools/auto-deploy-cf.mjs
+```
 
 ---
 
