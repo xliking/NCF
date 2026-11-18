@@ -1,18 +1,18 @@
-name: 🚀 一键部署 NCF 到 Cloudflare（小白免配置）
+name: 一键部署 NCF 到 Cloudflare
 
 on:
   workflow_dispatch:
     inputs:
       worker_name:
-        description: "Worker 服务名称（新手保持默认 ncf-worker 即可）"
+        description: "Worker 服务名称（留空则自动识别已有服务或创建 ncf-worker）"
         required: false
-        default: "ncf-worker"
+        default: ""
       custom_domain:
-        description: "自定义二级域名（可选，如 ncf.yourdomain.com；留空自动使用免费 workers.dev 域名）"
+        description: "自定义二级域名（可选，如 ncf.yourdomain.com；留空自动识别已有域名或使用免费 workers.dev）"
         required: false
         default: ""
       mail_domain:
-        description: "临时邮箱主域名（可选，如 yourdomain.com；暂不用临时邮箱可留空）"
+        description: "临时邮箱主域名（可选，如 yourdomain.com；暂不使用可留空）"
         required: false
         default: ""
       cron_schedule:
@@ -35,20 +35,20 @@ jobs:
     name: 自动构建并部署到 Cloudflare
     runs-on: ubuntu-latest
     steps:
-      - name: 📥 拉取仓库代码
+      - name: 拉取仓库代码
         uses: actions/checkout@v4
 
-      - name: 🟢 初始化 Node.js 环境
+      - name: 初始化 Node.js 环境
         uses: actions/setup-node@v4
         with:
           node-version: "20"
 
-      - name: ⚡ 全自动创建 KV / R2 / AI 绑定并部署 NCF
+      - name: 自动绑定资源并部署 NCF
         env:
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           AUTH_TOKEN: ${{ secrets.AUTH_TOKEN }}
-          WORKER_NAME: ${{ inputs.worker_name || vars.WORKER_NAME || 'ncf-worker' }}
+          WORKER_NAME: ${{ inputs.worker_name || vars.WORKER_NAME || '' }}
           CUSTOM_DOMAIN: ${{ inputs.custom_domain || vars.CUSTOM_DOMAIN || '' }}
           MAIL_DOMAIN: ${{ inputs.mail_domain || vars.MAIL_DOMAIN || '' }}
           CRON_SCHEDULE: ${{ inputs.cron_schedule || vars.CRON_SCHEDULE || '*/5 * * * *' }}

@@ -688,10 +688,38 @@
           return responseOptions(options, 200, { ok: true, payload: stored });
         }
       }
+      if (path === '/api/share' && method === 'GET') {
+        const rid = url.searchParams.get('recordId') || '';
+        const list = [];
+        for (const [id, data] of mockCloud.shares.entries()) {
+          if (data.recordId === rid) {
+            list.push({ id, url: `https://cf.demo.local/s/${id}`, createdAt: Date.now(), burnAfterRead: Boolean(data.burnAfterRead) });
+          }
+        }
+        return responseOptions(options, 200, { ok: true, recordId: rid, shares: list });
+      }
+      if (path === '/api/share' && method === 'DELETE') {
+        const sid = url.searchParams.get('id') || body.id || '';
+        const rid = url.searchParams.get('recordId') || body.recordId || '';
+        let deletedCount = 0;
+        if (sid && mockCloud.shares.has(sid)) {
+          mockCloud.shares.delete(sid);
+          deletedCount += 1;
+        }
+        if (rid) {
+          for (const [id, data] of Array.from(mockCloud.shares.entries())) {
+            if (data.recordId === rid) {
+              mockCloud.shares.delete(id);
+              deletedCount += 1;
+            }
+          }
+        }
+        return responseOptions(options, 200, { ok: true, deletedCount });
+      }
       if (path === '/api/share' && method === 'POST') {
         const id = `sh${Date.now().toString(36)}`;
         mockCloud.shares.set(id, body);
-        return responseOptions(options, 200, { ok: true, id, url: `https://cf.demo.local/s/${id}`, burnAfterRead: Boolean(body.burnAfterRead) });
+        return responseOptions(options, 200, { ok: true, id, recordId: body.recordId || '', url: `https://cf.demo.local/s/${id}`, burnAfterRead: Boolean(body.burnAfterRead) });
       }
     }
 

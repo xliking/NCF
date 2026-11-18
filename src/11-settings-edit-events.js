@@ -2233,6 +2233,15 @@
       case 'open-share-dialog':
         if (state.edit?.record) openShareRecordDialog(state.edit.record);
         break;
+      case 'copy-existing-share':
+        if (element.dataset.url) {
+          copyText(element.dataset.url);
+          toast(L('分享链接已复制', 'Share link copied'), { type: 'success' });
+        }
+        break;
+      case 'revoke-existing-share':
+        revokeSingleShareLink(element.dataset.id || '', element.dataset.recordId || '');
+        break;
       // [#13, #16, #18, #20, #22] Reading, Grabber, Linux.do & Forwarders
       case 'toggle-memory-drawer':
         state.memoryDrawerOpen = !state.memoryDrawerOpen;

@@ -28,12 +28,12 @@ const ROOT = path.resolve(__dirname, '..');
 const cfApiToken = String(process.env.CF_API_TOKEN || '').trim();
 const explicitAccountId = String(process.env.CF_ACCOUNT_ID || '').trim();
 const rawAuthToken = String(process.env.AUTH_TOKEN || process.env.CF_AUTH_TOKEN || '').trim();
-const workerName = String(process.env.WORKER_NAME || 'ncf-worker')
+const explicitWorkerName = String(process.env.WORKER_NAME || '')
   .trim()
   .toLowerCase()
   .replace(/[^a-z0-9-]/g, '-')
-  .replace(/^-+|-+$/g, '') || 'ncf-worker';
-const customDomain = String(process.env.CUSTOM_DOMAIN || '')
+  .replace(/^-+|-+$/g, '');
+const explicitCustomDomain = String(process.env.CUSTOM_DOMAIN || '')
   .trim()
   .replace(/^https?:\/\//i, '')
   .replace(/\/.*$/, '')
@@ -74,11 +74,14 @@ if (!cfApiToken) {
     '2. 添加第 1 个密钥 **`CF_API_TOKEN`**：',
     '   - 打开 [Cloudflare API Tokens 页面](https://dash.cloudflare.com/profile/api-tokens) → 点击 **Create Token**',
     '   - 选择 **Edit Cloudflare Workers（编辑 Cloudflare Workers）** 模板 → 点击 **Use template**',
-    '   - （可选但推荐）在 Permissions 点 **+ Add more** 追加：`Account - Workers R2 Storage - Edit` 与 `Account - Workers AI - Read`',
+    '   - （可选但推荐）在 Permissions 点 **+ Add more** 追加：',
+    '     - `Account - Workers R2 Storage - Edit`（自动创建图床）',
+    '     - `Account - Workers AI - Read`（绑定免费 AI）',
+    '     - `Zone - Email Routing Rules - Edit`（自动配置临时邮箱 Catch-All 路由）',
     '   - Account Resources 选 `All accounts`，Zone Resources 选 `All zones` → 点到底部生成并复制 Token',
     '3. 添加第 2 个密钥 **`AUTH_TOKEN`**：',
     '   - 自己随便设一串好记的连接密码（例如 `ncf_my_secret_888`），之后在插件里连接就填它！',
-    '4. 回到仓库 **Actions → 🚀 一键部署 NCF 到 Cloudflare → Run workflow** 即可全自动完成部署！'
+    '4. 回到仓库 **Actions → 一键部署 NCF 到 Cloudflare → Run workflow** 即可全自动完成部署！'
   ].join('\n');
   console.log('\n' + guide + '\n');
   appendStepSummary(guide);
@@ -119,11 +122,24 @@ async function main() {
   maskSecret(accountId);
   console.log(`✓ [1/7] 已自动识别 Cloudflare 账号${accountName ? ` (${accountName})` : ''}`);
 
-  // Inspect existing Worker bindings (if updating an already-deployed Worker, preserve its bound KV / R2 / MAIL_DOMAIN!)
+  // Resolve target Worker name: explicit input -> existing `ncf-worker` -> existing `notion-quick-capture-worker` -> create `ncf-worker`
+  let workerName = explicitWorkerName;
   let existingBindings = [];
-  const prevSettings = await cfFetch(`/accounts/${accountId}/workers/scripts/${workerName}/settings`);
-  if (prevSettings.ok && Array.isArray(prevSettings.data?.result?.bindings)) {
-    existingBindings = prevSettings.data.result.bindings;
+  if (workerName) {
+    const prevSettings = await cfFetch(`/accounts/${accountId}/workers/scripts/${workerName}/settings`);
+    if (prevSettings.ok && Array.isArray(prevSettings.data?.result?.bindings)) {
+      existingBindings = prevSettings.data.result.bindings;
+    }
+  } else {
+    for (const candidate of ['ncf-worker', 'notion-quick-capture-worker']) {
+      const checkSet = await cfFetch(`/accounts/${accountId}/workers/scripts/${candidate}/settings`);
+      if (checkSet.ok && Array.isArray(checkSet.data?.result?.bindings)) {
+        workerName = candidate;
+        existingBindings = checkSet.data.result.bindings;
+        break;
+      }
+    }
+    if (!workerName) workerName = 'ncf-worker';
   }
   const prevKv = existingBindings.find((b) => b.name === 'KV' && b.namespace_id);
   const prevR2 = existingBindings.find((b) => b.name === 'R2_BUCKET' && b.bucket_name);
@@ -140,7 +156,7 @@ async function main() {
     if (!kvList.ok) {
       throw new Error(`无法读取 KV 命名空间（请确认 CF_API_TOKEN 包含 Workers KV Storage: Edit 权限）：${kvList.data?.errors?.[0]?.message || kvList.status}`);
     }
-    const existingKv = (kvList.data.result || []).find((ns) => ['ncf-kv', 'nqc-kv'].includes(String(ns.title || '').toLowerCase()));
+    const existingKv = (kvList.data.result || []).find((ns) => ['ncf-kv', 'ncf_kv', 'nqc-kv', 'nqc_kv'].includes(String(ns.title || '').toLowerCase()));
     if (existingKv) {
       kvId = existingKv.id;
       kvTitle = existingKv.title;
@@ -171,7 +187,7 @@ async function main() {
       ? r2List.data.result.buckets
       : (Array.isArray(r2List.data?.result) ? r2List.data.result : null);
     if (r2List.ok && buckets) {
-      const existingBucket = buckets.find((b) => ['ncf-images', 'nqc-images'].includes(String(b.name || '').toLowerCase()));
+      const existingBucket = buckets.find((b) => ['ncf-images', 'ncf_images', 'nqc-images', 'nqc_images'].includes(String(b.name || '').toLowerCase()));
       if (existingBucket) {
         r2BucketName = existingBucket.name;
         console.log(`✓ [3/7] 复用已有 R2 图床存储桶：${r2BucketName}`);
@@ -211,9 +227,32 @@ async function main() {
     }
   }
 
+  // Auto-detect already-bound custom domain on this Worker if CUSTOM_DOMAIN wasn't explicitly specified
+  let customDomain = explicitCustomDomain;
+  let autoDetectedDomain = false;
+  if (!customDomain) {
+    const domList = await cfFetch(`/accounts/${accountId}/workers/domains`);
+    if (domList.ok && Array.isArray(domList.data?.result)) {
+      const boundDom = domList.data.result.find((d) => d.service === workerName && d.enabled !== false && d.hostname);
+      if (boundDom) {
+        customDomain = boundDom.hostname;
+        autoDetectedDomain = true;
+      }
+    }
+  }
+
   const defaultWorkersOrigin = workersSubdomain ? `https://${workerName}.${workersSubdomain}.workers.dev` : '';
   const publicOrigin = customDomain ? `https://${customDomain}` : defaultWorkersOrigin;
   console.log(`✓ [4/7] 目标访问域名：${publicOrigin || `(部署后请在 CF Workers 查看 ${workerName} 地址)`}`);
+
+  // Fetch Zones list once (used for Custom Domain binding & Temp Mail Email Routing Catch-All!)
+  const zonesRes = await cfFetch('/zones?per_page=50');
+  const allZones = Array.isArray(zonesRes.data?.result) ? zonesRes.data.result : [];
+  const matchedCustomZone = customDomain
+    ? allZones.find((z) => customDomain === z.name || customDomain.endsWith(`.${z.name}`))
+    : null;
+  // If user gave a custom domain (e.g. nqc.mcxlike.com) and left mail_domain blank, automatically infer mcxlike.com!
+  const effectiveMailDomain = mailDomain || prevMailDomain || (matchedCustomZone?.name || '');
 
   // 5. Upload Worker script with bindings
   const workerSource = fs.readFileSync(path.join(ROOT, 'cloudflare-worker', 'worker.js'), 'utf8');
@@ -246,7 +285,6 @@ async function main() {
     if (effectiveAuthToken) {
       bindings.push({ type: 'secret_text', name: 'AUTH_TOKEN', text: effectiveAuthToken });
     }
-    const effectiveMailDomain = mailDomain || prevMailDomain;
     if (effectiveMailDomain) {
       bindings.push({ type: 'plain_text', name: 'MAIL_DOMAIN', text: effectiveMailDomain });
       bindings.push({ type: 'plain_text', name: 'MAIL_FROM', text: `noreply@${effectiveMailDomain}` });
@@ -296,21 +334,17 @@ async function main() {
     });
   }
 
-  // Optional: Bind Custom Domain automatically if Zone is in this CF account!
+  // Optional: Bind Custom Domain automatically if explicitly requested and Zone is in this CF account!
   let customDomainStatus = '';
-  if (customDomain) {
-    const zonesRes = await cfFetch('/zones?per_page=50');
-    const matchedZone = (zonesRes.data?.result || []).find(
-      (z) => customDomain === z.name || customDomain.endsWith(`.${z.name}`)
-    );
-    if (matchedZone) {
+  if (customDomain && !autoDetectedDomain) {
+    if (matchedCustomZone) {
       const domRes = await cfFetch(`/accounts/${accountId}/workers/domains`, {
         method: 'PUT',
         body: JSON.stringify({
           environment: 'production',
           hostname: customDomain,
           service: workerName,
-          zone_id: matchedZone.id
+          zone_id: matchedCustomZone.id
         })
       });
       customDomainStatus = domRes.ok
@@ -320,6 +354,30 @@ async function main() {
       customDomainStatus = `⚠️ 未在当前 CF 账号找到 \`${customDomain}\` 所属主域名（请在 CF Worker -> Settings -> Domains 手动添加，或检查 Token Zone 权限）`;
     }
     console.log(`  ${customDomainStatus}`);
+  }
+
+  // Optional: Automatically configure Cloudflare Email Routing Catch-All (`*@effectiveMailDomain` -> Worker)!
+  let mailRoutingStatus = '';
+  if (effectiveMailDomain) {
+    const mailZone = allZones.find((z) => effectiveMailDomain === z.name || effectiveMailDomain.endsWith(`.${z.name}`));
+    if (mailZone) {
+      const catchAllRes = await cfFetch(`/zones/${mailZone.id}/email/routing/rules/catch_all`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          actions: [{ type: 'worker', value: [workerName] }],
+          matchers: [{ type: 'all' }],
+          enabled: true,
+          name: 'NCF Temp Mail Catch-All'
+        })
+      });
+      if (catchAllRes.ok) {
+        mailRoutingStatus = `✅ 临时邮箱已全自动配置：\`*@${effectiveMailDomain}\` Catch-All 已自动指向 Worker「\`${workerName}\`」！`;
+        console.log(`  ${mailRoutingStatus}`);
+      } else {
+        mailRoutingStatus = `📬 已为 Worker 配置邮箱域名 \`@${effectiveMailDomain}\`；因当前 CF_API_TOKEN 未包含 \`Zone - Email Routing Rules - Edit\` 权限，若你更换了 Worker 名称，请在 Cloudflare 域名 \`${mailZone.name} → Email → Email Routing → Routing rules\` 将 Catch-All 目标选为 \`${workerName}\`（或给 CF_API_TOKEN 加上该权限即可全自动绑定）。`;
+        console.warn(`  ⚠️ ${mailRoutingStatus}`);
+      }
+    }
   }
 
   // 6. Configure Cron Trigger
@@ -333,46 +391,46 @@ async function main() {
     console.warn(`⚠️ [6/7] Cron 配置跳过：${cronRes.data?.errors?.[0]?.message || cronRes.status}`);
   }
 
-  // 7. Rewrite updateURL/defaultUpdateOrigin for this user's own Worker & publish userscript!
-  let publishedOk = false;
+  // 7. Rewrite updateURL/defaultUpdateOrigin for this user's own Worker & write directly to CF KV via REST API!
   const reachOrigin = publicOrigin || defaultWorkersOrigin;
-  if (reachOrigin && effectiveAuthToken) {
-    let customUserscript = fs.readFileSync(path.join(ROOT, 'notion-quick-capture.user.js'), 'utf8');
+  let customUserscript = fs.readFileSync(path.join(ROOT, 'notion-quick-capture.user.js'), 'utf8');
+  if (reachOrigin) {
     customUserscript = customUserscript
       .replace(/https:\/\/nqc\.mcxlike\.com\/notion-quick-capture\.user\.js/g, `${reachOrigin}/ncf.user.js`)
       .replace(/defaultUpdateOrigin:\s*'https:\/\/nqc\.mcxlike\.com'/g, `defaultUpdateOrigin: '${reachOrigin}'`);
-    const verMatch = /\/\/\s*@version\s+([^\s]+)/.exec(customUserscript);
-    const version = verMatch ? verMatch[1].trim() : '1.2.2';
+  }
+  const verMatch = /\/\/\s*@version\s+([^\s]+)/.exec(customUserscript);
+  const version = verMatch ? verMatch[1].trim() : '1.2.2';
+  const sizeBytes = Buffer.byteLength(customUserscript, 'utf8');
+  const updatedAt = Date.now();
+  const metaPayload = {
+    version,
+    updatedAt,
+    changelog: `自动构建并发布 NCF v${version}`,
+    size: sizeBytes,
+    history: [{ version, updatedAt, changelog: `自动构建并发布 NCF v${version}`, size: sizeBytes }]
+  };
 
-    // Wait briefly for edge propagation on newly created workers.dev routes
-    for (let attempt = 1; attempt <= 4; attempt += 1) {
-      try {
-        await new Promise((r) => setTimeout(r, attempt * 1500));
-        const pubResp = await fetch(`${reachOrigin}/api/version/publish`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${effectiveAuthToken}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            version,
-            code: customUserscript,
-            changelog: `通过 GitHub Actions 自动构建并发布 NCF v${version}`
-          })
-        });
-        const pubData = await pubResp.json().catch(() => ({}));
-        if (pubResp.ok && pubData.ok) {
-          publishedOk = true;
-          console.log(`✓ [7/7] 已将你专属的 NCF v${version} 油猴脚本托管至 ${reachOrigin}/ncf.user.js`);
-          break;
-        }
-      } catch (_) {}
-    }
-    if (!publishedOk) {
-      console.warn('⚠️ [7/7] Worker 新域名边缘节点正在生效中（通常需 10~30 秒），油猴脚本在线托管将在下次推送或运行 publish-cf 时同步，也可直接使用仓库内脚本。');
-    }
+  const putKvRaw = async (key, textVal) => {
+    const r = await fetch(`${CF_API}/accounts/${accountId}/storage/kv/namespaces/${kvId}/values/${encodeURIComponent(key)}`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${cfApiToken}`,
+        'Content-Type': 'text/plain; charset=utf-8'
+      },
+      body: textVal
+    });
+    return r.ok;
+  };
+
+  const [codePutOk, metaPutOk] = await Promise.all([
+    putKvRaw('release:code', customUserscript),
+    putKvRaw('release:meta', JSON.stringify(metaPayload))
+  ]);
+  if (codePutOk && metaPutOk) {
+    console.log(`✓ [7/7] 已通过 Cloudflare KV API 托管最新脚本 NCF v${version}${reachOrigin ? ` (${reachOrigin}/ncf.user.js)` : ''}`);
   } else {
-    console.log('✓ [7/7] Worker 代码已更新（未传入新的 AUTH_TOKEN，保留线上已有密钥）');
+    console.warn('⚠️ [7/7] KV 写入最新油猴脚本失败，请检查 Token Workers KV Storage: Edit 权限');
   }
 
   const finalOrigin = reachOrigin || 'https://<你的Worker地址>';
@@ -386,9 +444,10 @@ async function main() {
     `| **一键安装油猴脚本** | [${finalOrigin}/ncf.user.js](${finalOrigin}/ncf.user.js) |`,
     `| **在线查看脚本源码** | [${finalOrigin}/code](${finalOrigin}/code) |`,
     `| **临时邮箱开放 API 文档** | [${finalOrigin}/docs](${finalOrigin}/docs) |`,
-    `| **绑定资源状态** | KV (\`${kvTitle || kvId}\`) ✅ · 免费 AI ${aiBound ? '✅' : '⚪'} · R2 图床 ${r2BucketName ? `(\`${r2BucketName}\`) ✅` : '⚪ 未开启'} · Cron (\`${cronExpr}\`) ✅ |`,
+    `| **绑定资源状态** | KV (\`${kvTitle || kvId}\`) ✅ · 免费 AI ${aiBound ? '✅' : '⚪'} · R2 图床 ${r2BucketName ? `(\`${r2BucketName}\`) ✅` : '⚪ 未开启'} · 邮箱域名 ${effectiveMailDomain ? `\`@${effectiveMailDomain}\` ✅` : '⚪ 未设置'} · Cron (\`${cronExpr}\`) ✅ |`,
     '',
     customDomainStatus ? `> ${customDomainStatus}\n` : '',
+    mailRoutingStatus ? `> ${mailRoutingStatus}\n` : '',
     r2Note ? `> 💡 **图床提示**：${r2Note}\n` : '',
     generatedAuthNotice ? `> ${generatedAuthNotice}\n` : '',
     '### 🐣 接下来只需 2 步（30 秒搞定）：',

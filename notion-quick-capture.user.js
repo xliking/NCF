@@ -4,7 +4,7 @@
 // @namespace    https://github.com/xliking/Notion_Quick_Capture
 // @homepage     https://github.com/xliking/Notion_Quick_Capture
 // @supportURL   https://github.com/xliking/Notion_Quick_Capture/issues
-// @version      1.2.2
+// @version      1.2.3
 // @updateURL    https://nqc.mcxlike.com/notion-quick-capture.user.js
 // @downloadURL  https://nqc.mcxlike.com/notion-quick-capture.user.js
 // @description  NCF（Notion × Cloudflare）一体化网页知识与云端效率工作台：网页划词存入 Notion、临时/永久原位高亮、断点续读书签、零配置 Cloudflare 免费 AI 流式问答与翻译、R2 永久图床管理、CF 临时邮箱接码（含 HTML 转译与开放 API）、全部设置自动云端持久化、Cron 多渠道定时推送与每日日报、阅后即焚短链、Linux.do 整帖归档及 Obsidian/飞书/企微/TG/Anki 联动。
@@ -55,7 +55,7 @@
   const APP = Object.freeze({
     name: 'NCF',
     shortName: 'NCF',
-    version: '1.2.2',
+    version: '1.2.3',
     defaultUpdateOrigin: 'https://nqc.mcxlike.com',
     notionVersion: '2022-06-28',
     apiBase: 'https://api.notion.com/v1',
@@ -12911,6 +12911,9 @@
   async function deleteRecord(record, options = {}) {
     if (!state.api) state.api = new NotionAPI(state.config.token);
     await state.api.updatePage(record.id, { archived: true });
+    if (typeof revokeShareLinksForRecord === 'function') {
+      revokeShareLinksForRecord(record.id).catch(() => {});
+    }
     state.records = state.records.filter((item) => item.id !== record.id);
     if (Array.isArray(state.serverResults)) {
       state.serverResults = state.serverResults.filter((item) => item.id !== record.id);
@@ -12971,6 +12974,9 @@
     try {
       if (!state.api) state.api = new NotionAPI(state.config.token);
       await state.api.updatePage(record.id, { archived: true });
+      if (typeof revokeShareLinksForRecord === 'function') {
+        revokeShareLinksForRecord(record.id).catch(() => {});
+      }
       toast(L('已移到 Notion 回收站', 'Moved to Notion Trash'), {
         type: 'success',
         timeout: 7000,
@@ -17751,6 +17757,15 @@
       case 'open-share-dialog':
         if (state.edit?.record) openShareRecordDialog(state.edit.record);
         break;
+      case 'copy-existing-share':
+        if (element.dataset.url) {
+          copyText(element.dataset.url);
+          toast(L('分享链接已复制', 'Share link copied'), { type: 'success' });
+        }
+        break;
+      case 'revoke-existing-share':
+        revokeSingleShareLink(element.dataset.id || '', element.dataset.recordId || '');
+        break;
       // [#13, #16, #18, #20, #22] Reading, Grabber, Linux.do & Forwarders
       case 'toggle-memory-drawer':
         state.memoryDrawerOpen = !state.memoryDrawerOpen;
@@ -19004,14 +19019,14 @@
   function renderBeginnerActionsGuideHTML() {
     return `
       <details style="margin-top:8px;padding:9px 11px;border-radius:10px;border:1px dashed var(--line-strong);background:var(--card-2);font-size:11.5px;line-height:1.62;color:var(--ink-2)">
-        <summary style="cursor:pointer;font-weight:650;color:var(--accent-strong);user-select:none">🐣 我是新手小白：如何 3 分钟用 GitHub Actions 零命令行自动部署？</summary>
+        <summary style="cursor:pointer;font-weight:650;color:var(--accent-strong);user-select:none">⚡ 如何通过 GitHub Actions 3 分钟全自动部署？</summary>
         <ol style="margin:8px 0 4px 18px;padding:0;display:flex;flex-direction:column;gap:5px">
           <li>打开仓库 <a href="${APP.repoUrl}" target="_blank" rel="noopener" style="color:var(--accent-strong);font-weight:600">GitHub 主页</a> 点击右上角 <b>Fork</b> 到你的账号。</li>
-          <li>在你 Fork 的仓库点 <b>Settings → Secrets and variables → Actions → New repository secret</b>，只填 2 个值：
-            <div style="margin-top:3px">• <code>CF_API_TOKEN</code>：打开 <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener" style="color:var(--accent-strong)">Cloudflare API Tokens</a> → <b>Create Token</b> → 选 <b>Edit Cloudflare Workers</b> 模板（推荐顺手加上 R2 Storage: Edit 与 Workers AI: Read）生成复制（<b>无需手动找 Account ID 或建 KV/R2！</b>）</div>
-            <div>• <code>AUTH_TOKEN</code>：自己随便起一个连接密码（比如 <code>ncf_888888</code>）。</div>
+          <li>在仓库打开 <b>Settings → Secrets and variables → Actions → New repository secret</b>，添加 2 个密钥：
+            <div style="margin-top:3px">• <code>CF_API_TOKEN</code>：打开 <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener" style="color:var(--accent-strong)">Cloudflare API Tokens</a> → <b>Create Token</b> → 选 <b>Edit Cloudflare Workers</b> 模板（推荐追加 R2 Storage: Edit 与 Workers AI: Read）生成复制（自动识别账号并创建 KV / R2）</div>
+            <div>• <code>AUTH_TOKEN</code>：自定义一串访问密码（如 <code>ncf_888888</code>）。</div>
           </li>
-          <li>点仓库顶部的 <b>▶ Actions</b> → 选左侧 <b>🚀 一键部署 NCF 到 Cloudflare</b> → 点 <b>Run workflow</b>！跑完后点开生成的 <code>/setup</code> 引导页即可<strong>一键自动连接本插件</strong>（也支持把 <code>ncf://connect?...</code> 口令直接粘贴到上方地址框）。</li>
+          <li>打开仓库顶部 <b>▶ Actions</b> → 选择左侧 <b>一键部署 NCF 到 Cloudflare</b> → 点击 <b>Run workflow</b>！完成后打开生成的 <code>/setup</code> 引导页即可<strong>一键自动连接本插件</strong>（也支持把 <code>ncf://connect?...</code> 口令直接粘贴到上方地址框）。</li>
         </ol>
       </details>
     `;
@@ -20568,7 +20583,51 @@
     }
   }
 
-  // [#9] Single-Note Share Shortlink (Burn-After-Reading / Password)
+  // [#9] Single-Note Share Shortlink (Burn-After-Reading / Password / Auto-Revoke on Delete)
+  async function revokeShareLinksForRecord(recordId) {
+    if (!recordId || !cfWorkerReady()) return;
+    await cfWorkerRequest('DELETE', `/api/share?recordId=${encodeURIComponent(recordId)}`);
+  }
+
+  async function refreshActiveSharesInDialog(recordId) {
+    if (!recordId || !cfWorkerReady()) return;
+    const box = ui.dialogCard?.querySelector('.existing-shares-box');
+    if (!box) return;
+    try {
+      const res = await cfWorkerRequest('GET', `/api/share?recordId=${encodeURIComponent(recordId)}`);
+      const list = Array.isArray(res?.shares) ? res.shares : [];
+      if (!list.length) {
+        box.innerHTML = '';
+        box.hidden = true;
+        return;
+      }
+      box.hidden = false;
+      box.innerHTML = `
+        <div class="field-label" style="margin-top:12px">${L(`当前生效的分享链接 (${list.length}) · 删除记录将自动全部销毁`, `Active share links (${list.length}) · Auto-revoked on note delete`)}</div>
+        <div style="display:flex;flex-direction:column;gap:6px">
+          ${list.map((s) => `
+            <div class="share-result-box" style="margin-top:0">
+              <span class="share-result-url" data-i18n-skip title="${escapeAttr(s.url)}">${escapeHTML(s.url)}</span>
+              <button type="button" class="tool-btn" style="height:24px;padding:0 8px;font-size:10.5px" data-action="copy-existing-share" data-url="${escapeAttr(s.url)}">${icon('copy', 10)} 复制</button>
+              <button type="button" class="tool-btn" style="height:24px;padding:0 8px;font-size:10.5px;color:var(--red)" data-action="revoke-existing-share" data-id="${escapeAttr(s.id)}" data-record-id="${escapeAttr(recordId)}">${icon('trash', 10)} 销毁</button>
+            </div>
+          `).join('')}
+        </div>
+      `;
+    } catch (_) {}
+  }
+
+  async function revokeSingleShareLink(shareId, recordId) {
+    if (!shareId || !cfWorkerReady()) return;
+    try {
+      await cfWorkerRequest('DELETE', `/api/share?id=${encodeURIComponent(shareId)}&recordId=${encodeURIComponent(recordId || '')}`);
+      toast(L('该分享短链已立即销毁失效', 'Share link revoked'), { type: 'success' });
+      refreshActiveSharesInDialog(recordId);
+    } catch (err) {
+      toast(err.message || L('销毁失败', 'Failed to revoke share link'), { type: 'error' });
+    }
+  }
+
   function openShareRecordDialog(record) {
     if (!record) return;
     if (!cfWorkerReady()) {
@@ -20584,7 +20643,7 @@
       type: 'custom-html',
       title: L('🔗 生成私密分享短链', 'Create Share Shortlink'),
       html: `
-        <div class="dialog-copy">${L('通过你的 Cloudflare KV 生成独立阅读页，无需公开整个 Notion 数据库。', 'Creates a standalone share page via your Cloudflare KV without exposing your Notion database.')}</div>
+        <div class="dialog-copy">${L('通过你的 Cloudflare KV 生成独立阅读页，无需公开整个 Notion 数据库（删除本条记录时分享链接将自动失效）。', 'Creates a standalone share page via your Cloudflare KV. Deleting this note automatically revokes its share links.')}</div>
         <div class="field-label">${L('有效期', 'Expiration')}</div>
         <div class="select-wrap" style="display:flex;width:100%">
           <select class="text-input share-ttl-select" style="height:38px">
@@ -20601,6 +20660,7 @@
           <input type="checkbox" class="share-burn-check" />
           <span>🔥 ${L('阅后即焚（对方点击展开查看一次后立即从云端销毁）', 'Burn after reading (destroy after 1 view)')}</span>
         </label>
+        <div class="existing-shares-box" hidden></div>
       `,
       confirmLabel: L('生成并复制短链', 'Create & copy link'),
       onConfirm: async () => {
@@ -20613,6 +20673,7 @@
         const externalImages = (editMedia || []).filter((u) => /^https?:\/\//i.test(u));
 
         const res = await cfWorkerRequest('POST', '/api/share', {
+          recordId: record.id,
           title: record.title || '速记分享',
           content: state.edit?.record?.id === record.id ? state.edit.text : (record.content || ''),
           typeId: record.typeId || 'paragraph',
@@ -20634,6 +20695,7 @@
         });
       }
     });
+    refreshActiveSharesInDialog(record.id);
   }
 
   // ---------------------------------------------------------------------------

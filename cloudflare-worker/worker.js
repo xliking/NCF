@@ -733,17 +733,18 @@ async function readReleaseBundle(env) {
   let meta = null;
   let code = '';
   if (env.KV) {
-    const rawMeta = await env.KV.get('release:meta');
+    const [rawMeta, kvCode] = await Promise.all([
+      env.KV.get('release:meta'),
+      env.KV.get('release:code')
+    ]);
     if (rawMeta) {
       try { meta = JSON.parse(rawMeta); } catch (_) {}
     }
+    if (kvCode) code = kvCode;
   }
-  if (env.R2_BUCKET) {
+  if (!code && env.R2_BUCKET) {
     const obj = await env.R2_BUCKET.get('releases/notion-quick-capture.user.js');
     if (obj && typeof obj.text === 'function') code = await obj.text();
-  }
-  if (!code && env.KV) {
-    code = (await env.KV.get('release:code')) || '';
   }
   return { meta, code };
 }
@@ -1586,15 +1587,61 @@ export default {
       const shareMatch = path.match(/^\/s\/([A-Za-z0-9_-]{4,32})$/);
       if (shareMatch && (method === 'GET' || method === 'POST')) {
         const kv = requireKV(env);
-        const shareKey = `share:${shareMatch[1]}`;
+        const shareId = shareMatch[1];
+        const shareKey = `share:${shareId}`;
         const raw = await kv.get(shareKey);
         if (!raw) {
           return htmlResponse(renderSharePageHTML(
-            { title: '链接不存在或已销毁', content: '该分享链接已过期，或已被阅后即焚自动销毁。' },
+            { title: '链接不存在或已失效', content: '该分享链接已过期、对应记录已被删除，或已被阅后即焚自动销毁。' },
             {}
           ), 404);
         }
         const share = JSON.parse(raw);
+
+        // Live Notion deletion check: if the source Notion page was trashed/archived (even directly inside Notion),
+        // automatically destroy this share link and return 404!
+        if (share.recordId) {
+          try {
+            let notionToken = '';
+            const autoRaw = await kv.get('settings:auto');
+            if (autoRaw) {
+              notionToken = JSON.parse(autoRaw)?.config?.token || '';
+            }
+            if (!notionToken) {
+              const digRaw = await kv.get('digest:config');
+              if (digRaw) notionToken = JSON.parse(digRaw)?.notionToken || '';
+            }
+            if (notionToken) {
+              const pgResp = await fetch(`https://api.notion.com/v1/pages/${encodeURIComponent(share.recordId)}`, {
+                method: 'GET',
+                headers: {
+                  Authorization: `Bearer ${notionToken}`,
+                  'Notion-Version': '2022-06-28'
+                }
+              });
+              if (pgResp.status === 404) {
+                await kv.delete(shareKey);
+                await kv.delete(`share:record:${share.recordId}`);
+                return htmlResponse(renderSharePageHTML(
+                  { title: '链接已失效', content: '原速记记录已被删除，该分享链接已同步销毁。' },
+                  {}
+                ), 404);
+              }
+              if (pgResp.ok) {
+                const pgJson = await pgResp.json().catch(() => ({}));
+                if (pgJson.archived === true || pgJson.in_trash === true) {
+                  await kv.delete(shareKey);
+                  await kv.delete(`share:record:${share.recordId}`);
+                  return htmlResponse(renderSharePageHTML(
+                    { title: '链接已失效', content: '原速记记录已被移入回收站或删除，该分享链接已同步销毁。' },
+                    {}
+                  ), 404);
+                }
+              }
+            }
+          } catch (_) {}
+        }
+
         const hasPassword = Boolean(share.passwordHash);
 
         // On GET, never auto-burn so chat app link preview bots can't destroy 1-time notes
@@ -2239,18 +2286,78 @@ export default {
         }
       }
 
-      // [#9] Create Share Shortlink (`POST /api/share`)
+      // [#9] Create / List / Revoke Share Shortlinks (`POST/GET/DELETE /api/share`)
+      if (path === '/api/share' && method === 'GET') {
+        const kv = requireKV(env);
+        const recordId = String(url.searchParams.get('recordId') || '').trim();
+        if (!recordId) return jsonResponse({ ok: true, shares: [] });
+        const idxKey = `share:record:${recordId}`;
+        const list = JSON.parse((await kv.get(idxKey)) || '[]');
+        const checks = await Promise.all(
+          list.map(async (entry) => {
+            const exists = await kv.get(`share:${entry.id}`);
+            return exists ? entry : null;
+          })
+        );
+        const active = checks.filter(Boolean);
+        if (active.length !== list.length) {
+          if (active.length) await kv.put(idxKey, JSON.stringify(active));
+          else await kv.delete(idxKey);
+        }
+        return jsonResponse({ ok: true, recordId, shares: active });
+      }
+
+      if (path === '/api/share' && method === 'DELETE') {
+        const kv = requireKV(env);
+        const body = await request.json().catch(() => ({}));
+        const singleId = String(url.searchParams.get('id') || body.id || '').trim();
+        const recordId = String(url.searchParams.get('recordId') || body.recordId || '').trim();
+        const recordIds = Array.isArray(body.recordIds) ? body.recordIds.map((x) => String(x || '').trim()).filter(Boolean) : [];
+        if (recordId && !recordIds.includes(recordId)) recordIds.push(recordId);
+
+        let deletedCount = 0;
+        if (singleId) {
+          const prevRaw = await kv.get(`share:${singleId}`);
+          await kv.delete(`share:${singleId}`);
+          deletedCount += 1;
+          const ownerRecordId = recordId || (prevRaw ? (JSON.parse(prevRaw)?.recordId || '') : '');
+          if (ownerRecordId) {
+            const idxKey = `share:record:${ownerRecordId}`;
+            const list = JSON.parse((await kv.get(idxKey)) || '[]').filter((x) => x.id !== singleId);
+            if (list.length) await kv.put(idxKey, JSON.stringify(list));
+            else await kv.delete(idxKey);
+          }
+          if (!recordIds.length || singleId) {
+            return jsonResponse({ ok: true, deletedId: singleId, deletedCount });
+          }
+        }
+
+        for (const rid of recordIds) {
+          const idxKey = `share:record:${rid}`;
+          const list = JSON.parse((await kv.get(idxKey)) || '[]');
+          if (list.length) {
+            await Promise.all(list.map((entry) => kv.delete(`share:${entry.id}`)));
+            deletedCount += list.length;
+          }
+          await kv.delete(idxKey);
+        }
+        return jsonResponse({ ok: true, recordIds, deletedCount });
+      }
+
       if (path === '/api/share' && method === 'POST') {
         const kv = requireKV(env);
         const body = await request.json();
         const id = crypto.randomUUID().replace(/-/g, '').slice(0, 9);
+        const recordId = String(body.recordId || '').trim();
         const ttlSeconds = Number(body.ttlSeconds) || 0;
         const salt = crypto.randomUUID().slice(0, 8);
         const rawPwd = String(body.password || '').trim();
         const passwordHash = rawPwd ? await sha256Hex(`${salt}:${rawPwd}`) : '';
+        const shareUrl = `${url.origin}/s/${id}`;
 
         const shareData = {
           id,
+          recordId,
           title: String(body.title || '速记分享').slice(0, 160),
           content: String(body.content || '').slice(0, 50000),
           typeId: String(body.typeId || 'paragraph'),
@@ -2267,10 +2374,24 @@ export default {
 
         const putOpts = ttlSeconds >= 60 ? { expirationTtl: ttlSeconds } : undefined;
         await kv.put(`share:${id}`, JSON.stringify(shareData), putOpts);
+        if (recordId) {
+          const idxKey = `share:record:${recordId}`;
+          const prevList = JSON.parse((await kv.get(idxKey)) || '[]').filter((x) => x && x.id !== id);
+          prevList.unshift({
+            id,
+            url: shareUrl,
+            burnAfterRead: shareData.burnAfterRead,
+            passwordProtected: Boolean(passwordHash),
+            ttlSeconds,
+            createdAt: shareData.createdAt
+          });
+          await kv.put(idxKey, JSON.stringify(prevList.slice(0, 30)));
+        }
         return jsonResponse({
           ok: true,
           id,
-          url: `${url.origin}/s/${id}`,
+          recordId,
+          url: shareUrl,
           burnAfterRead: shareData.burnAfterRead,
           passwordProtected: Boolean(passwordHash)
         });

@@ -481,6 +481,9 @@
   async function deleteRecord(record, options = {}) {
     if (!state.api) state.api = new NotionAPI(state.config.token);
     await state.api.updatePage(record.id, { archived: true });
+    if (typeof revokeShareLinksForRecord === 'function') {
+      revokeShareLinksForRecord(record.id).catch(() => {});
+    }
     state.records = state.records.filter((item) => item.id !== record.id);
     if (Array.isArray(state.serverResults)) {
       state.serverResults = state.serverResults.filter((item) => item.id !== record.id);
@@ -541,6 +544,9 @@
     try {
       if (!state.api) state.api = new NotionAPI(state.config.token);
       await state.api.updatePage(record.id, { archived: true });
+      if (typeof revokeShareLinksForRecord === 'function') {
+        revokeShareLinksForRecord(record.id).catch(() => {});
+      }
       toast(L('已移到 Notion 回收站', 'Moved to Notion Trash'), {
         type: 'success',
         timeout: 7000,

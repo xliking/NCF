@@ -85,9 +85,9 @@ flowchart LR
 
 ---
 
-## 快速安装与部署（新手 3 分钟零命令行搞定）
+## 快速安装与部署（3 分钟零命令行搞定）
 
-### 🌟 方式 A：GitHub Actions 一键全自动部署（强烈推荐新手小白！）
+### 🌟 方式 A：GitHub Actions 一键全自动部署（推荐）
 
 > **无需安装任何本地环境、无需敲一行命令、无需手动查找 Account ID、无需手动创建 KV 命名空间或 R2 存储桶！**
 
@@ -97,15 +97,16 @@ flowchart LR
    - **第 1 个 Secret —— `CF_API_TOKEN`**（让 Actions 自动帮你在 Cloudflare 创建和绑定资源）：
      1. 点击打开 [Cloudflare API 令牌页面](https://dash.cloudflare.com/profile/api-tokens) → 点击 **Create Token（创建令牌）**
      2. 找到 **Edit Cloudflare Workers（编辑 Cloudflare Workers）** 模板 → 点击右侧 **Use template（使用模板）**
-     3. *(推荐顺手点两下以自动开启图床和免费 AI)*：在页面上方 **Permissions（权限）** 处点击 `+ Add more`，多加两条：
+     3. *(推荐顺手点三下以自动开启图床、免费 AI 与临时邮箱路由)*：在页面上方 **Permissions（权限）** 处点击 `+ Add more`，追加：
         - `Account（账户）` - `Workers R2 Storage` - `Edit（编辑）`
         - `Account（账户）` - `Workers AI` - `Read（读取）`
+        - `Zone（区域）` - `Email Routing Rules（电子邮件路由规则）` - `Edit（编辑）`
      4. 下方 **Account Resources** 选 `Include - All accounts`，**Zone Resources** 选 `Include - All zones` → 点击底部 **Continue to summary → Create Token**，复制生成的那串 `cfat_...` 填入即可！
    - **第 2 个 Secret —— `AUTH_TOKEN`**（你自己给云端服务设的连接密码）：
      - 自己随便设一串好记的密码（例如 `ncf_my_secret_888`），填进去保存即可！
 3. **点击 Actions 一键运行**：
    - 打开你仓库顶部的 **`▶ Actions`** 标签页（如提示启用 Workflows 点击绿色按钮启用）
-   - 点击左侧 **`🚀 一键部署 NCF 到 Cloudflare（小白免配置）`** → 点击右侧 **`Run workflow`**（如需绑定自定义二级域名或邮箱域名也可在弹窗里选填，不填则自动分配免费 `workers.dev` 域名）
+   - 点击左侧 **`一键部署 NCF 到 Cloudflare`** → 点击右侧 **`Run workflow`**（如需绑定自定义二级域名或邮箱域名也可在弹窗里选填，不填则自动分配免费 `workers.dev` 域名）
 4. **打开 `/setup` 向导页 10 秒完成安装与自动连接**：
    - 等待约 20 秒变成绿色 ✅，点进本次运行记录底部的 **Summary 摘要面板**，点击里面的 **`https://xxx.workers.dev/setup`** 专属引导链接：
    - 点 **「第 1 步：⚡ 一键安装 NCF 油猴脚本」**（需先装好 [Tampermonkey](https://www.tampermonkey.net/) 扩展）
