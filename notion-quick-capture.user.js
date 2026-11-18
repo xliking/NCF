@@ -4,7 +4,7 @@
 // @namespace    https://github.com/xliking/Notion_Quick_Capture
 // @homepage     https://github.com/xliking/Notion_Quick_Capture
 // @supportURL   https://github.com/xliking/Notion_Quick_Capture/issues
-// @version      1.2.3
+// @version      1.2.7
 // @updateURL    https://nqc.mcxlike.com/notion-quick-capture.user.js
 // @downloadURL  https://nqc.mcxlike.com/notion-quick-capture.user.js
 // @description  NCF（Notion × Cloudflare）一体化网页知识与云端效率工作台：网页划词存入 Notion、临时/永久原位高亮、断点续读书签、零配置 Cloudflare 免费 AI 流式问答与翻译、R2 永久图床管理、CF 临时邮箱接码（含 HTML 转译与开放 API）、全部设置自动云端持久化、Cron 多渠道定时推送与每日日报、阅后即焚短链、Linux.do 整帖归档及 Obsidian/飞书/企微/TG/Anki 联动。
@@ -55,11 +55,14 @@
   const APP = Object.freeze({
     name: 'NCF',
     shortName: 'NCF',
-    version: '1.2.3',
+    version: '1.2.7',
     defaultUpdateOrigin: 'https://nqc.mcxlike.com',
     notionVersion: '2022-06-28',
     apiBase: 'https://api.notion.com/v1',
     storageKey: 'nqc.config.v1',
+    vaultKey: 'ncf.core.credentials.v1',
+    perfKey: 'ncf.perf.state.v1',
+    notionConfigTitle: '⚙️ NCF 系统配置',
     cacheKey: 'nqc.cache.v1',
     draftKey: 'nqc.drafts.v1',
     queueKey: 'nqc.queue.v1',
@@ -168,6 +171,7 @@
     token: '',
     parentPageId: '',
     parentPageTitle: '',
+    notionConfigPageId: '',
     databaseId: '',
     databaseTitle: '速记收件箱',
     databaseUrl: '',
@@ -186,6 +190,8 @@
     showOrb: true,
     selectionPopup: true,
     autoHidePanel: true,
+    panelPinned: false,
+    panelPosition: null,
     welcomeDismissed: false,
     connectedAt: '',
     lastUsedType: 'paragraph',
@@ -843,7 +849,8 @@
     mail: '<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="m3.5 6.5 8.5 6.2 8.5-6.2"/>',
     share: '<circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="m8.3 13.3 7.4 4.4M15.7 6.3l-7.4 4.4"/>',
     highlight: '<path d="m14.5 4.5 5 5-9.5 9.5H5v-5l9.5-9.5Z"/><path d="M4 21h16"/>',
-    bolt: '<path d="M13 2.5 4.5 13.5h6.5l-1 8 9.5-11h-6.5l1-8Z"/>'
+    bolt: '<path d="M13 2.5 4.5 13.5h6.5l-1 8 9.5-11h-6.5l1-8Z"/>',
+    pin: '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 1 1 0 0 0 1-1V4a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v1a1 1 0 0 0 1 1 1 1 0 0 1 1 1v3.76Z"/>'
   };
 
   function icon(name, size = 18, className = '') {
@@ -1715,6 +1722,14 @@
     config.blockedDomains = [...new Set(domains)].slice(0, 200);
     config.blockMode = saved?.blockMode === 'loose' ? 'loose' : 'strict';
     config.richSelection = saved?.richSelection !== false;
+    config.panelPinned = Boolean(saved?.panelPinned);
+    config.panelPosition = (
+      saved?.panelPosition
+      && Number.isFinite(Number(saved.panelPosition.x))
+      && Number.isFinite(Number(saved.panelPosition.y))
+    )
+      ? { x: Math.round(Number(saved.panelPosition.x)), y: Math.round(Number(saved.panelPosition.y)) }
+      : null;
     const shortcuts = saved?.shortcuts && typeof saved.shortcuts === 'object' ? saved.shortcuts : {};
     config.shortcuts = {
       panel: normalizeShortcut(shortcuts.panel, DEFAULT_CONFIG.shortcuts.panel),
@@ -1781,8 +1796,85 @@
     return config;
   }
 
+  function loadCredentialVault() {
+    const v = storage.get(APP.vaultKey, null);
+    if (v && typeof v === 'object') return v;
+    // Rescue fallback from current origin's localStorage if GM storage was freshly created
+    try {
+      const legacyRaw = localStorage.getItem(`nqc:${APP.storageKey}`);
+      if (legacyRaw) {
+        const parsed = JSON.parse(legacyRaw);
+        if (parsed && typeof parsed === 'object' && (parsed.token || parsed.cf?.workerUrl)) {
+          return {
+            token: parsed.token || '',
+            databaseId: parsed.databaseId || '',
+            databaseTitle: parsed.databaseTitle || '',
+            databaseUrl: parsed.databaseUrl || '',
+            parentPageId: parsed.parentPageId || '',
+            parentPageTitle: parsed.parentPageTitle || '',
+            notionConfigPageId: parsed.notionConfigPageId || '',
+            workerUrl: parsed.cf?.workerUrl || '',
+            workerToken: parsed.cf?.workerToken || '',
+            r2PublicBase: parsed.cf?.r2PublicBase || '',
+            mailDomain: parsed.cf?.mailDomain || ''
+          };
+        }
+      }
+    } catch (_) {}
+    return {};
+  }
+
+  function persistCredentialVault(config, options = {}) {
+    if (!config || typeof config !== 'object') return;
+    const prev = loadCredentialVault();
+    const allowClear = Boolean(options.allowClearVault);
+    const keepOrUpdate = (nextVal, prevVal) => {
+      const s = String(nextVal ?? '').trim();
+      if (s) return s;
+      return allowClear ? '' : String(prevVal ?? '').trim();
+    };
+    const nextVault = {
+      token: keepOrUpdate(config.token, prev.token),
+      databaseId: keepOrUpdate(config.databaseId, prev.databaseId),
+      databaseTitle: keepOrUpdate(config.databaseTitle, prev.databaseTitle),
+      databaseUrl: keepOrUpdate(config.databaseUrl, prev.databaseUrl),
+      parentPageId: keepOrUpdate(config.parentPageId, prev.parentPageId),
+      parentPageTitle: keepOrUpdate(config.parentPageTitle, prev.parentPageTitle),
+      notionConfigPageId: keepOrUpdate(config.notionConfigPageId, prev.notionConfigPageId),
+      workerUrl: keepOrUpdate(config.cf?.workerUrl, prev.workerUrl),
+      workerToken: keepOrUpdate(config.cf?.workerToken, prev.workerToken),
+      r2PublicBase: allowClear ? String(config.cf?.r2PublicBase || '').trim() : keepOrUpdate(config.cf?.r2PublicBase, prev.r2PublicBase),
+      mailDomain: keepOrUpdate(config.cf?.mailDomain, prev.mailDomain),
+      updatedAt: Date.now()
+    };
+    storage.set(APP.vaultKey, nextVault);
+  }
+
+  function hydrateConfigFromVault(config) {
+    const vault = loadCredentialVault();
+    if (!vault || typeof vault !== 'object') return config;
+    const next = Object.assign({}, config);
+    if (!next.token && vault.token) next.token = vault.token;
+    if (!next.databaseId && vault.databaseId) next.databaseId = vault.databaseId;
+    if ((!next.databaseTitle || next.databaseTitle === '速记收件箱') && vault.databaseTitle) next.databaseTitle = vault.databaseTitle;
+    if (!next.databaseUrl && vault.databaseUrl) next.databaseUrl = vault.databaseUrl;
+    if (!next.parentPageId && vault.parentPageId) next.parentPageId = vault.parentPageId;
+    if (!next.parentPageTitle && vault.parentPageTitle) next.parentPageTitle = vault.parentPageTitle;
+    if (!next.notionConfigPageId && vault.notionConfigPageId) next.notionConfigPageId = vault.notionConfigPageId;
+    if (next.databaseId) next.welcomeDismissed = true;
+    next.cf = Object.assign({}, next.cf || {});
+    if (!next.cf.workerUrl && vault.workerUrl) next.cf.workerUrl = vault.workerUrl;
+    if (!next.cf.workerToken && vault.workerToken) next.cf.workerToken = vault.workerToken;
+    if (!next.cf.r2PublicBase && vault.r2PublicBase) next.cf.r2PublicBase = vault.r2PublicBase;
+    if (!next.cf.mailDomain && vault.mailDomain) next.cf.mailDomain = vault.mailDomain;
+    return normalizeConfigObject(next);
+  }
+
   function loadConfig() {
-    return normalizeConfigObject(storage.get(APP.storageKey, {}));
+    const base = normalizeConfigObject(storage.get(APP.storageKey, {}));
+    const hydrated = hydrateConfigFromVault(base);
+    persistCredentialVault(hydrated);
+    return hydrated;
   }
 
   let suppressStorageSync = false;
@@ -1802,11 +1894,18 @@
     suppressStorageSync = true;
     try {
       storage.set(APP.storageKey, state.config);
+      persistCredentialVault(state.config, options);
     } finally {
       suppressStorageSync = false;
     }
     applyTheme();
     updateConnectionUi();
+    if (typeof syncPanelPinUi === 'function') {
+      syncPanelPinUi();
+    }
+    if (typeof syncHostHighlightObserver === 'function') {
+      syncHostHighlightObserver();
+    }
     if (!options.fromCloudSync && typeof scheduleAutoCloudSettingsPush === 'function') {
       scheduleAutoCloudSettingsPush();
     }
@@ -1852,6 +1951,9 @@
       storage.set(APP.highlightsKey, state.pageStore);
     } finally {
       suppressStorageSync = false;
+    }
+    if (typeof syncHostHighlightObserver === 'function') {
+      syncHostHighlightObserver();
     }
     if (!options.fromCloudSync && typeof scheduleAutoCloudSettingsPush === 'function') {
       scheduleAutoCloudSettingsPush();
@@ -1902,6 +2004,9 @@
       storage.set(APP.metaKey, state.meta);
     } finally {
       suppressStorageSync = false;
+    }
+    if (typeof syncHostHighlightObserver === 'function') {
+      syncHostHighlightObserver();
     }
     if (!options.fromCloudSync && typeof scheduleAutoCloudSettingsPush === 'function') {
       scheduleAutoCloudSettingsPush();
@@ -2565,7 +2670,7 @@
   function titleOfPage(page) {
     const properties = page?.properties || {};
     for (const prop of Object.values(properties)) {
-      if (prop?.type === 'title') {
+      if (prop?.type === 'title' || Array.isArray(prop?.title)) {
         return richTextToPlain(prop.title);
       }
     }
@@ -2928,6 +3033,9 @@
       r2Busy: false,
       r2Loaded: false,
       r2Search: '',
+      lastR2Key: '',
+      lastR2Url: '',
+      lastR2Markdown: '',
       mailMessages: [],
       mailCounts: {},
       mailAddrsLoaded: false,
@@ -2946,6 +3054,8 @@
       syncBusy: false,
       autoSyncBusy: false,
       lastAutoSyncAt: 0,
+      notionConfigBusy: false,
+      lastNotionConfigAt: 0,
       shareBusy: false,
       shareResult: null,
       digestBusy: false
@@ -2972,9 +3082,11 @@
     ready: false,
     connecting: false,
     panelOpen: false,
+    panelDragging: false,
     tab: 'capture',
     view: 'main',
     settingsPage: '',
+    settingsNavStack: [],
     records: [],
     recordsLoaded: false,
     recordsLoading: false,
@@ -3937,6 +4049,29 @@
       transform: none;
     }
 
+    .panel.pinned {
+      border-color: var(--line-strong);
+      box-shadow:
+        0 28px 68px -22px rgba(24, 20, 15, 0.34),
+        0 0 0 1px rgba(221, 104, 72, 0.16);
+    }
+
+    .panel.dragging {
+      transition: none !important;
+      user-select: none;
+    }
+
+    .panel.pinned .panel-head,
+    .panel.pinned .subview-head {
+      cursor: grab;
+      user-select: none;
+    }
+
+    .panel.dragging .panel-head,
+    .panel.dragging .subview-head {
+      cursor: grabbing !important;
+    }
+
     .panel-head {
       display: flex;
       align-items: flex-start;
@@ -4119,9 +4254,39 @@
     .head-actions {
       display: flex;
       align-items: center;
-      gap: 2px;
-      margin: -2px -5px 0 0;
+      gap: 1px;
+      margin: -2px -6px 0 0;
       flex: none;
+    }
+
+    .head-actions .icon-btn {
+      width: 29px;
+      height: 29px;
+    }
+
+    .pin-btn .icon {
+      transform: rotate(32deg);
+      transition: transform 180ms var(--ease-out), color 150ms ease;
+    }
+
+    .pin-btn.pinned {
+      background: var(--accent-soft);
+      color: var(--accent-strong);
+    }
+
+    .pin-btn.pinned:hover {
+      background: var(--accent-soft);
+      color: var(--accent-strong);
+      filter: brightness(0.96);
+    }
+
+    .pin-btn.pinned .icon {
+      transform: rotate(0deg);
+    }
+
+    .pin-btn.pinned .icon path:last-child {
+      fill: currentColor;
+      fill-opacity: 0.22;
     }
 
     .icon-btn {
@@ -10321,6 +10486,7 @@
   }
 
   function observeI18n() {
+    if (!ui.root || state.config.language !== 'en') return;
     i18nObserver?.observe(ui.root, {
       subtree: true,
       childList: true,
@@ -10364,6 +10530,14 @@
       }
       node = walker.nextNode();
     }
+  }
+
+  function renderPinBtnHtml() {
+    const pinned = Boolean(state.config?.panelPinned);
+    const label = pinned
+      ? L('取消固定（当前已固定在页面，按住顶部栏可任意拖动）', 'Unpin panel (currently pinned & draggable)')
+      : L('固定面板（点击固定在页面，按住顶部可拖动，点击空白处不消失）', 'Pin panel (keep on page & drag freely)');
+    return `<button class="icon-btn quiet pin-btn${pinned ? ' pinned' : ''}" type="button" data-action="toggle-panel-pin" title="${escapeAttr(label)}" aria-label="${escapeAttr(label)}" aria-pressed="${pinned}">${icon('pin', 15)}</button>`;
   }
 
   function renderBrandTitleHtml() {
@@ -10699,6 +10873,7 @@
             </div>
           </div>
           <div class="head-actions">
+            ${renderPinBtnHtml()}
             <button class="icon-btn" data-action="new-page" title="新建 Notion 页面" aria-label="新建 Notion 页面">${icon('plus', 17)}</button>
             <button class="icon-btn quiet" data-action="open-temp-mail" title="${L('临时邮箱 / 验证码', 'Temp mail & OTP')}" aria-label="${L('临时邮箱', 'Temp mail')}">${icon('mail', 15)}</button>
             <button class="icon-btn quiet" data-action="open-ai-chat" title="询问 AI" aria-label="询问 AI">${icon('sparkle', 16)}</button>
@@ -10921,6 +11096,7 @@
       headTargetWrap: root.querySelector('[data-head-target-wrap]'),
       headTargetSelect: root.querySelector('.brand-target-select'),
       headOpenDbBtn: root.querySelector('.brand-open-db'),
+      pinBtn: root.querySelector('.pin-btn'),
       tabs: Array.from(root.querySelectorAll('.tab')),
       tabCount: root.querySelector('.tab-count'),
       panes: Array.from(root.querySelectorAll('.tabpane')),
@@ -11018,6 +11194,7 @@
     updateConnectionUi();
     applyOrbPosition();
     updateOrbVisibility();
+    syncPanelPinUi();
     updateTabCount();
 
     const releaseInitializing = () => ui.orb?.classList.remove('initializing');
@@ -11668,8 +11845,125 @@
     applyOrbPosition();
   }
 
+  let panelDrag = null;
+
+  function syncPanelPinUi() {
+    if (!ui?.panel) return;
+    const pinned = Boolean(state.config?.panelPinned);
+    ui.panel.classList.toggle('pinned', pinned);
+    const label = pinned
+      ? L('取消固定（当前已固定在页面，按住顶部栏可任意拖动）', 'Unpin panel (currently pinned & draggable)')
+      : L('固定面板（点击固定在页面，按住顶部可拖动，点击空白处不消失）', 'Pin panel (keep on page & drag freely)');
+    ui.root?.querySelectorAll('.pin-btn').forEach((btn) => {
+      btn.classList.toggle('pinned', pinned);
+      btn.setAttribute('aria-pressed', String(pinned));
+      btn.setAttribute('title', label);
+      btn.setAttribute('aria-label', label);
+    });
+  }
+
+  function togglePanelPin() {
+    const nextPinned = !state.config.panelPinned;
+    let nextPos = null;
+    if (nextPinned && ui.panel && !isMobile()) {
+      const rect = ui.panel.getBoundingClientRect();
+      const curLeft = Number.isFinite(parseFloat(ui.panel.style.left)) ? parseFloat(ui.panel.style.left) : rect.left;
+      const curTop = Number.isFinite(parseFloat(ui.panel.style.top)) ? parseFloat(ui.panel.style.top) : rect.top;
+      if (Number.isFinite(curLeft) && Number.isFinite(curTop)) {
+        nextPos = { x: Math.round(curLeft), y: Math.round(curTop) };
+      }
+    }
+    saveConfig({ panelPinned: nextPinned, panelPosition: nextPos });
+    syncPanelPinUi();
+    if (!nextPinned && state.panelOpen) {
+      positionPanel();
+    }
+    toast(
+      nextPinned
+        ? L('📌 已固定在页面：按住顶部栏可任意拖动，点击空白处不会消失', '📌 Panel pinned: drag the top bar freely; outside clicks will not close it')
+        : L('已取消固定面板', 'Panel unpinned'),
+      { type: 'success', timeout: 2600 }
+    );
+  }
+
+  function onPanelHeadPointerDown(event) {
+    if (!state.panelOpen || !state.config.panelPinned || isMobile()) return;
+    if (event.button !== undefined && event.button !== 0) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) return;
+    const head = target.closest('.panel-head, .subview-head');
+    if (!head) return;
+    if (target.closest('button, select, input, textarea, a, label, [role="button"]')) return;
+
+    const rect = ui.panel.getBoundingClientRect();
+    const startLeft = Number.isFinite(parseFloat(ui.panel.style.left)) ? parseFloat(ui.panel.style.left) : rect.left;
+    const startTop = Number.isFinite(parseFloat(ui.panel.style.top)) ? parseFloat(ui.panel.style.top) : rect.top;
+    const width = ui.panel.offsetWidth || rect.width || 420;
+    const height = ui.panel.offsetHeight || rect.height || Math.min(664, orbViewport().height - 124);
+
+    panelDrag = {
+      pointerId: event.pointerId,
+      handle: head,
+      startX: event.clientX,
+      startY: event.clientY,
+      startLeft,
+      startTop,
+      currentLeft: startLeft,
+      currentTop: startTop,
+      width,
+      height,
+      moved: false
+    };
+    try {
+      head.setPointerCapture?.(event.pointerId);
+    } catch (_) {}
+  }
+
+  function onPanelHeadPointerMove(event) {
+    if (!panelDrag || event.pointerId !== panelDrag.pointerId) return;
+    const dx = event.clientX - panelDrag.startX;
+    const dy = event.clientY - panelDrag.startY;
+    if (!panelDrag.moved) {
+      if (Math.hypot(dx, dy) < 4) return;
+      panelDrag.moved = true;
+      state.panelDragging = true;
+      ui.panel.classList.add('dragging');
+    }
+    if (event.cancelable) event.preventDefault();
+    const viewport = orbViewport();
+    const margin = 8;
+    const left = clamp(panelDrag.startLeft + dx, margin, Math.max(margin, viewport.width - panelDrag.width - margin));
+    const top = clamp(panelDrag.startTop + dy, margin, Math.max(margin, viewport.height - panelDrag.height - margin));
+    panelDrag.currentLeft = left;
+    panelDrag.currentTop = top;
+    ui.panel.style.left = `${Math.round(left)}px`;
+    ui.panel.style.right = 'auto';
+    ui.panel.style.top = `${Math.round(top)}px`;
+    ui.panel.style.bottom = 'auto';
+  }
+
+  function onPanelHeadPointerEnd(event) {
+    if (!panelDrag || event.pointerId !== panelDrag.pointerId) return;
+    const drag = panelDrag;
+    panelDrag = null;
+    state.panelDragging = false;
+    ui.panel?.classList.remove('dragging');
+    try {
+      drag.handle?.releasePointerCapture?.(event.pointerId);
+    } catch (_) {}
+    if (drag.moved) {
+      saveConfig({
+        panelPosition: {
+          x: Math.round(drag.currentLeft),
+          y: Math.round(drag.currentTop)
+        }
+      });
+    }
+  }
+
   function positionPanel() {
     if (!ui.panel) return;
+    syncPanelPinUi();
     if (isMobile()) {
       ui.panel.style.left = '';
       ui.panel.style.right = '';
@@ -11680,15 +11974,28 @@
     }
 
     const viewport = orbViewport();
+    const panelRect = ui.panel.getBoundingClientRect();
+    const panelWidth = ui.panel.offsetWidth || panelRect.width || 420;
+    const panelHeight = ui.panel.offsetHeight || panelRect.height || Math.min(664, viewport.height - 124);
+
+    if (state.config.panelPinned && state.config.panelPosition) {
+      const margin = 8;
+      const left = clamp(state.config.panelPosition.x, margin, Math.max(margin, viewport.width - panelWidth - margin));
+      const top = clamp(state.config.panelPosition.y, margin, Math.max(margin, viewport.height - panelHeight - margin));
+      ui.panel.style.left = `${Math.round(left)}px`;
+      ui.panel.style.right = 'auto';
+      ui.panel.style.top = `${Math.round(top)}px`;
+      ui.panel.style.bottom = 'auto';
+      ui.panel.style.transformOrigin = '50% 24px';
+      return;
+    }
+
     const orbRect = {
       left: state.orb.left,
       top: state.orb.top,
       width: state.orb.width || ORB.size,
       height: state.orb.height || ORB.size
     };
-    const panelRect = ui.panel.getBoundingClientRect();
-    const panelWidth = ui.panel.offsetWidth || panelRect.width || 420;
-    const panelHeight = ui.panel.offsetHeight || panelRect.height || Math.min(664, viewport.height - 124);
     const gap = 12;
     const margin = 16;
 
@@ -11904,6 +12211,9 @@
       return false;
     }
     state.panelOpen = true;
+    if (!resumeAI && state.view !== 'main' && !options.keepSubView) {
+      closeSubView();
+    }
     applyOrbPosition();
     setInert(ui.panel, false);
     positionPanel();
@@ -12492,7 +12802,8 @@
       const response = await state.api.queryDatabase(state.config.databaseId, payload);
       const records = (response.results || [])
         .filter((page) => page.object === 'page' && !page.archived && !page.in_trash)
-        .map((page) => recordFromPage(page, state.schema));
+        .map((page) => recordFromPage(page, state.schema))
+        .filter((record) => record.title !== APP.notionConfigTitle);
       persistMeta();
       if (!state.schema.createdName) {
         records.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
@@ -12532,7 +12843,8 @@
       const response = await state.api.queryDatabase(state.config.databaseId, payload);
       const more = (response.results || [])
         .filter((page) => page.object === 'page' && !page.archived && !page.in_trash)
-        .map((page) => recordFromPage(page, state.schema));
+        .map((page) => recordFromPage(page, state.schema))
+        .filter((record) => record.title !== APP.notionConfigTitle);
       persistMeta();
       const existing = new Set(state.records.map((record) => record.id));
       state.records = state.records.concat(more.filter((record) => !existing.has(record.id)));
@@ -13287,6 +13599,21 @@
       setup.token = token;
       setup.botName = me.name || 'Notion Integration';
       setup.workspaceName = me.bot?.workspace_name || me.workspace_name || '';
+
+      // Auto-recover database & Cloudflare Worker config from Notion (`⚙️ NCF 系统配置`) if not yet connected locally!
+      if (!state.config.databaseId && typeof pullCFConfigFromNotion === 'function') {
+        const recovered = await pullCFConfigFromNotion(token, { silent: true });
+        if (recovered && state.config.databaseId) {
+          setup.checking = false;
+          setup.success = true;
+          setup.error = '';
+          renderSetup();
+          updateConnectionUi();
+          toast(L('🎉 已从 Notion 自动找回速记库与 Cloudflare Worker 配置！', 'Recovered database & Cloudflare Worker config from Notion!'), { type: 'success' });
+          return;
+        }
+      }
+
       setup.step = 3;
       setup.checking = false;
       setup.selectedPage = null;
@@ -13318,7 +13645,8 @@
       });
       const pages = (response.results || [])
         .filter((page) => page.object === 'page' && !page.archived && !page.in_trash)
-        .filter((page) => page.parent?.type !== 'database_id');
+        .filter((page) => page.parent?.type !== 'database_id')
+        .filter((page) => titleOfPage(page) !== APP.notionConfigTitle);
       setup.pages = pages;
       if (setup.selectedPage) {
         const fresh = pages.find((page) => page.id === setup.selectedPage.id);
@@ -13430,6 +13758,9 @@
       renderSetup();
       updateConnectionUi();
       renderRecords();
+      if (typeof cfWorkerReady === 'function' && cfWorkerReady() && typeof syncCFConfigToNotion === 'function') {
+        syncCFConfigToNotion({ silent: true });
+      }
     } catch (error) {
       setup.creating = false;
       setup.error = error.message || L('创建速记库失败，请稍后重试。', 'Failed to create database.');
@@ -14305,6 +14636,7 @@
       <div class="subview-head">
         <button class="back-btn" data-action="ai-back" aria-label="返回">${icon('chevronLeft', 17)}</button>
         <div class="subview-title">${title}</div>
+        ${renderPinBtnHtml()}
         <button class="icon-btn quiet" data-action="open-ai-settings" data-from="chat" title="AI 设置" aria-label="AI 设置">${icon('settings', 15)}</button>
         <button class="icon-btn quiet" data-action="close-panel" title="关闭" aria-label="关闭">${icon('close', 15)}</button>
       </div>
@@ -14828,7 +15160,7 @@
   function openAISettings(returnTo = 'chat') {
     const ai = state.ai;
     ai.view = 'settings';
-    ai.returnTo = returnTo === 'settings' ? 'settings' : 'chat';
+    ai.returnTo = returnTo === 'settings' ? 'settings' : (returnTo === 'tools' ? 'tools' : 'chat');
     ai.testStatus = '';
     ai.testError = '';
     ai.testResults = [];
@@ -14873,18 +15205,24 @@
     }
     if (ai.view === 'settings') {
       const returnTo = ai.returnTo;
-      ai.view = returnTo === 'settings' ? 'settings' : 'chat';
-      if (returnTo === 'settings') {
+      if (returnTo === 'tools') {
+        ai.view = 'chat';
+        closeSubView();
+        if (state.tab === 'tools' && typeof renderToolsPane === 'function') renderToolsPane();
+      } else if (returnTo === 'settings') {
+        ai.view = 'settings';
         state.view = 'settings';
         renderSettings();
       } else {
+        ai.view = 'chat';
         renderAIView();
       }
       return;
     }
     if (ai.detached) {
       ai.detached = false;
-      closePanel();
+      if (state.config.panelPinned) closeSubView();
+      else closePanel();
       return;
     }
     closeSubView();
@@ -15538,19 +15876,51 @@
   function closeSubView() {
     state.shortcutCapture = '';
     state.settingsPage = '';
+    state.settingsNavStack = [];
     if (!ui.subview || !ui.subview.classList.contains('open')) return;
     ui.subview.classList.remove('open');
     ui.subview.setAttribute('aria-hidden', 'true');
     setInert(ui.subview, true);
     state.view = 'main';
+    if (state.tab === 'tools' && typeof renderToolsPane === 'function') {
+      renderToolsPane();
+    }
     setTimeout(() => {
       if (!ui.subview.classList.contains('open')) ui.subview.innerHTML = '';
     }, 380);
     closeTypeSheet();
   }
 
+  function pushSettingsPageNav(nextPage) {
+    if (!Array.isArray(state.settingsNavStack)) state.settingsNavStack = [];
+    if (state.view !== 'settings') {
+      state.settingsNavStack = ['__MAIN__'];
+    } else if (!state.settingsPage) {
+      state.settingsNavStack = ['__SETTINGS_ROOT__'];
+    } else if (state.settingsPage !== nextPage && state.settingsNavStack[state.settingsNavStack.length - 1] !== state.settingsPage) {
+      state.settingsNavStack.push(state.settingsPage);
+    }
+    state.settingsPage = nextPage;
+  }
+
+  function popSettingsPageNav() {
+    state.cfRuntime.docsFromPage = '';
+    const stack = Array.isArray(state.settingsNavStack) ? state.settingsNavStack : [];
+    const prev = stack.length ? stack.pop() : '__SETTINGS_ROOT__';
+    if (prev === '__MAIN__') {
+      closeSubView();
+    } else if (!prev || prev === '__SETTINGS_ROOT__') {
+      state.settingsPage = '';
+      renderSettings();
+    } else {
+      state.settingsPage = prev;
+      renderSettingsCurrent();
+    }
+  }
+
   function openSettings() {
     state.settingsPage = '';
+    state.settingsNavStack = [];
     renderSettings();
     openSubView('settings');
     closeMini();
@@ -15787,6 +16157,7 @@
       <div class="subview-head">
         <button class="back-btn" data-action="settings-page-back" aria-label="${L('返回设置', 'Back to settings')}">${icon('chevronLeft', 17)}</button>
         <div class="subview-title">${title}</div>
+        ${renderPinBtnHtml()}
         <button class="icon-btn quiet" data-action="close-panel" title="${L('关闭', 'Close')}">${icon('close', 15)}</button>
       </div>
     `;
@@ -15920,6 +16291,7 @@
       <div class="subview-head">
         <button class="back-btn" data-action="close-subview" aria-label="返回">${icon('chevronLeft', 17)}</button>
         <div class="subview-title">设置</div>
+        ${renderPinBtnHtml()}
         ${connected ? `<button class="icon-btn quiet" data-action="open-database" title="打开速记库">${icon('external', 15)}</button>` : ''}
         <button class="icon-btn quiet" data-action="close-panel" title="关闭">${icon('close', 15)}</button>
       </div>
@@ -16988,42 +17360,29 @@
       case 'close-panel':
         closePanel();
         break;
+      case 'toggle-panel-pin':
+        togglePanelPin();
+        break;
       case 'open-settings':
         openSettings();
         break;
       case 'open-blocklist-settings':
-        state.settingsPage = 'blocklist';
+        pushSettingsPageNav('blocklist');
         renderBlocklistSettings();
         openSubView('settings');
         break;
       case 'open-template-settings':
-        state.settingsPage = 'templates';
+        pushSettingsPageNav('templates');
         renderTemplateSettings();
         openSubView('settings');
         break;
       case 'open-save-target-settings':
-        state.settingsPage = 'targets';
+        pushSettingsPageNav('targets');
         renderSaveTargetSettings();
         openSubView('settings');
         break;
       case 'settings-page-back':
-        if (state.settingsPage === 'cf-mail-detail') {
-          state.settingsPage = 'cf-mail-inbox';
-          renderCFMailInboxSettings();
-        } else if (state.settingsPage === 'cf-mail-inbox') {
-          state.settingsPage = 'cf-mail';
-          renderCFMailSettings();
-        } else if (state.settingsPage === 'cf-mail-docs' && state.cfRuntime.docsFromPage === 'cf-mail') {
-          state.cfRuntime.docsFromPage = '';
-          state.settingsPage = 'cf-mail';
-          renderCFMailSettings();
-        } else if (state.settingsPage === 'cf-mail-docs' && state.cfRuntime.docsFromPage === 'tools') {
-          state.cfRuntime.docsFromPage = '';
-          closeSubView();
-        } else {
-          state.settingsPage = '';
-          renderSettings();
-        }
+        popSettingsPageNav();
         break;
       case 'upgrade-schema':
         upgradeDatabaseSchema();
@@ -17067,9 +17426,11 @@
           openAIWorkspace('ask', state.selection);
         }
         break;
-      case 'open-ai-settings':
-        openAISettings(element.dataset.from === 'settings' ? 'settings' : 'chat');
+      case 'open-ai-settings': {
+        const fromAttr = element.dataset.from || (state.view === 'main' && state.tab === 'tools' ? 'tools' : 'chat');
+        openAISettings(fromAttr);
         break;
+      }
       case 'open-ai-model':
         openAIModelForm(element.dataset.kind);
         break;
@@ -17522,19 +17883,41 @@
           workerToken = parsedQuick.workerToken;
         }
         const r2PublicBase = String(ui.subview?.querySelector('.cf-r2-base')?.value || '').trim();
-        saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2PublicBase }) }, { fromCloudSync: true });
+        saveConfig(
+          { cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2PublicBase }) },
+          { fromCloudSync: true, allowClearVault: !workerUrl && !workerToken }
+        );
         renderComposer();
         refreshSettingsView();
+        if (state.config.token && typeof syncCFConfigToNotion === 'function') {
+          syncCFConfigToNotion({ workerUrl, workerToken, r2PublicBase, silent: true });
+        }
         if (cfWorkerReady()) {
           pullAndMergeAutoCloudSettings({ workerUrl, workerToken, onConnect: true, silent: false })
             .then(() => {
-              toast(L('Cloudflare 已连接 · 免费 AI 与云端设置同步已启用', 'Cloudflare connected · Free AI & Auto Cloud Save active!'), { type: 'success' });
+              if (state.config.token && typeof syncCFConfigToNotion === 'function') {
+                syncCFConfigToNotion({ workerUrl, workerToken, r2PublicBase, silent: true });
+              }
+              toast(L('Cloudflare 配置已保存并同步写入 Notion 与云端！', 'Cloudflare connected & saved to Notion and Cloud!'), { type: 'success' });
             });
         } else {
           toast(L('Cloudflare Worker 配置已保存', 'Cloudflare Worker config saved'), { type: 'success' });
         }
         break;
       }
+      case 'cf-sync-to-notion': {
+        const wUrl = String(ui.subview?.querySelector('.cf-worker-url')?.value ?? state.config.cf?.workerUrl ?? '').trim();
+        const wTok = String(ui.subview?.querySelector('.cf-worker-token')?.value ?? state.config.cf?.workerToken ?? '').trim();
+        const r2Base = String(ui.subview?.querySelector('.cf-r2-base')?.value ?? state.config.cf?.r2PublicBase ?? '').trim();
+        if (wUrl || wTok) {
+          saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl: wUrl, workerToken: wTok, r2PublicBase: r2Base }) }, { fromCloudSync: true });
+        }
+        syncCFConfigToNotion({ workerUrl: wUrl, workerToken: wTok, r2PublicBase: r2Base, silent: false });
+        break;
+      }
+      case 'cf-pull-from-notion':
+        pullCFConfigFromNotion('', { forcePull: true, silent: false });
+        break;
       case 'toggle-cf-auto-sync': {
         const nextAuto = state.config.cf?.autoCloudSync === false;
         saveConfig({ cf: Object.assign({}, state.config.cf, { autoCloudSync: nextAuto }) }, { fromCloudSync: true });
@@ -17596,6 +17979,7 @@
             saveConfig({ cf: Object.assign({}, state.config.cf, { mailActiveAddress: addrToCopy }) });
             if (state.view === 'settings' && state.settingsPage === 'cf-mail') refreshSettingsView();
           }
+          if (typeof markTempMailActiveWindow === 'function') markTempMailActiveWindow();
           copyText(addrToCopy);
           toast(L(`邮箱地址已复制：${addrToCopy}`, 'Email address copied'), { type: 'success' });
         }
@@ -18023,10 +18407,16 @@
         }
         saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2Enabled: true }) }, { fromCloudSync: true });
         renderToolsPane();
+        if (state.config.token && typeof syncCFConfigToNotion === 'function') {
+          syncCFConfigToNotion({ workerUrl, workerToken, silent: true });
+        }
         pullAndMergeAutoCloudSettings({ workerUrl, workerToken, onConnect: true, silent: false })
           .then(() => {
+            if (state.config.token && typeof syncCFConfigToNotion === 'function') {
+              syncCFConfigToNotion({ workerUrl, workerToken, silent: true });
+            }
             renderToolsPane();
-            toast(L('Cloudflare 云端工具、免费 AI 与云端设置同步已启用！', 'Cloudflare Companion, Free AI & Auto Sync enabled!'), { type: 'success' });
+            toast(L('Cloudflare 云端工具已启用，并已同步备份至 Notion！', 'Cloudflare Companion enabled & backed up to Notion!'), { type: 'success' });
           });
         break;
       }
@@ -18346,6 +18736,11 @@
       scheduleOrbTooltip(false);
     });
 
+    ui.panel.addEventListener('pointerdown', onPanelHeadPointerDown);
+    ui.panel.addEventListener('pointermove', onPanelHeadPointerMove);
+    ui.panel.addEventListener('pointerup', onPanelHeadPointerEnd);
+    ui.panel.addEventListener('pointercancel', onPanelHeadPointerEnd);
+
     ui.root.addEventListener('input', onInput);
     ui.root.addEventListener('change', onChange);
     ui.root.addEventListener('keydown', onRootKeyDown);
@@ -18358,14 +18753,14 @@
     };
     window.addEventListener('pagehide', flushDrafts);
     window.addEventListener('beforeunload', flushDrafts);
-    document.addEventListener('pointerdown', onDocumentPointerDown, true);
-    document.addEventListener('pointerup', onDocumentPointerUp, true);
-    document.addEventListener('pointercancel', settleSelectionPointer, true);
-    window.addEventListener('blur', settleSelectionPointer);
+    document.addEventListener('pointerdown', onDocumentPointerDown, { capture: true, passive: true });
+    document.addEventListener('pointerup', onDocumentPointerUp, { capture: true, passive: true });
+    document.addEventListener('pointercancel', settleSelectionPointer, { capture: true, passive: true });
+    window.addEventListener('blur', settleSelectionPointer, { passive: true });
     document.addEventListener('keyup', onDocumentKeyUp, true);
-    document.addEventListener('selectionchange', onDocumentSelectionChange, true);
+    document.addEventListener('selectionchange', onDocumentSelectionChange, { capture: true, passive: true });
     window.addEventListener('resize', onWindowResize, { passive: true });
-    window.addEventListener('scroll', onWindowScroll, true);
+    window.addEventListener('scroll', onWindowScroll, { capture: true, passive: true });
 
     try {
       const media = window.matchMedia('(prefers-color-scheme: dark)');
@@ -18455,10 +18850,6 @@
         if (tokEl) tokEl.value = parsed.workerToken;
         toast(L('已识别一键连接口令，点击「保存配置」即可连接！', 'Parsed quick-connect string! Click Save.'), { type: 'success' });
       }
-      const workerUrl = String(urlEl?.value ?? state.config.cf?.workerUrl ?? '').trim();
-      const workerToken = String(tokEl?.value ?? state.config.cf?.workerToken ?? '').trim();
-      const r2PublicBase = String(ui.subview?.querySelector('.cf-r2-base')?.value ?? state.config.cf?.r2PublicBase ?? '').trim();
-      saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2PublicBase }) }, { fromCloudSync: true });
       return;
     }
 
@@ -18888,7 +19279,11 @@
     }
     if (ui.subview.classList.contains('open')) {
       event.preventDefault();
-      closeSubView();
+      if (state.view === 'settings' && state.settingsPage) {
+        popSettingsPageNav();
+      } else {
+        closeSubView();
+      }
       return;
     }
     if (state.mini.open) {
@@ -18906,7 +19301,7 @@
       hideSelectionPill();
       return;
     }
-    if (state.panelOpen) {
+    if (state.panelOpen && (!state.config.panelPinned || (event.composedPath?.() || []).includes(ui.host))) {
       event.preventDefault();
       closePanel();
     }
@@ -18923,7 +19318,7 @@
     state.selectionGuardUntil = 0;
     if (event.button !== undefined && event.button !== 0) return;
 
-    if (state.panelOpen && state.config.autoHidePanel) {
+    if (state.panelOpen && state.config.autoHidePanel && !state.config.panelPinned) {
       closePanel();
     }
     if (state.mini.open) closeMini();
@@ -18980,15 +19375,38 @@
   }
 
   function onWindowScroll(event) {
+    const pillOpen = Boolean(ui.selectPill?.classList.contains('open'));
+    const imgPillVisible = Boolean(ui.imgGrabPill && !ui.imgGrabPill.hidden);
+    if (!pillOpen && !imgPillVisible) return;
     const path = event.composedPath?.() || [];
     if (path.includes(ui.host)) return;
-    hideSelectionUi();
-    hideImgGrabPill();
+    if (pillOpen) hideSelectionUi();
+    if (imgPillVisible) hideImgGrabPill();
   }
 
   // ---------------------------------------------------------------------------
   // Cloudflare Ecosystem Integration (#1, #3, #4, #5, #6, #8, #9)
   // ---------------------------------------------------------------------------
+
+  const PERF_VERSION_COOLDOWN_MS = 15 * 60 * 1000;
+  const PERF_CLOUD_PULL_COOLDOWN_MS = 5 * 60 * 1000;
+  const PERF_MAIL_DOMAIN_CHECK_MS = 30 * 60 * 1000;
+  const PERF_MAIL_HOT_WINDOW_MS = 10 * 60 * 1000;
+
+  function readPerfState() {
+    const raw = storage.get(APP.perfKey, null);
+    return raw && typeof raw === 'object' ? raw : {};
+  }
+
+  function patchPerfState(patch) {
+    if (!patch || typeof patch !== 'object') return;
+    const next = Object.assign({}, readPerfState(), patch);
+    storage.set(APP.perfKey, next);
+  }
+
+  function markTempMailActiveWindow(durationMs = PERF_MAIL_HOT_WINDOW_MS) {
+    patchPerfState({ mailBoostUntil: Date.now() + durationMs });
+  }
 
   function normalizeWorkerBase(url) {
     const raw = String(url || '').trim().replace(/\/+$/, '');
@@ -19192,6 +19610,15 @@
       }) : [];
       state.cfRuntime.r2Items = list;
       state.cfRuntime.r2Loaded = true;
+      if (
+        !list.length
+        || (state.cfRuntime.lastR2Key && !list.some((x) => x.key === state.cfRuntime.lastR2Key))
+        || (state.cfRuntime.lastR2Url && !list.some((x) => x.url === state.cfRuntime.lastR2Url))
+      ) {
+        state.cfRuntime.lastR2Key = '';
+        state.cfRuntime.lastR2Url = '';
+        state.cfRuntime.lastR2Markdown = '';
+      }
     } catch (err) {
       if (!options.silent) {
         toast(err.message || L('加载图床列表失败', 'Failed to load R2 gallery'), { type: 'error' });
@@ -19246,11 +19673,16 @@
         try {
           const res = await cfWorkerRequest('PATCH', '/api/r2/item', { key: item.key, name: nextName });
           const updatedMd = `![${nextName.replace(/[\[\]]/g, '')}](${item.url})`;
+          const finalMd = res.markdown || updatedMd;
           state.cfRuntime.r2Items = (state.cfRuntime.r2Items || []).map((x) => (
-            x.key === item.key ? Object.assign({}, x, { name: nextName, markdown: res.markdown || updatedMd }) : x
+            x.key === item.key ? Object.assign({}, x, { name: nextName, markdown: finalMd }) : x
           ));
+          if (state.cfRuntime.lastR2Key === item.key || (item.url && String(state.cfRuntime.lastR2Markdown || '').includes(item.url))) {
+            state.cfRuntime.lastR2Markdown = finalMd;
+          }
           closeDialog();
           if (state.view === 'settings' && state.settingsPage === 'cf-r2-gallery') refreshSettingsView();
+          if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
           toast(L('图片名称已更新', 'Image renamed'), { type: 'success' });
         } catch (err) {
           toast(err.message || L('修改名称失败', 'Rename failed'), { type: 'error' });
@@ -19273,6 +19705,16 @@
         try {
           await cfWorkerRequest('DELETE', `/api/r2/item?key=${encodeURIComponent(item.key)}`);
           state.cfRuntime.r2Items = (state.cfRuntime.r2Items || []).filter((x) => x.key !== item.key);
+          if (
+            !state.cfRuntime.r2Items.length
+            || state.cfRuntime.lastR2Key === item.key
+            || (item.url && String(state.cfRuntime.lastR2Markdown || '').includes(item.url))
+            || (item.key && String(state.cfRuntime.lastR2Markdown || '').includes(item.key))
+          ) {
+            state.cfRuntime.lastR2Key = '';
+            state.cfRuntime.lastR2Url = '';
+            state.cfRuntime.lastR2Markdown = '';
+          }
           if (state.view === 'settings' && state.settingsPage === 'cf-r2-gallery') refreshSettingsView();
           if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
           toast(L('已从 Cloudflare R2 存储桶彻底物理删除', 'Permanently deleted from Cloudflare R2'), { type: 'success' });
@@ -19308,6 +19750,7 @@
     if (btn) btn.disabled = true;
     try {
       const uploaded = await uploadFileToCFR2(file);
+      state.cfRuntime.lastR2Key = uploaded.key || '';
       state.cfRuntime.lastR2Url = uploaded.url;
       state.cfRuntime.lastR2Markdown = uploaded.markdown;
       await copyText(uploaded.markdown);
@@ -19534,6 +19977,7 @@
         })
       });
       await copyText(address);
+      markTempMailActiveWindow();
       startTempMailAutoPoll();
       toast(L(`已生成并复制临时邮箱：${address}`, `Generated & copied: ${address}`), { type: 'success' });
     } catch (err) {
@@ -19565,6 +20009,7 @@
     });
     if (state.view === 'settings' && state.settingsPage === 'cf-mail') refreshSettingsView();
     if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+    startTempMailAutoPoll();
     if (cfWorkerReady()) {
       cfWorkerRequest('DELETE', `/api/mail/address?address=${encodeURIComponent(target)}`).catch(() => {});
     }
@@ -19588,7 +20033,8 @@
         mailActiveAddress: target
       })
     });
-    state.settingsPage = 'cf-mail-inbox';
+    markTempMailActiveWindow();
+    pushSettingsPageNav('cf-mail-inbox');
     renderSettingsCurrent();
     openSubView('settings');
     refreshTempMailInbox({ address: target, page: state.cfRuntime.mailPage || 1, silent: false });
@@ -19599,7 +20045,7 @@
     if (!msg) return;
     state.cfRuntime.mailDetailId = msg.id;
     state.cfRuntime.mailDetailView = hasEmailHtml(msg) ? 'html' : 'text';
-    state.settingsPage = 'cf-mail-detail';
+    pushSettingsPageNav('cf-mail-detail');
     renderSettingsCurrent();
     openSubView('settings');
   }
@@ -19619,6 +20065,9 @@
       };
       if (state.settingsPage === 'cf-mail-detail') {
         state.cfRuntime.mailDetailId = '';
+        if (Array.isArray(state.settingsNavStack) && state.settingsNavStack[state.settingsNavStack.length - 1] === 'cf-mail-inbox') {
+          state.settingsNavStack.pop();
+        }
         state.settingsPage = 'cf-mail-inbox';
       }
       refreshSettingsView();
@@ -19634,6 +20083,7 @@
       toast(L('请先生成一个临时邮箱地址', 'Generate a temp email first'), { type: 'error' });
       return;
     }
+    markTempMailActiveWindow();
     const candidates = Array.from(document.querySelectorAll(
       'input[type="email"]:not([disabled]):not([readonly]), input[name*="email" i]:not([disabled]), input[name*="mail" i]:not([disabled]), input[id*="email" i]:not([disabled]), input[placeholder*="邮箱"], input[placeholder*="email" i]'
     )).filter((el) => el.getClientRects().length > 0);
@@ -19762,8 +20212,18 @@
         clearInterval(tempMailPollTimer);
         return;
       }
+      // Only poll in the single active/focused browser window unless NCF panel is currently open
+      if (!state.panelOpen && typeof document.hasFocus === 'function' && !document.hasFocus()) return;
+      const now = Date.now();
+      const perf = readPerfState();
+      const isHot = Boolean(state.panelOpen || now < Number(perf.mailBoostUntil || 0));
+      const minGap = isHot ? 13000 : 85000;
+      if (now - Number(perf.lastMailPollAt || 0) < minGap) return;
+      patchPerfState({ lastMailPollAt: now });
       refreshTempMailInbox({ silent: true });
-      syncTempMailAddresses({ silent: true });
+      if (state.panelOpen && (state.tab === 'tools' || state.settingsPage === 'cf-mail')) {
+        syncTempMailAddresses({ silent: true });
+      }
     }, 15000);
   }
 
@@ -19783,7 +20243,7 @@
   }
 
   function resolveUpdateOrigin() {
-    return normalizeWorkerBase(state.config?.cf?.workerUrl) || APP.defaultUpdateOrigin || 'https://nqc.mcxlike.com';
+    return normalizeWorkerBase(state.config?.cf?.workerUrl) || APP.defaultUpdateOrigin;
   }
 
   function fetchPublicUrlText(url, timeout = 20000) {
@@ -19818,6 +20278,20 @@
   async function checkScriptVersion(options = {}) {
     const origin = resolveUpdateOrigin();
     if (!origin) return;
+    if (options.silent && !options.force) {
+      const vCache = readPerfState().versionCache;
+      if (
+        vCache
+        && vCache.origin === origin
+        && vCache.localVersion === APP.version
+        && vCache.data
+        && Date.now() - Number(vCache.checkedAt || 0) < PERF_VERSION_COOLDOWN_MS
+      ) {
+        Object.assign(state.versionInfo, vCache.data, { checkedAt: Number(vCache.checkedAt), error: '' });
+        if (typeof refreshVersionBadgeDom === 'function') refreshVersionBadgeDom();
+        return;
+      }
+    }
     state.versionInfo.checking = true;
     state.versionInfo.error = '';
     if (state.view === 'settings' && state.settingsPage === 'cf-version') refreshSettingsView();
@@ -19826,8 +20300,9 @@
       const data = JSON.parse(raw || '{}');
       const remoteVer = String(data.version || '').trim().replace(/^v/i, '');
       const hasUpdate = Boolean(remoteVer && compareSemver(remoteVer, APP.version) > 0);
-      Object.assign(state.versionInfo, {
-        checkedAt: Date.now(),
+      const checkedAt = Date.now();
+      const snapshot = {
+        checkedAt,
         remoteVersion: remoteVer,
         hasUpdate,
         updatedAt: Number(data.updatedAt) || 0,
@@ -19838,6 +20313,15 @@
         size: Number(data.size) || 0,
         history: Array.isArray(data.history) ? data.history : [],
         error: ''
+      };
+      Object.assign(state.versionInfo, snapshot);
+      patchPerfState({
+        versionCache: {
+          origin,
+          localVersion: APP.version,
+          checkedAt,
+          data: snapshot
+        }
       });
       if (typeof refreshVersionBadgeDom === 'function') refreshVersionBadgeDom();
       if (!options.silent) {
@@ -20214,6 +20698,7 @@
         meta: state.meta || {}
       }, { workerUrl, workerToken });
       state.cfRuntime.lastAutoSyncAt = Number(res?.updatedAt) || updatedAt;
+      patchPerfState({ lastAutoCloudPullAt: Date.now(), lastAutoCloudWorker: workerUrl });
       if (!options.silent) {
         toast(L('全部设置已保存至 Cloudflare 云端', 'All settings saved to Cloudflare!'), { type: 'success' });
       }
@@ -20280,11 +20765,30 @@
     const workerToken = String(options.workerToken ?? state.config?.cf?.workerToken ?? '').trim();
     if (!workerUrl || !workerToken) return false;
     if (!options.forcePull && state.config?.cf?.autoCloudSync === false) return false;
+    if (options.bootAuto && !options.forcePull && !options.onConnect && state.config?.token && state.config?.databaseId) {
+      const perf = readPerfState();
+      if (perf.lastAutoCloudWorker === workerUrl && Date.now() - Number(perf.lastAutoCloudPullAt || 0) < PERF_CLOUD_PULL_COOLDOWN_MS) {
+        return true;
+      }
+    }
 
     state.cfRuntime.autoSyncBusy = true;
     if (!options.silent && state.view === 'settings') refreshSettingsView();
     try {
+      // Auto-sync Worker's configured MAIL_DOMAIN if local mailDomain is still empty (cached 30 min across tabs)
+      const perfBefore = readPerfState();
+      if (options.onConnect || (!state.config?.cf?.mailDomain && Date.now() - Number(perfBefore.mailDomainCheckedAt || 0) >= PERF_MAIL_DOMAIN_CHECK_MS)) {
+        try {
+          const pingRes = await cfWorkerRequest('GET', '/api/ping', undefined, { workerUrl, workerToken });
+          patchPerfState({ mailDomainCheckedAt: Date.now() });
+          const serverMailDomain = String(pingRes?.capabilities?.mailDomain || '').trim();
+          if (serverMailDomain && !state.config?.cf?.mailDomain) {
+            saveConfig({ cf: Object.assign({}, state.config.cf, { mailDomain: serverMailDomain }) }, { fromCloudSync: true });
+          }
+        } catch (_) {}
+      }
       const res = await cfWorkerRequest('GET', '/api/settings', undefined, { workerUrl, workerToken });
+      patchPerfState({ lastAutoCloudPullAt: Date.now(), lastAutoCloudWorker: workerUrl });
       if (!res?.hasSettings || !res?.settings) {
         // Cloud has no settings yet -> immediately back up current local settings to CF KV!
         await pushAutoCloudSettingsNow({ silent: true, workerUrl, workerToken });
@@ -20459,6 +20963,265 @@
       return false;
     } finally {
       state.cfRuntime.autoSyncBusy = false;
+      if (!options.silent && state.view === 'settings') refreshSettingsView();
+    }
+  }
+
+  // [#8 Notion] Store & Recover Cloudflare Worker Config inside User's Notion (`⚙️ NCF 系统配置`)
+  function buildNotionConfigBlocks(payload) {
+    const cf = payload.cf || {};
+    const summaryLines = [
+      '🔒 NCF 云端配置中心（由油猴脚本自动读写，请勿公开分享此页面）',
+      `• Worker 地址：${cf.workerUrl || '未设置'}`,
+      `• R2 自定义域名：${cf.r2PublicBase || '留空（默认走 Worker /r2/ 代理）'}`,
+      `• 关联速记库：${payload.databaseTitle || '速记收件箱'}${payload.databaseId ? ` (${payload.databaseId})` : ''}`,
+      `• 最近同步：${new Date(payload.updatedAt || Date.now()).toLocaleString('zh-CN', { hour12: false })}`
+    ].join('\n');
+    const jsonStr = JSON.stringify(payload, null, 2);
+    return [
+      {
+        object: 'block',
+        type: 'callout',
+        callout: {
+          rich_text: plainRichText(summaryLines),
+          icon: { type: 'emoji', emoji: '⚙️' },
+          color: 'gray_background'
+        }
+      },
+      {
+        object: 'block',
+        type: 'code',
+        code: {
+          language: 'json',
+          rich_text: plainRichText(jsonStr)
+        }
+      }
+    ];
+  }
+
+  async function findExistingNotionConfigPage(api, preferredId = '') {
+    if (!api) return null;
+    if (preferredId) {
+      try {
+        const pg = await api.retrievePage(preferredId);
+        if (pg && pg.object === 'page' && !pg.archived && !pg.in_trash) return pg;
+      } catch (_) {}
+    }
+    const res = await api.search('NCF 系统配置', {
+      filter: { property: 'object', value: 'page' },
+      pageSize: 25
+    });
+    const list = (res.results || []).filter((p) => p && p.object === 'page' && !p.archived && !p.in_trash);
+    return list.find((p) => {
+      const t = titleOfPage(p);
+      return t === APP.notionConfigTitle || t.includes('NCF 系统配置');
+    }) || null;
+  }
+
+  async function syncCFConfigToNotion(options = {}) {
+    const token = String(options.token || state.config?.token || '').replace(/^Bearer\s+/i, '').trim();
+    if (!token) {
+      if (!options.silent) toast(L('请先连接 Notion API 令牌', 'Connect Notion token first'), { type: 'error' });
+      return false;
+    }
+    const workerUrl = normalizeWorkerBase(options.workerUrl ?? state.config?.cf?.workerUrl ?? '');
+    const workerToken = String(options.workerToken ?? state.config?.cf?.workerToken ?? '').trim();
+    const r2PublicBase = String(options.r2PublicBase ?? state.config?.cf?.r2PublicBase ?? '').trim();
+    if (!workerUrl && !workerToken && !state.config?.databaseId) return false;
+
+    state.cfRuntime.notionConfigBusy = true;
+    if (!options.silent && state.view === 'settings') refreshSettingsView();
+    try {
+      const api = (state.api && state.api.token === token) ? state.api : new NotionAPI(token);
+      const updatedAt = Date.now();
+      const payload = {
+        schema: 'ncf.notion.config.v1',
+        updatedAt,
+        databaseId: state.config?.databaseId || '',
+        databaseTitle: state.config?.databaseTitle || '速记收件箱',
+        databaseUrl: state.config?.databaseUrl || '',
+        parentPageId: state.config?.parentPageId || '',
+        parentPageTitle: state.config?.parentPageTitle || '',
+        saveTargets: state.config?.saveTargets || [],
+        cf: {
+          workerUrl,
+          workerToken,
+          r2PublicBase,
+          r2Enabled: Boolean(state.config?.cf?.r2Enabled || workerUrl),
+          mailDomain: String(state.config?.cf?.mailDomain || '').trim()
+        }
+      };
+      const newBlocks = buildNotionConfigBlocks(payload);
+      let cfgPage = await findExistingNotionConfigPage(api, state.config?.notionConfigPageId || '');
+
+      if (cfgPage) {
+        const childrenRes = await api.retrieveBlockChildren(cfgPage.id, { pageSize: 50 });
+        const blocks = (childrenRes.results || []).filter((b) => !b.archived && !b.in_trash);
+        const existingCallout = blocks.find((b) => b.type === 'callout');
+        const existingCode = blocks.find((b) => b.type === 'code' && richTextToPlain(b.code?.rich_text || []).includes('ncf.notion.config.v1'));
+        if (existingCallout && existingCode) {
+          await Promise.all([
+            api.updateBlock(existingCallout.id, { callout: newBlocks[0].callout }),
+            api.updateBlock(existingCode.id, { code: newBlocks[1].code })
+          ]);
+        } else {
+          await api.appendBlockChildren(cfgPage.id, newBlocks);
+        }
+      } else {
+        // Resolve parentPageId: try config.parentPageId, or retrieve database parent, or fall back to database itself
+        let parentPageId = state.config?.parentPageId || '';
+        if (!parentPageId && state.config?.databaseId) {
+          try {
+            const dbObj = state.database || await api.retrieveDatabase(state.config.databaseId);
+            if (dbObj?.parent?.type === 'page_id' && dbObj.parent.page_id) {
+              parentPageId = dbObj.parent.page_id;
+            }
+          } catch (_) {}
+        }
+        if (parentPageId) {
+          try {
+            cfgPage = await api.createPage({
+              parent: { type: 'page_id', page_id: parentPageId },
+              icon: { type: 'emoji', emoji: '⚙️' },
+              properties: {
+                title: { title: [{ type: 'text', text: { content: APP.notionConfigTitle } }] }
+              },
+              children: newBlocks
+            });
+          } catch (_) {
+            cfgPage = null;
+          }
+        }
+        if (!cfgPage && state.config?.databaseId) {
+          const dbObj = state.database || await api.retrieveDatabase(state.config.databaseId);
+          const schema = state.schema || resolveSchema(dbObj);
+          const titleKey = schema?.titleName || '标题';
+          cfgPage = await api.createPage({
+            parent: { database_id: state.config.databaseId },
+            icon: { type: 'emoji', emoji: '⚙️' },
+            properties: {
+              [titleKey]: { title: [{ type: 'text', text: { content: APP.notionConfigTitle } }] }
+            },
+            children: newBlocks
+          });
+        }
+      }
+
+      if (cfgPage?.id) {
+        saveConfig({ notionConfigPageId: cfgPage.id }, { fromCloudSync: true });
+        state.cfRuntime.lastNotionConfigAt = updatedAt;
+        if (!options.silent) {
+          toast(L('Worker 地址、访问密钥与 R2 配置已写入 Notion！', 'Saved CF Worker config into your Notion!'), { type: 'success' });
+        }
+        return true;
+      }
+      if (!options.silent) {
+        toast(L('未找到可写入的 Notion 页面权限，请先连接速记库', 'No writable Notion page found'), { type: 'error' });
+      }
+      return false;
+    } catch (err) {
+      if (!options.silent) {
+        toast(err.message || L('写入 Notion 配置失败', 'Failed to sync config to Notion'), { type: 'error' });
+      }
+      return false;
+    } finally {
+      state.cfRuntime.notionConfigBusy = false;
+      if (!options.silent && state.view === 'settings') refreshSettingsView();
+    }
+  }
+
+  async function pullCFConfigFromNotion(overrideToken = '', options = {}) {
+    const token = String(overrideToken || state.config?.token || '').replace(/^Bearer\s+/i, '').trim();
+    if (!token) {
+      if (!options.silent) toast(L('本机尚未保存 Notion API 令牌', 'No local Notion token found'), { type: 'error' });
+      return null;
+    }
+    state.cfRuntime.notionConfigBusy = true;
+    if (!options.silent && state.view === 'settings') refreshSettingsView();
+    try {
+      const api = (state.api && state.api.token === token) ? state.api : new NotionAPI(token);
+      const cfgPage = await findExistingNotionConfigPage(api, state.config?.notionConfigPageId || '');
+      if (!cfgPage) {
+        if (!options.silent) {
+          toast(L('Notion 中暂未找到「⚙️ NCF 系统配置」页，请先保存一次配置', 'No NCF config page found in Notion yet'), { type: 'error' });
+        }
+        return null;
+      }
+      const childrenRes = await api.retrieveBlockChildren(cfgPage.id, { pageSize: 50 });
+      const blocks = (childrenRes.results || []).filter((b) => !b.archived && !b.in_trash);
+      let parsedPayload = null;
+      for (const b of blocks) {
+        if (b.type !== 'code') continue;
+        const txt = richTextToPlain(b.code?.rich_text || '').trim();
+        if (!txt.includes('ncf.notion.config.v1')) continue;
+        try {
+          parsedPayload = JSON.parse(txt);
+          break;
+        } catch (_) {}
+      }
+      if (!parsedPayload) {
+        if (!options.silent) {
+          toast(L('Notion 配置页数据格式为空或无效', 'Notion config block is empty'), { type: 'error' });
+        }
+        return null;
+      }
+
+      const nCf = parsedPayload.cf || {};
+      const nextWorkerUrl = normalizeWorkerBase(nCf.workerUrl || state.config?.cf?.workerUrl || '');
+      const nextWorkerToken = String(nCf.workerToken || state.config?.cf?.workerToken || '').trim();
+      const nextR2Base = String(nCf.r2PublicBase ?? state.config?.cf?.r2PublicBase ?? '').trim();
+      const nextDbId = String(state.config?.databaseId || parsedPayload.databaseId || '').trim();
+      const nextTargets = Array.isArray(parsedPayload.saveTargets) && parsedPayload.saveTargets.length
+        ? parsedPayload.saveTargets
+        : (state.config?.saveTargets || []);
+
+      saveConfig({
+        token,
+        notionConfigPageId: cfgPage.id,
+        databaseId: options.forcePull ? (parsedPayload.databaseId || nextDbId) : nextDbId,
+        databaseTitle: parsedPayload.databaseTitle || state.config?.databaseTitle || '速记收件箱',
+        databaseUrl: parsedPayload.databaseUrl || state.config?.databaseUrl || '',
+        parentPageId: parsedPayload.parentPageId || state.config?.parentPageId || '',
+        parentPageTitle: parsedPayload.parentPageTitle || state.config?.parentPageTitle || '',
+        welcomeDismissed: Boolean(nextDbId || state.config?.welcomeDismissed),
+        saveTargets: nextTargets,
+        cf: Object.assign({}, state.config?.cf || CF_DEFAULTS, {
+          workerUrl: options.forcePull ? (normalizeWorkerBase(nCf.workerUrl) || nextWorkerUrl) : nextWorkerUrl,
+          workerToken: options.forcePull ? (String(nCf.workerToken || '').trim() || nextWorkerToken) : nextWorkerToken,
+          r2PublicBase: options.forcePull ? String(nCf.r2PublicBase || '').trim() : nextR2Base,
+          r2Enabled: Boolean(nCf.r2Enabled ?? state.config?.cf?.r2Enabled ?? nextWorkerUrl),
+          mailDomain: String(nCf.mailDomain || state.config?.cf?.mailDomain || '').trim()
+        })
+      }, { fromCloudSync: true });
+
+      state.cfRuntime.lastNotionConfigAt = Number(parsedPayload.updatedAt) || Date.now();
+      state.api = api;
+      if (state.config.databaseId) {
+        state.ready = false;
+        ensureReady({ refresh: true, silent: true }).catch(() => {});
+      }
+      if (cfWorkerReady()) {
+        await pullAndMergeAutoCloudSettings({
+          workerUrl: state.config.cf.workerUrl,
+          workerToken: state.config.cf.workerToken,
+          onConnect: true,
+          silent: true
+        });
+      }
+      renderComposer();
+      if (state.view === 'settings') refreshSettingsView();
+      if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+      if (!options.silent) {
+        toast(L('已从 Notion 自动恢复 Worker 地址、密钥与 R2 配置！', 'Recovered CF Worker config from Notion!'), { type: 'success' });
+      }
+      return parsedPayload;
+    } catch (err) {
+      if (!options.silent) {
+        toast(err.message || L('从 Notion 读取配置失败', 'Failed to pull config from Notion'), { type: 'error' });
+      }
+      return null;
+    } finally {
+      state.cfRuntime.notionConfigBusy = false;
       if (!options.silent && state.view === 'settings') refreshSettingsView();
     }
   }
@@ -20703,7 +21466,7 @@
   // ---------------------------------------------------------------------------
 
   function openCFSettingsPage(page) {
-    state.settingsPage = page;
+    pushSettingsPageNav(page);
     renderSettingsCurrent();
     openSubView('settings');
     if (page === 'cf-cron' && cfWorkerReady()) {
@@ -20711,12 +21474,13 @@
     } else if (page === 'cf-r2-gallery' && cfWorkerReady()) {
       loadR2GalleryItems({ silent: Boolean(state.cfRuntime.r2Loaded) });
     } else if (page === 'cf-mail' && cfWorkerReady()) {
+      markTempMailActiveWindow();
       syncTempMailAddresses({ silent: true });
       if (state.config.cf?.mailActiveAddress) {
         refreshTempMailInbox({ address: state.config.cf.mailActiveAddress, silent: true });
       }
     } else if (page === 'cf-version') {
-      checkScriptVersion({ silent: true });
+      checkScriptVersion({ silent: true, force: true });
     }
   }
 
@@ -20779,6 +21543,30 @@
                 </button>
                 <button class="btn-secondary" data-action="cf-settings-pull-now" ${state.cfRuntime.autoSyncBusy ? 'disabled' : ''}>
                   ${icon('download', 12)} 从云端恢复设置
+                </button>
+              </div>
+            </div>
+          ` : ''}
+        </div>
+
+        <div class="settings-subhead">${L('Notion 配置中心联动（免重复输入 Worker 密钥）', 'Notion Config Bootstrap')}</div>
+        <div class="settings-card">
+          <div class="settings-row">
+            <span class="row-icon">${icon('database', 14)}</span>
+            <div class="row-main">
+              <div class="row-title">${L('将 Worker 地址 / 密钥 / R2 域名保存在 Notion', 'Store CF Worker Config in Notion')}</div>
+              <div class="row-sub">${L('Notion 令牌保存在本地全网页通用存储中；上方 CF 配置会自动存入你的 Notion「⚙️ NCF 系统配置」页。后续版本更新或重装只需本地有 Notion 令牌即可自动拉回 CF 配置', 'Saves Worker URL, AUTH_TOKEN & R2 domain to a private Notion page so any update or browser with your Notion token auto-recovers CF settings')}${state.cfRuntime.lastNotionConfigAt ? ` · 最近写入：${escapeHTML(formatDateTime(state.cfRuntime.lastNotionConfigAt))}` : ''}</div>
+            </div>
+            <span class="row-badge${state.config.notionConfigPageId ? ' on' : ''}">${state.config.notionConfigPageId ? L('已关联', 'Linked') : (state.config.token ? L('待同步', 'Ready') : L('需先连 Notion', 'No Token'))}</span>
+          </div>
+          ${state.config.token ? `
+            <div class="blocklist-editor" style="padding-top:8px;border-top:1px solid var(--line)">
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <button class="btn-secondary" data-action="cf-sync-to-notion" ${state.cfRuntime.notionConfigBusy ? 'disabled' : ''}>
+                  ${state.cfRuntime.notionConfigBusy ? '<span class="spinner"></span> 处理中' : `${icon('upload', 12)} 同步 CF 配置到 Notion`}
+                </button>
+                <button class="btn-secondary" data-action="cf-pull-from-notion" ${state.cfRuntime.notionConfigBusy ? 'disabled' : ''}>
+                  ${icon('download', 12)} 从 Notion 读取 CF 配置
                 </button>
               </div>
             </div>
@@ -20928,8 +21716,8 @@
   }
 
   function buildMailApiEndpointsMeta() {
-    const base = normalizeWorkerBase(state.config?.cf?.workerUrl) || APP.defaultUpdateOrigin || 'https://nqc.mcxlike.com';
-    const dom = String(state.config?.cf?.mailDomain || 'mcxlike.com').trim().replace(/^@+/, '') || 'mcxlike.com';
+    const base = normalizeWorkerBase(state.config?.cf?.workerUrl) || APP.defaultUpdateOrigin || 'https://your-worker.workers.dev';
+    const dom = String(state.config?.cf?.mailDomain || 'example.com').trim().replace(/^@+/, '') || 'example.com';
     const sampleAddr = state.config?.cf?.mailActiveAddress || `nqc-demo@${dom}`;
     return {
       base,
@@ -21348,6 +22136,7 @@
     const loadingToast = toast(L('正在上传图片到 CF R2…', 'Uploading image to CF R2…'), { timeout: 20000 });
     try {
       const uploaded = await uploadFileToCFR2(file);
+      state.cfRuntime.lastR2Key = uploaded.key || '';
       state.cfRuntime.lastR2Url = uploaded.url;
       state.cfRuntime.lastR2Markdown = uploaded.markdown;
       await copyText(uploaded.markdown);
@@ -21560,7 +22349,7 @@
             <input type="file" class="tools-r2-file-input" accept="image/*" multiple hidden />
             <button type="button" class="tool-btn" data-action="tools-pick-r2-file">${icon('upload', 12)} 上传图片并复制 MD</button>
           </div>
-          ${state.cfRuntime.lastR2Markdown ? `
+          ${state.cfRuntime.lastR2Markdown && (!state.cfRuntime.r2Loaded || r2Count > 0) ? `
             <div class="share-result-box" style="margin-top:2px">
               <span class="share-result-url" data-i18n-skip>${escapeHTML(state.cfRuntime.lastR2Markdown)}</span>
               <button type="button" class="tool-btn" style="height:24px;padding:0 8px;font-size:10.5px" data-action="copy-last-r2-md">${icon('copy', 10)} 复制</button>
@@ -21623,7 +22412,7 @@
             <div class="row-title">Cloudflare 免费 AI 模型</div>
             <div class="row-sub">${ready ? `已自动启用 · 当前 ${escapeHTML(shortCFModelLabel(cf.aiModel || '@cf/meta/llama-3.3-70b-instruct-fp8-fast'))}` : '连接 CF 后自动免配置启用免费翻译与问答大模型'}</div>
           </div>
-          <button class="row-action" data-action="open-ai-settings" data-from="settings">${ready ? '切换模型' : '去配置'} ${icon('chevronRight', 11)}</button>
+          <button class="row-action" data-action="open-ai-settings" data-from="tools">${ready ? '切换模型' : '去配置'} ${icon('chevronRight', 11)}</button>
         </div>
       </div>
     `;
@@ -22163,6 +22952,7 @@
 
       if (targetMode === 'r2') {
         const uploaded = await uploadFileToCFR2(file);
+        state.cfRuntime.lastR2Key = uploaded.key || '';
         state.cfRuntime.lastR2Url = uploaded.url;
         state.cfRuntime.lastR2Markdown = uploaded.markdown;
         await copyText(uploaded.markdown);
@@ -23160,12 +23950,41 @@
       }
     }, true);
 
-    // Re-apply permanent highlights when async SPA/table content renders after initial load
-    if (typeof MutationObserver !== 'undefined' && document.body) {
-      const domObserver = new MutationObserver((mutations) => {
+    // Re-apply permanent highlights when async SPA/table content renders — ONLY attach observer on pages that actually have saved highlights!
+    syncHostHighlightObserver();
+    const onSpaRouteChange = () => {
+      syncHostHighlightObserver();
+      if (currentPageStoreEntry()?.highlights?.length) scheduleRestoreHighlights(300);
+    };
+    window.addEventListener('hashchange', onSpaRouteChange, { passive: true });
+    window.addEventListener('popstate', onSpaRouteChange, { passive: true });
+  }
+
+  let hostDomObserver = null;
+  let hostDomObserving = false;
+
+  function syncHostHighlightObserver() {
+    const shouldObserve = Boolean(
+      typeof MutationObserver !== 'undefined'
+      && document.body
+      && state.config.webHighlight !== false
+      && currentPageStoreEntry()?.highlights?.length
+    );
+    if (!shouldObserve) {
+      if (hostDomObserver && hostDomObserving) {
+        hostDomObserver.disconnect();
+        hostDomObserving = false;
+      }
+      return;
+    }
+    if (!hostDomObserver) {
+      hostDomObserver = new MutationObserver((mutations) => {
         if (state.config.webHighlight === false) return;
         const entry = currentPageStoreEntry();
-        if (!entry?.highlights?.length) return;
+        if (!entry?.highlights?.length) {
+          syncHostHighlightObserver();
+          return;
+        }
         for (const m of mutations) {
           if (m.addedNodes && m.addedNodes.length > 0) {
             const first = m.addedNodes[0];
@@ -23175,10 +23994,11 @@
           }
         }
       });
-      domObserver.observe(document.body, { childList: true, subtree: true });
     }
-    window.addEventListener('hashchange', () => scheduleRestoreHighlights(300));
-    window.addEventListener('popstate', () => scheduleRestoreHighlights(300));
+    if (!hostDomObserving) {
+      hostDomObserver.observe(document.body, { childList: true, subtree: true });
+      hostDomObserving = true;
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -23202,9 +24022,14 @@
       bindHostEnhancementEvents();
       setupStorageSync();
       setTimeout(() => {
-        restorePageHighlights();
+        const entry = currentPageStoreEntry();
+        if (entry?.highlights?.length) {
+          restorePageHighlights();
+          setTimeout(() => restorePageHighlights(), 1150);
+          setTimeout(() => restorePageHighlights(), 2950);
+        }
         refreshPageContextBanners();
-        const bm = currentPageStoreEntry()?.bookmark;
+        const bm = entry?.bookmark;
         if (bm && (bm.ratio > 0.05 || bm.postNumber) && !isHostBlocked(location.hostname)) {
           const pct = `${Math.round((bm.ratio || 0) * 100)}%`;
           const floorLabel = bm.postNumber ? ` · #${bm.postNumber}楼` : '';
@@ -23215,12 +24040,15 @@
           });
         }
       }, 450);
-      setTimeout(() => restorePageHighlights(), 1600);
-      setTimeout(() => restorePageHighlights(), 3400);
       startTempMailAutoPoll();
-      setTimeout(() => {
-        if (typeof cfWorkerReady === 'function' && cfWorkerReady() && typeof pullAndMergeAutoCloudSettings === 'function') {
-          pullAndMergeAutoCloudSettings({ silent: true });
+      setTimeout(async () => {
+        if (state.config.token && (!cfWorkerReady() || !state.config.databaseId) && typeof pullCFConfigFromNotion === 'function') {
+          await pullCFConfigFromNotion(state.config.token, { silent: true });
+        } else if (typeof cfWorkerReady === 'function' && cfWorkerReady() && typeof pullAndMergeAutoCloudSettings === 'function') {
+          await pullAndMergeAutoCloudSettings({ silent: true, bootAuto: true });
+          if (state.config.token && !state.config.notionConfigPageId && typeof syncCFConfigToNotion === 'function') {
+            syncCFConfigToNotion({ silent: true });
+          }
         }
       }, 650);
       setTimeout(() => {
@@ -23244,6 +24072,9 @@
           .then(async () => {
             saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2Enabled: true }) }, { fromCloudSync: true });
             await pullAndMergeAutoCloudSettings({ workerUrl, workerToken, onConnect: true, silent: true });
+            if (state.config.token && typeof syncCFConfigToNotion === 'function') {
+              syncCFConfigToNotion({ workerUrl, workerToken, silent: true });
+            }
             openPanel('tools', { allowDisconnected: true });
             renderToolsPane();
             toast(L('🎉 NCF 云端已自动连接成功！免费 AI 与云端设置保存已全部开启', 'NCF Cloud connected automatically!'), { type: 'success', duration: 6000 });
@@ -23322,6 +24153,7 @@
       openPanel,
       closePanel,
       togglePanel,
+      togglePanelPin,
       openSetup,
       closeSetup,
       openSettings,
@@ -23345,6 +24177,8 @@
       archiveLinuxDoTopic,
       pushAutoCloudSettingsNow,
       pullAndMergeAutoCloudSettings,
+      syncCFConfigToNotion,
+      pullCFConfigFromNotion,
       showMini(text, rect) {
         const safeRect = rect || {
           left: Math.max(24, window.innerWidth / 2 - 120),
@@ -23384,7 +24218,12 @@
         decryptConfigWithPassphrase,
         retrieveRelevantNotesForAI,
         dispatchForwardersForRecord,
-        sendToAnkiConnect
+        sendToAnkiConnect,
+        checkScriptVersion,
+        readPerfState,
+        patchPerfState,
+        syncHostHighlightObserver,
+        isHostHighlightObserving: () => hostDomObserving
       };
     }
   }

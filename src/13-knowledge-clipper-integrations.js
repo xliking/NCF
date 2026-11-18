@@ -532,6 +532,7 @@
 
       if (targetMode === 'r2') {
         const uploaded = await uploadFileToCFR2(file);
+        state.cfRuntime.lastR2Key = uploaded.key || '';
         state.cfRuntime.lastR2Url = uploaded.url;
         state.cfRuntime.lastR2Markdown = uploaded.markdown;
         await copyText(uploaded.markdown);
@@ -1529,12 +1530,41 @@
       }
     }, true);
 
-    // Re-apply permanent highlights when async SPA/table content renders after initial load
-    if (typeof MutationObserver !== 'undefined' && document.body) {
-      const domObserver = new MutationObserver((mutations) => {
+    // Re-apply permanent highlights when async SPA/table content renders — ONLY attach observer on pages that actually have saved highlights!
+    syncHostHighlightObserver();
+    const onSpaRouteChange = () => {
+      syncHostHighlightObserver();
+      if (currentPageStoreEntry()?.highlights?.length) scheduleRestoreHighlights(300);
+    };
+    window.addEventListener('hashchange', onSpaRouteChange, { passive: true });
+    window.addEventListener('popstate', onSpaRouteChange, { passive: true });
+  }
+
+  let hostDomObserver = null;
+  let hostDomObserving = false;
+
+  function syncHostHighlightObserver() {
+    const shouldObserve = Boolean(
+      typeof MutationObserver !== 'undefined'
+      && document.body
+      && state.config.webHighlight !== false
+      && currentPageStoreEntry()?.highlights?.length
+    );
+    if (!shouldObserve) {
+      if (hostDomObserver && hostDomObserving) {
+        hostDomObserver.disconnect();
+        hostDomObserving = false;
+      }
+      return;
+    }
+    if (!hostDomObserver) {
+      hostDomObserver = new MutationObserver((mutations) => {
         if (state.config.webHighlight === false) return;
         const entry = currentPageStoreEntry();
-        if (!entry?.highlights?.length) return;
+        if (!entry?.highlights?.length) {
+          syncHostHighlightObserver();
+          return;
+        }
         for (const m of mutations) {
           if (m.addedNodes && m.addedNodes.length > 0) {
             const first = m.addedNodes[0];
@@ -1544,8 +1574,9 @@
           }
         }
       });
-      domObserver.observe(document.body, { childList: true, subtree: true });
     }
-    window.addEventListener('hashchange', () => scheduleRestoreHighlights(300));
-    window.addEventListener('popstate', () => scheduleRestoreHighlights(300));
+    if (!hostDomObserving) {
+      hostDomObserver.observe(document.body, { childList: true, subtree: true });
+      hostDomObserving = true;
+    }
   }

@@ -858,6 +858,7 @@
       <div class="subview-head">
         <button class="back-btn" data-action="ai-back" aria-label="返回">${icon('chevronLeft', 17)}</button>
         <div class="subview-title">${title}</div>
+        ${renderPinBtnHtml()}
         <button class="icon-btn quiet" data-action="open-ai-settings" data-from="chat" title="AI 设置" aria-label="AI 设置">${icon('settings', 15)}</button>
         <button class="icon-btn quiet" data-action="close-panel" title="关闭" aria-label="关闭">${icon('close', 15)}</button>
       </div>
@@ -1381,7 +1382,7 @@
   function openAISettings(returnTo = 'chat') {
     const ai = state.ai;
     ai.view = 'settings';
-    ai.returnTo = returnTo === 'settings' ? 'settings' : 'chat';
+    ai.returnTo = returnTo === 'settings' ? 'settings' : (returnTo === 'tools' ? 'tools' : 'chat');
     ai.testStatus = '';
     ai.testError = '';
     ai.testResults = [];
@@ -1426,18 +1427,24 @@
     }
     if (ai.view === 'settings') {
       const returnTo = ai.returnTo;
-      ai.view = returnTo === 'settings' ? 'settings' : 'chat';
-      if (returnTo === 'settings') {
+      if (returnTo === 'tools') {
+        ai.view = 'chat';
+        closeSubView();
+        if (state.tab === 'tools' && typeof renderToolsPane === 'function') renderToolsPane();
+      } else if (returnTo === 'settings') {
+        ai.view = 'settings';
         state.view = 'settings';
         renderSettings();
       } else {
+        ai.view = 'chat';
         renderAIView();
       }
       return;
     }
     if (ai.detached) {
       ai.detached = false;
-      closePanel();
+      if (state.config.panelPinned) closeSubView();
+      else closePanel();
       return;
     }
     closeSubView();

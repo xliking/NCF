@@ -391,13 +391,18 @@ async function main() {
     console.warn(`⚠️ [6/7] Cron 配置跳过：${cronRes.data?.errors?.[0]?.message || cronRes.status}`);
   }
 
-  // 7. Rewrite updateURL/defaultUpdateOrigin for this user's own Worker & write directly to CF KV via REST API!
+  // 7. Rewrite updateURL/defaultUpdateOrigin/@connect for this user's own Worker & write directly to CF KV via REST API!
   const reachOrigin = publicOrigin || defaultWorkersOrigin;
   let customUserscript = fs.readFileSync(path.join(ROOT, 'notion-quick-capture.user.js'), 'utf8');
   if (reachOrigin) {
+    let reachHost = '';
+    try { reachHost = new URL(reachOrigin).hostname; } catch (_) {}
     customUserscript = customUserscript
       .replace(/https:\/\/nqc\.mcxlike\.com\/notion-quick-capture\.user\.js/g, `${reachOrigin}/ncf.user.js`)
       .replace(/defaultUpdateOrigin:\s*'https:\/\/nqc\.mcxlike\.com'/g, `defaultUpdateOrigin: '${reachOrigin}'`);
+    if (reachHost) {
+      customUserscript = customUserscript.replace(/\/\/ @connect\s+nqc\.mcxlike\.com/, `// @connect      ${reachHost}`);
+    }
   }
   const verMatch = /\/\/\s*@version\s+([^\s]+)/.exec(customUserscript);
   const version = verMatch ? verMatch[1].trim() : '1.2.2';

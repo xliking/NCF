@@ -4,7 +4,7 @@
 // @namespace    https://github.com/xliking/Notion_Quick_Capture
 // @homepage     https://github.com/xliking/Notion_Quick_Capture
 // @supportURL   https://github.com/xliking/Notion_Quick_Capture/issues
-// @version      1.2.3
+// @version      1.2.7
 // @updateURL    https://nqc.mcxlike.com/notion-quick-capture.user.js
 // @downloadURL  https://nqc.mcxlike.com/notion-quick-capture.user.js
 // @description  NCF（Notion × Cloudflare）一体化网页知识与云端效率工作台：网页划词存入 Notion、临时/永久原位高亮、断点续读书签、零配置 Cloudflare 免费 AI 流式问答与翻译、R2 永久图床管理、CF 临时邮箱接码（含 HTML 转译与开放 API）、全部设置自动云端持久化、Cron 多渠道定时推送与每日日报、阅后即焚短链、Linux.do 整帖归档及 Obsidian/飞书/企微/TG/Anki 联动。

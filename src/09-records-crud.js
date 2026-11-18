@@ -62,7 +62,8 @@
       const response = await state.api.queryDatabase(state.config.databaseId, payload);
       const records = (response.results || [])
         .filter((page) => page.object === 'page' && !page.archived && !page.in_trash)
-        .map((page) => recordFromPage(page, state.schema));
+        .map((page) => recordFromPage(page, state.schema))
+        .filter((record) => record.title !== APP.notionConfigTitle);
       persistMeta();
       if (!state.schema.createdName) {
         records.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
@@ -102,7 +103,8 @@
       const response = await state.api.queryDatabase(state.config.databaseId, payload);
       const more = (response.results || [])
         .filter((page) => page.object === 'page' && !page.archived && !page.in_trash)
-        .map((page) => recordFromPage(page, state.schema));
+        .map((page) => recordFromPage(page, state.schema))
+        .filter((record) => record.title !== APP.notionConfigTitle);
       persistMeta();
       const existing = new Set(state.records.map((record) => record.id));
       state.records = state.records.concat(more.filter((record) => !existing.has(record.id)));
@@ -857,6 +859,21 @@
       setup.token = token;
       setup.botName = me.name || 'Notion Integration';
       setup.workspaceName = me.bot?.workspace_name || me.workspace_name || '';
+
+      // Auto-recover database & Cloudflare Worker config from Notion (`⚙️ NCF 系统配置`) if not yet connected locally!
+      if (!state.config.databaseId && typeof pullCFConfigFromNotion === 'function') {
+        const recovered = await pullCFConfigFromNotion(token, { silent: true });
+        if (recovered && state.config.databaseId) {
+          setup.checking = false;
+          setup.success = true;
+          setup.error = '';
+          renderSetup();
+          updateConnectionUi();
+          toast(L('🎉 已从 Notion 自动找回速记库与 Cloudflare Worker 配置！', 'Recovered database & Cloudflare Worker config from Notion!'), { type: 'success' });
+          return;
+        }
+      }
+
       setup.step = 3;
       setup.checking = false;
       setup.selectedPage = null;
@@ -888,7 +905,8 @@
       });
       const pages = (response.results || [])
         .filter((page) => page.object === 'page' && !page.archived && !page.in_trash)
-        .filter((page) => page.parent?.type !== 'database_id');
+        .filter((page) => page.parent?.type !== 'database_id')
+        .filter((page) => titleOfPage(page) !== APP.notionConfigTitle);
       setup.pages = pages;
       if (setup.selectedPage) {
         const fresh = pages.find((page) => page.id === setup.selectedPage.id);
@@ -1000,6 +1018,9 @@
       renderSetup();
       updateConnectionUi();
       renderRecords();
+      if (typeof cfWorkerReady === 'function' && cfWorkerReady() && typeof syncCFConfigToNotion === 'function') {
+        syncCFConfigToNotion({ silent: true });
+      }
     } catch (error) {
       setup.creating = false;
       setup.error = error.message || L('创建速记库失败，请稍后重试。', 'Failed to create database.');

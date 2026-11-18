@@ -5,11 +5,14 @@
   const APP = Object.freeze({
     name: 'NCF',
     shortName: 'NCF',
-    version: '1.2.3',
+    version: '1.2.7',
     defaultUpdateOrigin: 'https://nqc.mcxlike.com',
     notionVersion: '2022-06-28',
     apiBase: 'https://api.notion.com/v1',
     storageKey: 'nqc.config.v1',
+    vaultKey: 'ncf.core.credentials.v1',
+    perfKey: 'ncf.perf.state.v1',
+    notionConfigTitle: '⚙️ NCF 系统配置',
     cacheKey: 'nqc.cache.v1',
     draftKey: 'nqc.drafts.v1',
     queueKey: 'nqc.queue.v1',
@@ -118,6 +121,7 @@
     token: '',
     parentPageId: '',
     parentPageTitle: '',
+    notionConfigPageId: '',
     databaseId: '',
     databaseTitle: '速记收件箱',
     databaseUrl: '',
@@ -136,6 +140,8 @@
     showOrb: true,
     selectionPopup: true,
     autoHidePanel: true,
+    panelPinned: false,
+    panelPosition: null,
     welcomeDismissed: false,
     connectedAt: '',
     lastUsedType: 'paragraph',
@@ -793,7 +799,8 @@
     mail: '<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="m3.5 6.5 8.5 6.2 8.5-6.2"/>',
     share: '<circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="m8.3 13.3 7.4 4.4M15.7 6.3l-7.4 4.4"/>',
     highlight: '<path d="m14.5 4.5 5 5-9.5 9.5H5v-5l9.5-9.5Z"/><path d="M4 21h16"/>',
-    bolt: '<path d="M13 2.5 4.5 13.5h6.5l-1 8 9.5-11h-6.5l1-8Z"/>'
+    bolt: '<path d="M13 2.5 4.5 13.5h6.5l-1 8 9.5-11h-6.5l1-8Z"/>',
+    pin: '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 1 1 0 0 0 1-1V4a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v1a1 1 0 0 0 1 1 1 1 0 0 1 1 1v3.76Z"/>'
   };
 
   function icon(name, size = 18, className = '') {

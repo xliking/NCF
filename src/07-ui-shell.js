@@ -131,6 +131,7 @@
   }
 
   function observeI18n() {
+    if (!ui.root || state.config.language !== 'en') return;
     i18nObserver?.observe(ui.root, {
       subtree: true,
       childList: true,
@@ -174,6 +175,14 @@
       }
       node = walker.nextNode();
     }
+  }
+
+  function renderPinBtnHtml() {
+    const pinned = Boolean(state.config?.panelPinned);
+    const label = pinned
+      ? L('取消固定（当前已固定在页面，按住顶部栏可任意拖动）', 'Unpin panel (currently pinned & draggable)')
+      : L('固定面板（点击固定在页面，按住顶部可拖动，点击空白处不消失）', 'Pin panel (keep on page & drag freely)');
+    return `<button class="icon-btn quiet pin-btn${pinned ? ' pinned' : ''}" type="button" data-action="toggle-panel-pin" title="${escapeAttr(label)}" aria-label="${escapeAttr(label)}" aria-pressed="${pinned}">${icon('pin', 15)}</button>`;
   }
 
   function renderBrandTitleHtml() {
@@ -509,6 +518,7 @@
             </div>
           </div>
           <div class="head-actions">
+            ${renderPinBtnHtml()}
             <button class="icon-btn" data-action="new-page" title="新建 Notion 页面" aria-label="新建 Notion 页面">${icon('plus', 17)}</button>
             <button class="icon-btn quiet" data-action="open-temp-mail" title="${L('临时邮箱 / 验证码', 'Temp mail & OTP')}" aria-label="${L('临时邮箱', 'Temp mail')}">${icon('mail', 15)}</button>
             <button class="icon-btn quiet" data-action="open-ai-chat" title="询问 AI" aria-label="询问 AI">${icon('sparkle', 16)}</button>
@@ -731,6 +741,7 @@
       headTargetWrap: root.querySelector('[data-head-target-wrap]'),
       headTargetSelect: root.querySelector('.brand-target-select'),
       headOpenDbBtn: root.querySelector('.brand-open-db'),
+      pinBtn: root.querySelector('.pin-btn'),
       tabs: Array.from(root.querySelectorAll('.tab')),
       tabCount: root.querySelector('.tab-count'),
       panes: Array.from(root.querySelectorAll('.tabpane')),
@@ -828,6 +839,7 @@
     updateConnectionUi();
     applyOrbPosition();
     updateOrbVisibility();
+    syncPanelPinUi();
     updateTabCount();
 
     const releaseInitializing = () => ui.orb?.classList.remove('initializing');

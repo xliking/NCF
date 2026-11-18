@@ -2,6 +2,26 @@
   // Cloudflare Ecosystem Integration (#1, #3, #4, #5, #6, #8, #9)
   // ---------------------------------------------------------------------------
 
+  const PERF_VERSION_COOLDOWN_MS = 15 * 60 * 1000;
+  const PERF_CLOUD_PULL_COOLDOWN_MS = 5 * 60 * 1000;
+  const PERF_MAIL_DOMAIN_CHECK_MS = 30 * 60 * 1000;
+  const PERF_MAIL_HOT_WINDOW_MS = 10 * 60 * 1000;
+
+  function readPerfState() {
+    const raw = storage.get(APP.perfKey, null);
+    return raw && typeof raw === 'object' ? raw : {};
+  }
+
+  function patchPerfState(patch) {
+    if (!patch || typeof patch !== 'object') return;
+    const next = Object.assign({}, readPerfState(), patch);
+    storage.set(APP.perfKey, next);
+  }
+
+  function markTempMailActiveWindow(durationMs = PERF_MAIL_HOT_WINDOW_MS) {
+    patchPerfState({ mailBoostUntil: Date.now() + durationMs });
+  }
+
   function normalizeWorkerBase(url) {
     const raw = String(url || '').trim().replace(/\/+$/, '');
     if (!raw) return '';
@@ -204,6 +224,15 @@
       }) : [];
       state.cfRuntime.r2Items = list;
       state.cfRuntime.r2Loaded = true;
+      if (
+        !list.length
+        || (state.cfRuntime.lastR2Key && !list.some((x) => x.key === state.cfRuntime.lastR2Key))
+        || (state.cfRuntime.lastR2Url && !list.some((x) => x.url === state.cfRuntime.lastR2Url))
+      ) {
+        state.cfRuntime.lastR2Key = '';
+        state.cfRuntime.lastR2Url = '';
+        state.cfRuntime.lastR2Markdown = '';
+      }
     } catch (err) {
       if (!options.silent) {
         toast(err.message || L('加载图床列表失败', 'Failed to load R2 gallery'), { type: 'error' });
@@ -258,11 +287,16 @@
         try {
           const res = await cfWorkerRequest('PATCH', '/api/r2/item', { key: item.key, name: nextName });
           const updatedMd = `![${nextName.replace(/[\[\]]/g, '')}](${item.url})`;
+          const finalMd = res.markdown || updatedMd;
           state.cfRuntime.r2Items = (state.cfRuntime.r2Items || []).map((x) => (
-            x.key === item.key ? Object.assign({}, x, { name: nextName, markdown: res.markdown || updatedMd }) : x
+            x.key === item.key ? Object.assign({}, x, { name: nextName, markdown: finalMd }) : x
           ));
+          if (state.cfRuntime.lastR2Key === item.key || (item.url && String(state.cfRuntime.lastR2Markdown || '').includes(item.url))) {
+            state.cfRuntime.lastR2Markdown = finalMd;
+          }
           closeDialog();
           if (state.view === 'settings' && state.settingsPage === 'cf-r2-gallery') refreshSettingsView();
+          if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
           toast(L('图片名称已更新', 'Image renamed'), { type: 'success' });
         } catch (err) {
           toast(err.message || L('修改名称失败', 'Rename failed'), { type: 'error' });
@@ -285,6 +319,16 @@
         try {
           await cfWorkerRequest('DELETE', `/api/r2/item?key=${encodeURIComponent(item.key)}`);
           state.cfRuntime.r2Items = (state.cfRuntime.r2Items || []).filter((x) => x.key !== item.key);
+          if (
+            !state.cfRuntime.r2Items.length
+            || state.cfRuntime.lastR2Key === item.key
+            || (item.url && String(state.cfRuntime.lastR2Markdown || '').includes(item.url))
+            || (item.key && String(state.cfRuntime.lastR2Markdown || '').includes(item.key))
+          ) {
+            state.cfRuntime.lastR2Key = '';
+            state.cfRuntime.lastR2Url = '';
+            state.cfRuntime.lastR2Markdown = '';
+          }
           if (state.view === 'settings' && state.settingsPage === 'cf-r2-gallery') refreshSettingsView();
           if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
           toast(L('已从 Cloudflare R2 存储桶彻底物理删除', 'Permanently deleted from Cloudflare R2'), { type: 'success' });
@@ -320,6 +364,7 @@
     if (btn) btn.disabled = true;
     try {
       const uploaded = await uploadFileToCFR2(file);
+      state.cfRuntime.lastR2Key = uploaded.key || '';
       state.cfRuntime.lastR2Url = uploaded.url;
       state.cfRuntime.lastR2Markdown = uploaded.markdown;
       await copyText(uploaded.markdown);
@@ -546,6 +591,7 @@
         })
       });
       await copyText(address);
+      markTempMailActiveWindow();
       startTempMailAutoPoll();
       toast(L(`已生成并复制临时邮箱：${address}`, `Generated & copied: ${address}`), { type: 'success' });
     } catch (err) {
@@ -577,6 +623,7 @@
     });
     if (state.view === 'settings' && state.settingsPage === 'cf-mail') refreshSettingsView();
     if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+    startTempMailAutoPoll();
     if (cfWorkerReady()) {
       cfWorkerRequest('DELETE', `/api/mail/address?address=${encodeURIComponent(target)}`).catch(() => {});
     }
@@ -600,7 +647,8 @@
         mailActiveAddress: target
       })
     });
-    state.settingsPage = 'cf-mail-inbox';
+    markTempMailActiveWindow();
+    pushSettingsPageNav('cf-mail-inbox');
     renderSettingsCurrent();
     openSubView('settings');
     refreshTempMailInbox({ address: target, page: state.cfRuntime.mailPage || 1, silent: false });
@@ -611,7 +659,7 @@
     if (!msg) return;
     state.cfRuntime.mailDetailId = msg.id;
     state.cfRuntime.mailDetailView = hasEmailHtml(msg) ? 'html' : 'text';
-    state.settingsPage = 'cf-mail-detail';
+    pushSettingsPageNav('cf-mail-detail');
     renderSettingsCurrent();
     openSubView('settings');
   }
@@ -631,6 +679,9 @@
       };
       if (state.settingsPage === 'cf-mail-detail') {
         state.cfRuntime.mailDetailId = '';
+        if (Array.isArray(state.settingsNavStack) && state.settingsNavStack[state.settingsNavStack.length - 1] === 'cf-mail-inbox') {
+          state.settingsNavStack.pop();
+        }
         state.settingsPage = 'cf-mail-inbox';
       }
       refreshSettingsView();
@@ -646,6 +697,7 @@
       toast(L('请先生成一个临时邮箱地址', 'Generate a temp email first'), { type: 'error' });
       return;
     }
+    markTempMailActiveWindow();
     const candidates = Array.from(document.querySelectorAll(
       'input[type="email"]:not([disabled]):not([readonly]), input[name*="email" i]:not([disabled]), input[name*="mail" i]:not([disabled]), input[id*="email" i]:not([disabled]), input[placeholder*="邮箱"], input[placeholder*="email" i]'
     )).filter((el) => el.getClientRects().length > 0);
@@ -774,8 +826,18 @@
         clearInterval(tempMailPollTimer);
         return;
       }
+      // Only poll in the single active/focused browser window unless NCF panel is currently open
+      if (!state.panelOpen && typeof document.hasFocus === 'function' && !document.hasFocus()) return;
+      const now = Date.now();
+      const perf = readPerfState();
+      const isHot = Boolean(state.panelOpen || now < Number(perf.mailBoostUntil || 0));
+      const minGap = isHot ? 13000 : 85000;
+      if (now - Number(perf.lastMailPollAt || 0) < minGap) return;
+      patchPerfState({ lastMailPollAt: now });
       refreshTempMailInbox({ silent: true });
-      syncTempMailAddresses({ silent: true });
+      if (state.panelOpen && (state.tab === 'tools' || state.settingsPage === 'cf-mail')) {
+        syncTempMailAddresses({ silent: true });
+      }
     }, 15000);
   }
 
@@ -795,7 +857,7 @@
   }
 
   function resolveUpdateOrigin() {
-    return normalizeWorkerBase(state.config?.cf?.workerUrl) || APP.defaultUpdateOrigin || 'https://nqc.mcxlike.com';
+    return normalizeWorkerBase(state.config?.cf?.workerUrl) || APP.defaultUpdateOrigin;
   }
 
   function fetchPublicUrlText(url, timeout = 20000) {
@@ -830,6 +892,20 @@
   async function checkScriptVersion(options = {}) {
     const origin = resolveUpdateOrigin();
     if (!origin) return;
+    if (options.silent && !options.force) {
+      const vCache = readPerfState().versionCache;
+      if (
+        vCache
+        && vCache.origin === origin
+        && vCache.localVersion === APP.version
+        && vCache.data
+        && Date.now() - Number(vCache.checkedAt || 0) < PERF_VERSION_COOLDOWN_MS
+      ) {
+        Object.assign(state.versionInfo, vCache.data, { checkedAt: Number(vCache.checkedAt), error: '' });
+        if (typeof refreshVersionBadgeDom === 'function') refreshVersionBadgeDom();
+        return;
+      }
+    }
     state.versionInfo.checking = true;
     state.versionInfo.error = '';
     if (state.view === 'settings' && state.settingsPage === 'cf-version') refreshSettingsView();
@@ -838,8 +914,9 @@
       const data = JSON.parse(raw || '{}');
       const remoteVer = String(data.version || '').trim().replace(/^v/i, '');
       const hasUpdate = Boolean(remoteVer && compareSemver(remoteVer, APP.version) > 0);
-      Object.assign(state.versionInfo, {
-        checkedAt: Date.now(),
+      const checkedAt = Date.now();
+      const snapshot = {
+        checkedAt,
         remoteVersion: remoteVer,
         hasUpdate,
         updatedAt: Number(data.updatedAt) || 0,
@@ -850,6 +927,15 @@
         size: Number(data.size) || 0,
         history: Array.isArray(data.history) ? data.history : [],
         error: ''
+      };
+      Object.assign(state.versionInfo, snapshot);
+      patchPerfState({
+        versionCache: {
+          origin,
+          localVersion: APP.version,
+          checkedAt,
+          data: snapshot
+        }
       });
       if (typeof refreshVersionBadgeDom === 'function') refreshVersionBadgeDom();
       if (!options.silent) {
@@ -1226,6 +1312,7 @@
         meta: state.meta || {}
       }, { workerUrl, workerToken });
       state.cfRuntime.lastAutoSyncAt = Number(res?.updatedAt) || updatedAt;
+      patchPerfState({ lastAutoCloudPullAt: Date.now(), lastAutoCloudWorker: workerUrl });
       if (!options.silent) {
         toast(L('全部设置已保存至 Cloudflare 云端', 'All settings saved to Cloudflare!'), { type: 'success' });
       }
@@ -1292,11 +1379,30 @@
     const workerToken = String(options.workerToken ?? state.config?.cf?.workerToken ?? '').trim();
     if (!workerUrl || !workerToken) return false;
     if (!options.forcePull && state.config?.cf?.autoCloudSync === false) return false;
+    if (options.bootAuto && !options.forcePull && !options.onConnect && state.config?.token && state.config?.databaseId) {
+      const perf = readPerfState();
+      if (perf.lastAutoCloudWorker === workerUrl && Date.now() - Number(perf.lastAutoCloudPullAt || 0) < PERF_CLOUD_PULL_COOLDOWN_MS) {
+        return true;
+      }
+    }
 
     state.cfRuntime.autoSyncBusy = true;
     if (!options.silent && state.view === 'settings') refreshSettingsView();
     try {
+      // Auto-sync Worker's configured MAIL_DOMAIN if local mailDomain is still empty (cached 30 min across tabs)
+      const perfBefore = readPerfState();
+      if (options.onConnect || (!state.config?.cf?.mailDomain && Date.now() - Number(perfBefore.mailDomainCheckedAt || 0) >= PERF_MAIL_DOMAIN_CHECK_MS)) {
+        try {
+          const pingRes = await cfWorkerRequest('GET', '/api/ping', undefined, { workerUrl, workerToken });
+          patchPerfState({ mailDomainCheckedAt: Date.now() });
+          const serverMailDomain = String(pingRes?.capabilities?.mailDomain || '').trim();
+          if (serverMailDomain && !state.config?.cf?.mailDomain) {
+            saveConfig({ cf: Object.assign({}, state.config.cf, { mailDomain: serverMailDomain }) }, { fromCloudSync: true });
+          }
+        } catch (_) {}
+      }
       const res = await cfWorkerRequest('GET', '/api/settings', undefined, { workerUrl, workerToken });
+      patchPerfState({ lastAutoCloudPullAt: Date.now(), lastAutoCloudWorker: workerUrl });
       if (!res?.hasSettings || !res?.settings) {
         // Cloud has no settings yet -> immediately back up current local settings to CF KV!
         await pushAutoCloudSettingsNow({ silent: true, workerUrl, workerToken });
@@ -1471,6 +1577,265 @@
       return false;
     } finally {
       state.cfRuntime.autoSyncBusy = false;
+      if (!options.silent && state.view === 'settings') refreshSettingsView();
+    }
+  }
+
+  // [#8 Notion] Store & Recover Cloudflare Worker Config inside User's Notion (`⚙️ NCF 系统配置`)
+  function buildNotionConfigBlocks(payload) {
+    const cf = payload.cf || {};
+    const summaryLines = [
+      '🔒 NCF 云端配置中心（由油猴脚本自动读写，请勿公开分享此页面）',
+      `• Worker 地址：${cf.workerUrl || '未设置'}`,
+      `• R2 自定义域名：${cf.r2PublicBase || '留空（默认走 Worker /r2/ 代理）'}`,
+      `• 关联速记库：${payload.databaseTitle || '速记收件箱'}${payload.databaseId ? ` (${payload.databaseId})` : ''}`,
+      `• 最近同步：${new Date(payload.updatedAt || Date.now()).toLocaleString('zh-CN', { hour12: false })}`
+    ].join('\n');
+    const jsonStr = JSON.stringify(payload, null, 2);
+    return [
+      {
+        object: 'block',
+        type: 'callout',
+        callout: {
+          rich_text: plainRichText(summaryLines),
+          icon: { type: 'emoji', emoji: '⚙️' },
+          color: 'gray_background'
+        }
+      },
+      {
+        object: 'block',
+        type: 'code',
+        code: {
+          language: 'json',
+          rich_text: plainRichText(jsonStr)
+        }
+      }
+    ];
+  }
+
+  async function findExistingNotionConfigPage(api, preferredId = '') {
+    if (!api) return null;
+    if (preferredId) {
+      try {
+        const pg = await api.retrievePage(preferredId);
+        if (pg && pg.object === 'page' && !pg.archived && !pg.in_trash) return pg;
+      } catch (_) {}
+    }
+    const res = await api.search('NCF 系统配置', {
+      filter: { property: 'object', value: 'page' },
+      pageSize: 25
+    });
+    const list = (res.results || []).filter((p) => p && p.object === 'page' && !p.archived && !p.in_trash);
+    return list.find((p) => {
+      const t = titleOfPage(p);
+      return t === APP.notionConfigTitle || t.includes('NCF 系统配置');
+    }) || null;
+  }
+
+  async function syncCFConfigToNotion(options = {}) {
+    const token = String(options.token || state.config?.token || '').replace(/^Bearer\s+/i, '').trim();
+    if (!token) {
+      if (!options.silent) toast(L('请先连接 Notion API 令牌', 'Connect Notion token first'), { type: 'error' });
+      return false;
+    }
+    const workerUrl = normalizeWorkerBase(options.workerUrl ?? state.config?.cf?.workerUrl ?? '');
+    const workerToken = String(options.workerToken ?? state.config?.cf?.workerToken ?? '').trim();
+    const r2PublicBase = String(options.r2PublicBase ?? state.config?.cf?.r2PublicBase ?? '').trim();
+    if (!workerUrl && !workerToken && !state.config?.databaseId) return false;
+
+    state.cfRuntime.notionConfigBusy = true;
+    if (!options.silent && state.view === 'settings') refreshSettingsView();
+    try {
+      const api = (state.api && state.api.token === token) ? state.api : new NotionAPI(token);
+      const updatedAt = Date.now();
+      const payload = {
+        schema: 'ncf.notion.config.v1',
+        updatedAt,
+        databaseId: state.config?.databaseId || '',
+        databaseTitle: state.config?.databaseTitle || '速记收件箱',
+        databaseUrl: state.config?.databaseUrl || '',
+        parentPageId: state.config?.parentPageId || '',
+        parentPageTitle: state.config?.parentPageTitle || '',
+        saveTargets: state.config?.saveTargets || [],
+        cf: {
+          workerUrl,
+          workerToken,
+          r2PublicBase,
+          r2Enabled: Boolean(state.config?.cf?.r2Enabled || workerUrl),
+          mailDomain: String(state.config?.cf?.mailDomain || '').trim()
+        }
+      };
+      const newBlocks = buildNotionConfigBlocks(payload);
+      let cfgPage = await findExistingNotionConfigPage(api, state.config?.notionConfigPageId || '');
+
+      if (cfgPage) {
+        const childrenRes = await api.retrieveBlockChildren(cfgPage.id, { pageSize: 50 });
+        const blocks = (childrenRes.results || []).filter((b) => !b.archived && !b.in_trash);
+        const existingCallout = blocks.find((b) => b.type === 'callout');
+        const existingCode = blocks.find((b) => b.type === 'code' && richTextToPlain(b.code?.rich_text || []).includes('ncf.notion.config.v1'));
+        if (existingCallout && existingCode) {
+          await Promise.all([
+            api.updateBlock(existingCallout.id, { callout: newBlocks[0].callout }),
+            api.updateBlock(existingCode.id, { code: newBlocks[1].code })
+          ]);
+        } else {
+          await api.appendBlockChildren(cfgPage.id, newBlocks);
+        }
+      } else {
+        // Resolve parentPageId: try config.parentPageId, or retrieve database parent, or fall back to database itself
+        let parentPageId = state.config?.parentPageId || '';
+        if (!parentPageId && state.config?.databaseId) {
+          try {
+            const dbObj = state.database || await api.retrieveDatabase(state.config.databaseId);
+            if (dbObj?.parent?.type === 'page_id' && dbObj.parent.page_id) {
+              parentPageId = dbObj.parent.page_id;
+            }
+          } catch (_) {}
+        }
+        if (parentPageId) {
+          try {
+            cfgPage = await api.createPage({
+              parent: { type: 'page_id', page_id: parentPageId },
+              icon: { type: 'emoji', emoji: '⚙️' },
+              properties: {
+                title: { title: [{ type: 'text', text: { content: APP.notionConfigTitle } }] }
+              },
+              children: newBlocks
+            });
+          } catch (_) {
+            cfgPage = null;
+          }
+        }
+        if (!cfgPage && state.config?.databaseId) {
+          const dbObj = state.database || await api.retrieveDatabase(state.config.databaseId);
+          const schema = state.schema || resolveSchema(dbObj);
+          const titleKey = schema?.titleName || '标题';
+          cfgPage = await api.createPage({
+            parent: { database_id: state.config.databaseId },
+            icon: { type: 'emoji', emoji: '⚙️' },
+            properties: {
+              [titleKey]: { title: [{ type: 'text', text: { content: APP.notionConfigTitle } }] }
+            },
+            children: newBlocks
+          });
+        }
+      }
+
+      if (cfgPage?.id) {
+        saveConfig({ notionConfigPageId: cfgPage.id }, { fromCloudSync: true });
+        state.cfRuntime.lastNotionConfigAt = updatedAt;
+        if (!options.silent) {
+          toast(L('Worker 地址、访问密钥与 R2 配置已写入 Notion！', 'Saved CF Worker config into your Notion!'), { type: 'success' });
+        }
+        return true;
+      }
+      if (!options.silent) {
+        toast(L('未找到可写入的 Notion 页面权限，请先连接速记库', 'No writable Notion page found'), { type: 'error' });
+      }
+      return false;
+    } catch (err) {
+      if (!options.silent) {
+        toast(err.message || L('写入 Notion 配置失败', 'Failed to sync config to Notion'), { type: 'error' });
+      }
+      return false;
+    } finally {
+      state.cfRuntime.notionConfigBusy = false;
+      if (!options.silent && state.view === 'settings') refreshSettingsView();
+    }
+  }
+
+  async function pullCFConfigFromNotion(overrideToken = '', options = {}) {
+    const token = String(overrideToken || state.config?.token || '').replace(/^Bearer\s+/i, '').trim();
+    if (!token) {
+      if (!options.silent) toast(L('本机尚未保存 Notion API 令牌', 'No local Notion token found'), { type: 'error' });
+      return null;
+    }
+    state.cfRuntime.notionConfigBusy = true;
+    if (!options.silent && state.view === 'settings') refreshSettingsView();
+    try {
+      const api = (state.api && state.api.token === token) ? state.api : new NotionAPI(token);
+      const cfgPage = await findExistingNotionConfigPage(api, state.config?.notionConfigPageId || '');
+      if (!cfgPage) {
+        if (!options.silent) {
+          toast(L('Notion 中暂未找到「⚙️ NCF 系统配置」页，请先保存一次配置', 'No NCF config page found in Notion yet'), { type: 'error' });
+        }
+        return null;
+      }
+      const childrenRes = await api.retrieveBlockChildren(cfgPage.id, { pageSize: 50 });
+      const blocks = (childrenRes.results || []).filter((b) => !b.archived && !b.in_trash);
+      let parsedPayload = null;
+      for (const b of blocks) {
+        if (b.type !== 'code') continue;
+        const txt = richTextToPlain(b.code?.rich_text || '').trim();
+        if (!txt.includes('ncf.notion.config.v1')) continue;
+        try {
+          parsedPayload = JSON.parse(txt);
+          break;
+        } catch (_) {}
+      }
+      if (!parsedPayload) {
+        if (!options.silent) {
+          toast(L('Notion 配置页数据格式为空或无效', 'Notion config block is empty'), { type: 'error' });
+        }
+        return null;
+      }
+
+      const nCf = parsedPayload.cf || {};
+      const nextWorkerUrl = normalizeWorkerBase(nCf.workerUrl || state.config?.cf?.workerUrl || '');
+      const nextWorkerToken = String(nCf.workerToken || state.config?.cf?.workerToken || '').trim();
+      const nextR2Base = String(nCf.r2PublicBase ?? state.config?.cf?.r2PublicBase ?? '').trim();
+      const nextDbId = String(state.config?.databaseId || parsedPayload.databaseId || '').trim();
+      const nextTargets = Array.isArray(parsedPayload.saveTargets) && parsedPayload.saveTargets.length
+        ? parsedPayload.saveTargets
+        : (state.config?.saveTargets || []);
+
+      saveConfig({
+        token,
+        notionConfigPageId: cfgPage.id,
+        databaseId: options.forcePull ? (parsedPayload.databaseId || nextDbId) : nextDbId,
+        databaseTitle: parsedPayload.databaseTitle || state.config?.databaseTitle || '速记收件箱',
+        databaseUrl: parsedPayload.databaseUrl || state.config?.databaseUrl || '',
+        parentPageId: parsedPayload.parentPageId || state.config?.parentPageId || '',
+        parentPageTitle: parsedPayload.parentPageTitle || state.config?.parentPageTitle || '',
+        welcomeDismissed: Boolean(nextDbId || state.config?.welcomeDismissed),
+        saveTargets: nextTargets,
+        cf: Object.assign({}, state.config?.cf || CF_DEFAULTS, {
+          workerUrl: options.forcePull ? (normalizeWorkerBase(nCf.workerUrl) || nextWorkerUrl) : nextWorkerUrl,
+          workerToken: options.forcePull ? (String(nCf.workerToken || '').trim() || nextWorkerToken) : nextWorkerToken,
+          r2PublicBase: options.forcePull ? String(nCf.r2PublicBase || '').trim() : nextR2Base,
+          r2Enabled: Boolean(nCf.r2Enabled ?? state.config?.cf?.r2Enabled ?? nextWorkerUrl),
+          mailDomain: String(nCf.mailDomain || state.config?.cf?.mailDomain || '').trim()
+        })
+      }, { fromCloudSync: true });
+
+      state.cfRuntime.lastNotionConfigAt = Number(parsedPayload.updatedAt) || Date.now();
+      state.api = api;
+      if (state.config.databaseId) {
+        state.ready = false;
+        ensureReady({ refresh: true, silent: true }).catch(() => {});
+      }
+      if (cfWorkerReady()) {
+        await pullAndMergeAutoCloudSettings({
+          workerUrl: state.config.cf.workerUrl,
+          workerToken: state.config.cf.workerToken,
+          onConnect: true,
+          silent: true
+        });
+      }
+      renderComposer();
+      if (state.view === 'settings') refreshSettingsView();
+      if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+      if (!options.silent) {
+        toast(L('已从 Notion 自动恢复 Worker 地址、密钥与 R2 配置！', 'Recovered CF Worker config from Notion!'), { type: 'success' });
+      }
+      return parsedPayload;
+    } catch (err) {
+      if (!options.silent) {
+        toast(err.message || L('从 Notion 读取配置失败', 'Failed to pull config from Notion'), { type: 'error' });
+      }
+      return null;
+    } finally {
+      state.cfRuntime.notionConfigBusy = false;
       if (!options.silent && state.view === 'settings') refreshSettingsView();
     }
   }
@@ -1715,7 +2080,7 @@
   // ---------------------------------------------------------------------------
 
   function openCFSettingsPage(page) {
-    state.settingsPage = page;
+    pushSettingsPageNav(page);
     renderSettingsCurrent();
     openSubView('settings');
     if (page === 'cf-cron' && cfWorkerReady()) {
@@ -1723,12 +2088,13 @@
     } else if (page === 'cf-r2-gallery' && cfWorkerReady()) {
       loadR2GalleryItems({ silent: Boolean(state.cfRuntime.r2Loaded) });
     } else if (page === 'cf-mail' && cfWorkerReady()) {
+      markTempMailActiveWindow();
       syncTempMailAddresses({ silent: true });
       if (state.config.cf?.mailActiveAddress) {
         refreshTempMailInbox({ address: state.config.cf.mailActiveAddress, silent: true });
       }
     } else if (page === 'cf-version') {
-      checkScriptVersion({ silent: true });
+      checkScriptVersion({ silent: true, force: true });
     }
   }
 
@@ -1791,6 +2157,30 @@
                 </button>
                 <button class="btn-secondary" data-action="cf-settings-pull-now" ${state.cfRuntime.autoSyncBusy ? 'disabled' : ''}>
                   ${icon('download', 12)} 从云端恢复设置
+                </button>
+              </div>
+            </div>
+          ` : ''}
+        </div>
+
+        <div class="settings-subhead">${L('Notion 配置中心联动（免重复输入 Worker 密钥）', 'Notion Config Bootstrap')}</div>
+        <div class="settings-card">
+          <div class="settings-row">
+            <span class="row-icon">${icon('database', 14)}</span>
+            <div class="row-main">
+              <div class="row-title">${L('将 Worker 地址 / 密钥 / R2 域名保存在 Notion', 'Store CF Worker Config in Notion')}</div>
+              <div class="row-sub">${L('Notion 令牌保存在本地全网页通用存储中；上方 CF 配置会自动存入你的 Notion「⚙️ NCF 系统配置」页。后续版本更新或重装只需本地有 Notion 令牌即可自动拉回 CF 配置', 'Saves Worker URL, AUTH_TOKEN & R2 domain to a private Notion page so any update or browser with your Notion token auto-recovers CF settings')}${state.cfRuntime.lastNotionConfigAt ? ` · 最近写入：${escapeHTML(formatDateTime(state.cfRuntime.lastNotionConfigAt))}` : ''}</div>
+            </div>
+            <span class="row-badge${state.config.notionConfigPageId ? ' on' : ''}">${state.config.notionConfigPageId ? L('已关联', 'Linked') : (state.config.token ? L('待同步', 'Ready') : L('需先连 Notion', 'No Token'))}</span>
+          </div>
+          ${state.config.token ? `
+            <div class="blocklist-editor" style="padding-top:8px;border-top:1px solid var(--line)">
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <button class="btn-secondary" data-action="cf-sync-to-notion" ${state.cfRuntime.notionConfigBusy ? 'disabled' : ''}>
+                  ${state.cfRuntime.notionConfigBusy ? '<span class="spinner"></span> 处理中' : `${icon('upload', 12)} 同步 CF 配置到 Notion`}
+                </button>
+                <button class="btn-secondary" data-action="cf-pull-from-notion" ${state.cfRuntime.notionConfigBusy ? 'disabled' : ''}>
+                  ${icon('download', 12)} 从 Notion 读取 CF 配置
                 </button>
               </div>
             </div>
@@ -1940,8 +2330,8 @@
   }
 
   function buildMailApiEndpointsMeta() {
-    const base = normalizeWorkerBase(state.config?.cf?.workerUrl) || APP.defaultUpdateOrigin || 'https://nqc.mcxlike.com';
-    const dom = String(state.config?.cf?.mailDomain || 'mcxlike.com').trim().replace(/^@+/, '') || 'mcxlike.com';
+    const base = normalizeWorkerBase(state.config?.cf?.workerUrl) || APP.defaultUpdateOrigin || 'https://your-worker.workers.dev';
+    const dom = String(state.config?.cf?.mailDomain || 'example.com').trim().replace(/^@+/, '') || 'example.com';
     const sampleAddr = state.config?.cf?.mailActiveAddress || `nqc-demo@${dom}`;
     return {
       base,
@@ -2360,6 +2750,7 @@
     const loadingToast = toast(L('正在上传图片到 CF R2…', 'Uploading image to CF R2…'), { timeout: 20000 });
     try {
       const uploaded = await uploadFileToCFR2(file);
+      state.cfRuntime.lastR2Key = uploaded.key || '';
       state.cfRuntime.lastR2Url = uploaded.url;
       state.cfRuntime.lastR2Markdown = uploaded.markdown;
       await copyText(uploaded.markdown);
@@ -2572,7 +2963,7 @@
             <input type="file" class="tools-r2-file-input" accept="image/*" multiple hidden />
             <button type="button" class="tool-btn" data-action="tools-pick-r2-file">${icon('upload', 12)} 上传图片并复制 MD</button>
           </div>
-          ${state.cfRuntime.lastR2Markdown ? `
+          ${state.cfRuntime.lastR2Markdown && (!state.cfRuntime.r2Loaded || r2Count > 0) ? `
             <div class="share-result-box" style="margin-top:2px">
               <span class="share-result-url" data-i18n-skip>${escapeHTML(state.cfRuntime.lastR2Markdown)}</span>
               <button type="button" class="tool-btn" style="height:24px;padding:0 8px;font-size:10.5px" data-action="copy-last-r2-md">${icon('copy', 10)} 复制</button>
@@ -2635,7 +3026,7 @@
             <div class="row-title">Cloudflare 免费 AI 模型</div>
             <div class="row-sub">${ready ? `已自动启用 · 当前 ${escapeHTML(shortCFModelLabel(cf.aiModel || '@cf/meta/llama-3.3-70b-instruct-fp8-fast'))}` : '连接 CF 后自动免配置启用免费翻译与问答大模型'}</div>
           </div>
-          <button class="row-action" data-action="open-ai-settings" data-from="settings">${ready ? '切换模型' : '去配置'} ${icon('chevronRight', 11)}</button>
+          <button class="row-action" data-action="open-ai-settings" data-from="tools">${ready ? '切换模型' : '去配置'} ${icon('chevronRight', 11)}</button>
         </div>
       </div>
     `;

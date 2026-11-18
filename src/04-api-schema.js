@@ -405,7 +405,7 @@
   function titleOfPage(page) {
     const properties = page?.properties || {};
     for (const prop of Object.values(properties)) {
-      if (prop?.type === 'title') {
+      if (prop?.type === 'title' || Array.isArray(prop?.title)) {
         return richTextToPlain(prop.title);
       }
     }

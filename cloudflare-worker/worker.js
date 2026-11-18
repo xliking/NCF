@@ -1110,8 +1110,8 @@ function buildTempMailOpenApiSpec(origin, defaultDomain = 'example.com') {
   };
 }
 
-function renderTempMailApiDocsHTML(origin, defaultDomain = 'mcxlike.com') {
-  const dom = escapeHTML(defaultDomain || 'mcxlike.com');
+function renderTempMailApiDocsHTML(origin, defaultDomain = 'example.com') {
+  const dom = escapeHTML(defaultDomain || 'example.com');
   const base = escapeHTML(origin);
   return `<!doctype html>
 <html lang="zh-CN">
@@ -1728,11 +1728,11 @@ export default {
 
       // Public Route 5: Temp Mail API Documentation (`/docs`, `/api/docs`, `/api/openapi.json`)
       if ((method === 'GET' || method === 'HEAD') && (path === '/docs' || path === '/api/docs')) {
-        return htmlResponse(renderTempMailApiDocsHTML(url.origin, env.MAIL_DOMAIN || 'mcxlike.com'), 200, { 'Cache-Control': 'no-cache' });
+        return htmlResponse(renderTempMailApiDocsHTML(url.origin, env.MAIL_DOMAIN || 'example.com'), 200, { 'Cache-Control': 'no-cache' });
       }
 
       if ((method === 'GET' || method === 'HEAD') && path === '/api/openapi.json') {
-        return jsonResponse(buildTempMailOpenApiSpec(url.origin, env.MAIL_DOMAIN || 'mcxlike.com'), 200, { 'Cache-Control': 'no-cache' });
+        return jsonResponse(buildTempMailOpenApiSpec(url.origin, env.MAIL_DOMAIN || 'example.com'), 200, { 'Cache-Control': 'no-cache' });
       }
 
       // Health ping

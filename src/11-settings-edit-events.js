@@ -14,19 +14,51 @@
   function closeSubView() {
     state.shortcutCapture = '';
     state.settingsPage = '';
+    state.settingsNavStack = [];
     if (!ui.subview || !ui.subview.classList.contains('open')) return;
     ui.subview.classList.remove('open');
     ui.subview.setAttribute('aria-hidden', 'true');
     setInert(ui.subview, true);
     state.view = 'main';
+    if (state.tab === 'tools' && typeof renderToolsPane === 'function') {
+      renderToolsPane();
+    }
     setTimeout(() => {
       if (!ui.subview.classList.contains('open')) ui.subview.innerHTML = '';
     }, 380);
     closeTypeSheet();
   }
 
+  function pushSettingsPageNav(nextPage) {
+    if (!Array.isArray(state.settingsNavStack)) state.settingsNavStack = [];
+    if (state.view !== 'settings') {
+      state.settingsNavStack = ['__MAIN__'];
+    } else if (!state.settingsPage) {
+      state.settingsNavStack = ['__SETTINGS_ROOT__'];
+    } else if (state.settingsPage !== nextPage && state.settingsNavStack[state.settingsNavStack.length - 1] !== state.settingsPage) {
+      state.settingsNavStack.push(state.settingsPage);
+    }
+    state.settingsPage = nextPage;
+  }
+
+  function popSettingsPageNav() {
+    state.cfRuntime.docsFromPage = '';
+    const stack = Array.isArray(state.settingsNavStack) ? state.settingsNavStack : [];
+    const prev = stack.length ? stack.pop() : '__SETTINGS_ROOT__';
+    if (prev === '__MAIN__') {
+      closeSubView();
+    } else if (!prev || prev === '__SETTINGS_ROOT__') {
+      state.settingsPage = '';
+      renderSettings();
+    } else {
+      state.settingsPage = prev;
+      renderSettingsCurrent();
+    }
+  }
+
   function openSettings() {
     state.settingsPage = '';
+    state.settingsNavStack = [];
     renderSettings();
     openSubView('settings');
     closeMini();
@@ -263,6 +295,7 @@
       <div class="subview-head">
         <button class="back-btn" data-action="settings-page-back" aria-label="${L('返回设置', 'Back to settings')}">${icon('chevronLeft', 17)}</button>
         <div class="subview-title">${title}</div>
+        ${renderPinBtnHtml()}
         <button class="icon-btn quiet" data-action="close-panel" title="${L('关闭', 'Close')}">${icon('close', 15)}</button>
       </div>
     `;
@@ -396,6 +429,7 @@
       <div class="subview-head">
         <button class="back-btn" data-action="close-subview" aria-label="返回">${icon('chevronLeft', 17)}</button>
         <div class="subview-title">设置</div>
+        ${renderPinBtnHtml()}
         ${connected ? `<button class="icon-btn quiet" data-action="open-database" title="打开速记库">${icon('external', 15)}</button>` : ''}
         <button class="icon-btn quiet" data-action="close-panel" title="关闭">${icon('close', 15)}</button>
       </div>
@@ -1464,42 +1498,29 @@
       case 'close-panel':
         closePanel();
         break;
+      case 'toggle-panel-pin':
+        togglePanelPin();
+        break;
       case 'open-settings':
         openSettings();
         break;
       case 'open-blocklist-settings':
-        state.settingsPage = 'blocklist';
+        pushSettingsPageNav('blocklist');
         renderBlocklistSettings();
         openSubView('settings');
         break;
       case 'open-template-settings':
-        state.settingsPage = 'templates';
+        pushSettingsPageNav('templates');
         renderTemplateSettings();
         openSubView('settings');
         break;
       case 'open-save-target-settings':
-        state.settingsPage = 'targets';
+        pushSettingsPageNav('targets');
         renderSaveTargetSettings();
         openSubView('settings');
         break;
       case 'settings-page-back':
-        if (state.settingsPage === 'cf-mail-detail') {
-          state.settingsPage = 'cf-mail-inbox';
-          renderCFMailInboxSettings();
-        } else if (state.settingsPage === 'cf-mail-inbox') {
-          state.settingsPage = 'cf-mail';
-          renderCFMailSettings();
-        } else if (state.settingsPage === 'cf-mail-docs' && state.cfRuntime.docsFromPage === 'cf-mail') {
-          state.cfRuntime.docsFromPage = '';
-          state.settingsPage = 'cf-mail';
-          renderCFMailSettings();
-        } else if (state.settingsPage === 'cf-mail-docs' && state.cfRuntime.docsFromPage === 'tools') {
-          state.cfRuntime.docsFromPage = '';
-          closeSubView();
-        } else {
-          state.settingsPage = '';
-          renderSettings();
-        }
+        popSettingsPageNav();
         break;
       case 'upgrade-schema':
         upgradeDatabaseSchema();
@@ -1543,9 +1564,11 @@
           openAIWorkspace('ask', state.selection);
         }
         break;
-      case 'open-ai-settings':
-        openAISettings(element.dataset.from === 'settings' ? 'settings' : 'chat');
+      case 'open-ai-settings': {
+        const fromAttr = element.dataset.from || (state.view === 'main' && state.tab === 'tools' ? 'tools' : 'chat');
+        openAISettings(fromAttr);
         break;
+      }
       case 'open-ai-model':
         openAIModelForm(element.dataset.kind);
         break;
@@ -1998,19 +2021,41 @@
           workerToken = parsedQuick.workerToken;
         }
         const r2PublicBase = String(ui.subview?.querySelector('.cf-r2-base')?.value || '').trim();
-        saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2PublicBase }) }, { fromCloudSync: true });
+        saveConfig(
+          { cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2PublicBase }) },
+          { fromCloudSync: true, allowClearVault: !workerUrl && !workerToken }
+        );
         renderComposer();
         refreshSettingsView();
+        if (state.config.token && typeof syncCFConfigToNotion === 'function') {
+          syncCFConfigToNotion({ workerUrl, workerToken, r2PublicBase, silent: true });
+        }
         if (cfWorkerReady()) {
           pullAndMergeAutoCloudSettings({ workerUrl, workerToken, onConnect: true, silent: false })
             .then(() => {
-              toast(L('Cloudflare 已连接 · 免费 AI 与云端设置同步已启用', 'Cloudflare connected · Free AI & Auto Cloud Save active!'), { type: 'success' });
+              if (state.config.token && typeof syncCFConfigToNotion === 'function') {
+                syncCFConfigToNotion({ workerUrl, workerToken, r2PublicBase, silent: true });
+              }
+              toast(L('Cloudflare 配置已保存并同步写入 Notion 与云端！', 'Cloudflare connected & saved to Notion and Cloud!'), { type: 'success' });
             });
         } else {
           toast(L('Cloudflare Worker 配置已保存', 'Cloudflare Worker config saved'), { type: 'success' });
         }
         break;
       }
+      case 'cf-sync-to-notion': {
+        const wUrl = String(ui.subview?.querySelector('.cf-worker-url')?.value ?? state.config.cf?.workerUrl ?? '').trim();
+        const wTok = String(ui.subview?.querySelector('.cf-worker-token')?.value ?? state.config.cf?.workerToken ?? '').trim();
+        const r2Base = String(ui.subview?.querySelector('.cf-r2-base')?.value ?? state.config.cf?.r2PublicBase ?? '').trim();
+        if (wUrl || wTok) {
+          saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl: wUrl, workerToken: wTok, r2PublicBase: r2Base }) }, { fromCloudSync: true });
+        }
+        syncCFConfigToNotion({ workerUrl: wUrl, workerToken: wTok, r2PublicBase: r2Base, silent: false });
+        break;
+      }
+      case 'cf-pull-from-notion':
+        pullCFConfigFromNotion('', { forcePull: true, silent: false });
+        break;
       case 'toggle-cf-auto-sync': {
         const nextAuto = state.config.cf?.autoCloudSync === false;
         saveConfig({ cf: Object.assign({}, state.config.cf, { autoCloudSync: nextAuto }) }, { fromCloudSync: true });
@@ -2072,6 +2117,7 @@
             saveConfig({ cf: Object.assign({}, state.config.cf, { mailActiveAddress: addrToCopy }) });
             if (state.view === 'settings' && state.settingsPage === 'cf-mail') refreshSettingsView();
           }
+          if (typeof markTempMailActiveWindow === 'function') markTempMailActiveWindow();
           copyText(addrToCopy);
           toast(L(`邮箱地址已复制：${addrToCopy}`, 'Email address copied'), { type: 'success' });
         }
@@ -2499,10 +2545,16 @@
         }
         saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2Enabled: true }) }, { fromCloudSync: true });
         renderToolsPane();
+        if (state.config.token && typeof syncCFConfigToNotion === 'function') {
+          syncCFConfigToNotion({ workerUrl, workerToken, silent: true });
+        }
         pullAndMergeAutoCloudSettings({ workerUrl, workerToken, onConnect: true, silent: false })
           .then(() => {
+            if (state.config.token && typeof syncCFConfigToNotion === 'function') {
+              syncCFConfigToNotion({ workerUrl, workerToken, silent: true });
+            }
             renderToolsPane();
-            toast(L('Cloudflare 云端工具、免费 AI 与云端设置同步已启用！', 'Cloudflare Companion, Free AI & Auto Sync enabled!'), { type: 'success' });
+            toast(L('Cloudflare 云端工具已启用，并已同步备份至 Notion！', 'Cloudflare Companion enabled & backed up to Notion!'), { type: 'success' });
           });
         break;
       }
@@ -2822,6 +2874,11 @@
       scheduleOrbTooltip(false);
     });
 
+    ui.panel.addEventListener('pointerdown', onPanelHeadPointerDown);
+    ui.panel.addEventListener('pointermove', onPanelHeadPointerMove);
+    ui.panel.addEventListener('pointerup', onPanelHeadPointerEnd);
+    ui.panel.addEventListener('pointercancel', onPanelHeadPointerEnd);
+
     ui.root.addEventListener('input', onInput);
     ui.root.addEventListener('change', onChange);
     ui.root.addEventListener('keydown', onRootKeyDown);
@@ -2834,14 +2891,14 @@
     };
     window.addEventListener('pagehide', flushDrafts);
     window.addEventListener('beforeunload', flushDrafts);
-    document.addEventListener('pointerdown', onDocumentPointerDown, true);
-    document.addEventListener('pointerup', onDocumentPointerUp, true);
-    document.addEventListener('pointercancel', settleSelectionPointer, true);
-    window.addEventListener('blur', settleSelectionPointer);
+    document.addEventListener('pointerdown', onDocumentPointerDown, { capture: true, passive: true });
+    document.addEventListener('pointerup', onDocumentPointerUp, { capture: true, passive: true });
+    document.addEventListener('pointercancel', settleSelectionPointer, { capture: true, passive: true });
+    window.addEventListener('blur', settleSelectionPointer, { passive: true });
     document.addEventListener('keyup', onDocumentKeyUp, true);
-    document.addEventListener('selectionchange', onDocumentSelectionChange, true);
+    document.addEventListener('selectionchange', onDocumentSelectionChange, { capture: true, passive: true });
     window.addEventListener('resize', onWindowResize, { passive: true });
-    window.addEventListener('scroll', onWindowScroll, true);
+    window.addEventListener('scroll', onWindowScroll, { capture: true, passive: true });
 
     try {
       const media = window.matchMedia('(prefers-color-scheme: dark)');
@@ -2931,10 +2988,6 @@
         if (tokEl) tokEl.value = parsed.workerToken;
         toast(L('已识别一键连接口令，点击「保存配置」即可连接！', 'Parsed quick-connect string! Click Save.'), { type: 'success' });
       }
-      const workerUrl = String(urlEl?.value ?? state.config.cf?.workerUrl ?? '').trim();
-      const workerToken = String(tokEl?.value ?? state.config.cf?.workerToken ?? '').trim();
-      const r2PublicBase = String(ui.subview?.querySelector('.cf-r2-base')?.value ?? state.config.cf?.r2PublicBase ?? '').trim();
-      saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2PublicBase }) }, { fromCloudSync: true });
       return;
     }
 
@@ -3364,7 +3417,11 @@
     }
     if (ui.subview.classList.contains('open')) {
       event.preventDefault();
-      closeSubView();
+      if (state.view === 'settings' && state.settingsPage) {
+        popSettingsPageNav();
+      } else {
+        closeSubView();
+      }
       return;
     }
     if (state.mini.open) {
@@ -3382,7 +3439,7 @@
       hideSelectionPill();
       return;
     }
-    if (state.panelOpen) {
+    if (state.panelOpen && (!state.config.panelPinned || (event.composedPath?.() || []).includes(ui.host))) {
       event.preventDefault();
       closePanel();
     }
@@ -3399,7 +3456,7 @@
     state.selectionGuardUntil = 0;
     if (event.button !== undefined && event.button !== 0) return;
 
-    if (state.panelOpen && state.config.autoHidePanel) {
+    if (state.panelOpen && state.config.autoHidePanel && !state.config.panelPinned) {
       closePanel();
     }
     if (state.mini.open) closeMini();
@@ -3456,8 +3513,11 @@
   }
 
   function onWindowScroll(event) {
+    const pillOpen = Boolean(ui.selectPill?.classList.contains('open'));
+    const imgPillVisible = Boolean(ui.imgGrabPill && !ui.imgGrabPill.hidden);
+    if (!pillOpen && !imgPillVisible) return;
     const path = event.composedPath?.() || [];
     if (path.includes(ui.host)) return;
-    hideSelectionUi();
-    hideImgGrabPill();
+    if (pillOpen) hideSelectionUi();
+    if (imgPillVisible) hideImgGrabPill();
   }

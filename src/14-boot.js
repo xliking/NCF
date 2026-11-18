@@ -19,9 +19,14 @@
       bindHostEnhancementEvents();
       setupStorageSync();
       setTimeout(() => {
-        restorePageHighlights();
+        const entry = currentPageStoreEntry();
+        if (entry?.highlights?.length) {
+          restorePageHighlights();
+          setTimeout(() => restorePageHighlights(), 1150);
+          setTimeout(() => restorePageHighlights(), 2950);
+        }
         refreshPageContextBanners();
-        const bm = currentPageStoreEntry()?.bookmark;
+        const bm = entry?.bookmark;
         if (bm && (bm.ratio > 0.05 || bm.postNumber) && !isHostBlocked(location.hostname)) {
           const pct = `${Math.round((bm.ratio || 0) * 100)}%`;
           const floorLabel = bm.postNumber ? ` · #${bm.postNumber}楼` : '';
@@ -32,12 +37,15 @@
           });
         }
       }, 450);
-      setTimeout(() => restorePageHighlights(), 1600);
-      setTimeout(() => restorePageHighlights(), 3400);
       startTempMailAutoPoll();
-      setTimeout(() => {
-        if (typeof cfWorkerReady === 'function' && cfWorkerReady() && typeof pullAndMergeAutoCloudSettings === 'function') {
-          pullAndMergeAutoCloudSettings({ silent: true });
+      setTimeout(async () => {
+        if (state.config.token && (!cfWorkerReady() || !state.config.databaseId) && typeof pullCFConfigFromNotion === 'function') {
+          await pullCFConfigFromNotion(state.config.token, { silent: true });
+        } else if (typeof cfWorkerReady === 'function' && cfWorkerReady() && typeof pullAndMergeAutoCloudSettings === 'function') {
+          await pullAndMergeAutoCloudSettings({ silent: true, bootAuto: true });
+          if (state.config.token && !state.config.notionConfigPageId && typeof syncCFConfigToNotion === 'function') {
+            syncCFConfigToNotion({ silent: true });
+          }
         }
       }, 650);
       setTimeout(() => {
@@ -61,6 +69,9 @@
           .then(async () => {
             saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2Enabled: true }) }, { fromCloudSync: true });
             await pullAndMergeAutoCloudSettings({ workerUrl, workerToken, onConnect: true, silent: true });
+            if (state.config.token && typeof syncCFConfigToNotion === 'function') {
+              syncCFConfigToNotion({ workerUrl, workerToken, silent: true });
+            }
             openPanel('tools', { allowDisconnected: true });
             renderToolsPane();
             toast(L('🎉 NCF 云端已自动连接成功！免费 AI 与云端设置保存已全部开启', 'NCF Cloud connected automatically!'), { type: 'success', duration: 6000 });
@@ -139,6 +150,7 @@
       openPanel,
       closePanel,
       togglePanel,
+      togglePanelPin,
       openSetup,
       closeSetup,
       openSettings,
@@ -162,6 +174,8 @@
       archiveLinuxDoTopic,
       pushAutoCloudSettingsNow,
       pullAndMergeAutoCloudSettings,
+      syncCFConfigToNotion,
+      pullCFConfigFromNotion,
       showMini(text, rect) {
         const safeRect = rect || {
           left: Math.max(24, window.innerWidth / 2 - 120),
@@ -201,7 +215,12 @@
         decryptConfigWithPassphrase,
         retrieveRelevantNotesForAI,
         dispatchForwardersForRecord,
-        sendToAnkiConnect
+        sendToAnkiConnect,
+        checkScriptVersion,
+        readPerfState,
+        patchPerfState,
+        syncHostHighlightObserver,
+        isHostHighlightObserving: () => hostDomObserving
       };
     }
   }

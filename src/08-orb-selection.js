@@ -134,8 +134,125 @@
     applyOrbPosition();
   }
 
+  let panelDrag = null;
+
+  function syncPanelPinUi() {
+    if (!ui?.panel) return;
+    const pinned = Boolean(state.config?.panelPinned);
+    ui.panel.classList.toggle('pinned', pinned);
+    const label = pinned
+      ? L('取消固定（当前已固定在页面，按住顶部栏可任意拖动）', 'Unpin panel (currently pinned & draggable)')
+      : L('固定面板（点击固定在页面，按住顶部可拖动，点击空白处不消失）', 'Pin panel (keep on page & drag freely)');
+    ui.root?.querySelectorAll('.pin-btn').forEach((btn) => {
+      btn.classList.toggle('pinned', pinned);
+      btn.setAttribute('aria-pressed', String(pinned));
+      btn.setAttribute('title', label);
+      btn.setAttribute('aria-label', label);
+    });
+  }
+
+  function togglePanelPin() {
+    const nextPinned = !state.config.panelPinned;
+    let nextPos = null;
+    if (nextPinned && ui.panel && !isMobile()) {
+      const rect = ui.panel.getBoundingClientRect();
+      const curLeft = Number.isFinite(parseFloat(ui.panel.style.left)) ? parseFloat(ui.panel.style.left) : rect.left;
+      const curTop = Number.isFinite(parseFloat(ui.panel.style.top)) ? parseFloat(ui.panel.style.top) : rect.top;
+      if (Number.isFinite(curLeft) && Number.isFinite(curTop)) {
+        nextPos = { x: Math.round(curLeft), y: Math.round(curTop) };
+      }
+    }
+    saveConfig({ panelPinned: nextPinned, panelPosition: nextPos });
+    syncPanelPinUi();
+    if (!nextPinned && state.panelOpen) {
+      positionPanel();
+    }
+    toast(
+      nextPinned
+        ? L('📌 已固定在页面：按住顶部栏可任意拖动，点击空白处不会消失', '📌 Panel pinned: drag the top bar freely; outside clicks will not close it')
+        : L('已取消固定面板', 'Panel unpinned'),
+      { type: 'success', timeout: 2600 }
+    );
+  }
+
+  function onPanelHeadPointerDown(event) {
+    if (!state.panelOpen || !state.config.panelPinned || isMobile()) return;
+    if (event.button !== undefined && event.button !== 0) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) return;
+    const head = target.closest('.panel-head, .subview-head');
+    if (!head) return;
+    if (target.closest('button, select, input, textarea, a, label, [role="button"]')) return;
+
+    const rect = ui.panel.getBoundingClientRect();
+    const startLeft = Number.isFinite(parseFloat(ui.panel.style.left)) ? parseFloat(ui.panel.style.left) : rect.left;
+    const startTop = Number.isFinite(parseFloat(ui.panel.style.top)) ? parseFloat(ui.panel.style.top) : rect.top;
+    const width = ui.panel.offsetWidth || rect.width || 420;
+    const height = ui.panel.offsetHeight || rect.height || Math.min(664, orbViewport().height - 124);
+
+    panelDrag = {
+      pointerId: event.pointerId,
+      handle: head,
+      startX: event.clientX,
+      startY: event.clientY,
+      startLeft,
+      startTop,
+      currentLeft: startLeft,
+      currentTop: startTop,
+      width,
+      height,
+      moved: false
+    };
+    try {
+      head.setPointerCapture?.(event.pointerId);
+    } catch (_) {}
+  }
+
+  function onPanelHeadPointerMove(event) {
+    if (!panelDrag || event.pointerId !== panelDrag.pointerId) return;
+    const dx = event.clientX - panelDrag.startX;
+    const dy = event.clientY - panelDrag.startY;
+    if (!panelDrag.moved) {
+      if (Math.hypot(dx, dy) < 4) return;
+      panelDrag.moved = true;
+      state.panelDragging = true;
+      ui.panel.classList.add('dragging');
+    }
+    if (event.cancelable) event.preventDefault();
+    const viewport = orbViewport();
+    const margin = 8;
+    const left = clamp(panelDrag.startLeft + dx, margin, Math.max(margin, viewport.width - panelDrag.width - margin));
+    const top = clamp(panelDrag.startTop + dy, margin, Math.max(margin, viewport.height - panelDrag.height - margin));
+    panelDrag.currentLeft = left;
+    panelDrag.currentTop = top;
+    ui.panel.style.left = `${Math.round(left)}px`;
+    ui.panel.style.right = 'auto';
+    ui.panel.style.top = `${Math.round(top)}px`;
+    ui.panel.style.bottom = 'auto';
+  }
+
+  function onPanelHeadPointerEnd(event) {
+    if (!panelDrag || event.pointerId !== panelDrag.pointerId) return;
+    const drag = panelDrag;
+    panelDrag = null;
+    state.panelDragging = false;
+    ui.panel?.classList.remove('dragging');
+    try {
+      drag.handle?.releasePointerCapture?.(event.pointerId);
+    } catch (_) {}
+    if (drag.moved) {
+      saveConfig({
+        panelPosition: {
+          x: Math.round(drag.currentLeft),
+          y: Math.round(drag.currentTop)
+        }
+      });
+    }
+  }
+
   function positionPanel() {
     if (!ui.panel) return;
+    syncPanelPinUi();
     if (isMobile()) {
       ui.panel.style.left = '';
       ui.panel.style.right = '';
@@ -146,15 +263,28 @@
     }
 
     const viewport = orbViewport();
+    const panelRect = ui.panel.getBoundingClientRect();
+    const panelWidth = ui.panel.offsetWidth || panelRect.width || 420;
+    const panelHeight = ui.panel.offsetHeight || panelRect.height || Math.min(664, viewport.height - 124);
+
+    if (state.config.panelPinned && state.config.panelPosition) {
+      const margin = 8;
+      const left = clamp(state.config.panelPosition.x, margin, Math.max(margin, viewport.width - panelWidth - margin));
+      const top = clamp(state.config.panelPosition.y, margin, Math.max(margin, viewport.height - panelHeight - margin));
+      ui.panel.style.left = `${Math.round(left)}px`;
+      ui.panel.style.right = 'auto';
+      ui.panel.style.top = `${Math.round(top)}px`;
+      ui.panel.style.bottom = 'auto';
+      ui.panel.style.transformOrigin = '50% 24px';
+      return;
+    }
+
     const orbRect = {
       left: state.orb.left,
       top: state.orb.top,
       width: state.orb.width || ORB.size,
       height: state.orb.height || ORB.size
     };
-    const panelRect = ui.panel.getBoundingClientRect();
-    const panelWidth = ui.panel.offsetWidth || panelRect.width || 420;
-    const panelHeight = ui.panel.offsetHeight || panelRect.height || Math.min(664, viewport.height - 124);
     const gap = 12;
     const margin = 16;
 
@@ -370,6 +500,9 @@
       return false;
     }
     state.panelOpen = true;
+    if (!resumeAI && state.view !== 'main' && !options.keepSubView) {
+      closeSubView();
+    }
     applyOrbPosition();
     setInert(ui.panel, false);
     positionPanel();

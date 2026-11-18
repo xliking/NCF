@@ -66,6 +66,14 @@
     config.blockedDomains = [...new Set(domains)].slice(0, 200);
     config.blockMode = saved?.blockMode === 'loose' ? 'loose' : 'strict';
     config.richSelection = saved?.richSelection !== false;
+    config.panelPinned = Boolean(saved?.panelPinned);
+    config.panelPosition = (
+      saved?.panelPosition
+      && Number.isFinite(Number(saved.panelPosition.x))
+      && Number.isFinite(Number(saved.panelPosition.y))
+    )
+      ? { x: Math.round(Number(saved.panelPosition.x)), y: Math.round(Number(saved.panelPosition.y)) }
+      : null;
     const shortcuts = saved?.shortcuts && typeof saved.shortcuts === 'object' ? saved.shortcuts : {};
     config.shortcuts = {
       panel: normalizeShortcut(shortcuts.panel, DEFAULT_CONFIG.shortcuts.panel),
@@ -132,8 +140,85 @@
     return config;
   }
 
+  function loadCredentialVault() {
+    const v = storage.get(APP.vaultKey, null);
+    if (v && typeof v === 'object') return v;
+    // Rescue fallback from current origin's localStorage if GM storage was freshly created
+    try {
+      const legacyRaw = localStorage.getItem(`nqc:${APP.storageKey}`);
+      if (legacyRaw) {
+        const parsed = JSON.parse(legacyRaw);
+        if (parsed && typeof parsed === 'object' && (parsed.token || parsed.cf?.workerUrl)) {
+          return {
+            token: parsed.token || '',
+            databaseId: parsed.databaseId || '',
+            databaseTitle: parsed.databaseTitle || '',
+            databaseUrl: parsed.databaseUrl || '',
+            parentPageId: parsed.parentPageId || '',
+            parentPageTitle: parsed.parentPageTitle || '',
+            notionConfigPageId: parsed.notionConfigPageId || '',
+            workerUrl: parsed.cf?.workerUrl || '',
+            workerToken: parsed.cf?.workerToken || '',
+            r2PublicBase: parsed.cf?.r2PublicBase || '',
+            mailDomain: parsed.cf?.mailDomain || ''
+          };
+        }
+      }
+    } catch (_) {}
+    return {};
+  }
+
+  function persistCredentialVault(config, options = {}) {
+    if (!config || typeof config !== 'object') return;
+    const prev = loadCredentialVault();
+    const allowClear = Boolean(options.allowClearVault);
+    const keepOrUpdate = (nextVal, prevVal) => {
+      const s = String(nextVal ?? '').trim();
+      if (s) return s;
+      return allowClear ? '' : String(prevVal ?? '').trim();
+    };
+    const nextVault = {
+      token: keepOrUpdate(config.token, prev.token),
+      databaseId: keepOrUpdate(config.databaseId, prev.databaseId),
+      databaseTitle: keepOrUpdate(config.databaseTitle, prev.databaseTitle),
+      databaseUrl: keepOrUpdate(config.databaseUrl, prev.databaseUrl),
+      parentPageId: keepOrUpdate(config.parentPageId, prev.parentPageId),
+      parentPageTitle: keepOrUpdate(config.parentPageTitle, prev.parentPageTitle),
+      notionConfigPageId: keepOrUpdate(config.notionConfigPageId, prev.notionConfigPageId),
+      workerUrl: keepOrUpdate(config.cf?.workerUrl, prev.workerUrl),
+      workerToken: keepOrUpdate(config.cf?.workerToken, prev.workerToken),
+      r2PublicBase: allowClear ? String(config.cf?.r2PublicBase || '').trim() : keepOrUpdate(config.cf?.r2PublicBase, prev.r2PublicBase),
+      mailDomain: keepOrUpdate(config.cf?.mailDomain, prev.mailDomain),
+      updatedAt: Date.now()
+    };
+    storage.set(APP.vaultKey, nextVault);
+  }
+
+  function hydrateConfigFromVault(config) {
+    const vault = loadCredentialVault();
+    if (!vault || typeof vault !== 'object') return config;
+    const next = Object.assign({}, config);
+    if (!next.token && vault.token) next.token = vault.token;
+    if (!next.databaseId && vault.databaseId) next.databaseId = vault.databaseId;
+    if ((!next.databaseTitle || next.databaseTitle === '速记收件箱') && vault.databaseTitle) next.databaseTitle = vault.databaseTitle;
+    if (!next.databaseUrl && vault.databaseUrl) next.databaseUrl = vault.databaseUrl;
+    if (!next.parentPageId && vault.parentPageId) next.parentPageId = vault.parentPageId;
+    if (!next.parentPageTitle && vault.parentPageTitle) next.parentPageTitle = vault.parentPageTitle;
+    if (!next.notionConfigPageId && vault.notionConfigPageId) next.notionConfigPageId = vault.notionConfigPageId;
+    if (next.databaseId) next.welcomeDismissed = true;
+    next.cf = Object.assign({}, next.cf || {});
+    if (!next.cf.workerUrl && vault.workerUrl) next.cf.workerUrl = vault.workerUrl;
+    if (!next.cf.workerToken && vault.workerToken) next.cf.workerToken = vault.workerToken;
+    if (!next.cf.r2PublicBase && vault.r2PublicBase) next.cf.r2PublicBase = vault.r2PublicBase;
+    if (!next.cf.mailDomain && vault.mailDomain) next.cf.mailDomain = vault.mailDomain;
+    return normalizeConfigObject(next);
+  }
+
   function loadConfig() {
-    return normalizeConfigObject(storage.get(APP.storageKey, {}));
+    const base = normalizeConfigObject(storage.get(APP.storageKey, {}));
+    const hydrated = hydrateConfigFromVault(base);
+    persistCredentialVault(hydrated);
+    return hydrated;
   }
 
   let suppressStorageSync = false;
@@ -153,11 +238,18 @@
     suppressStorageSync = true;
     try {
       storage.set(APP.storageKey, state.config);
+      persistCredentialVault(state.config, options);
     } finally {
       suppressStorageSync = false;
     }
     applyTheme();
     updateConnectionUi();
+    if (typeof syncPanelPinUi === 'function') {
+      syncPanelPinUi();
+    }
+    if (typeof syncHostHighlightObserver === 'function') {
+      syncHostHighlightObserver();
+    }
     if (!options.fromCloudSync && typeof scheduleAutoCloudSettingsPush === 'function') {
       scheduleAutoCloudSettingsPush();
     }
@@ -203,6 +295,9 @@
       storage.set(APP.highlightsKey, state.pageStore);
     } finally {
       suppressStorageSync = false;
+    }
+    if (typeof syncHostHighlightObserver === 'function') {
+      syncHostHighlightObserver();
     }
     if (!options.fromCloudSync && typeof scheduleAutoCloudSettingsPush === 'function') {
       scheduleAutoCloudSettingsPush();
@@ -253,6 +348,9 @@
       storage.set(APP.metaKey, state.meta);
     } finally {
       suppressStorageSync = false;
+    }
+    if (typeof syncHostHighlightObserver === 'function') {
+      syncHostHighlightObserver();
     }
     if (!options.fromCloudSync && typeof scheduleAutoCloudSettingsPush === 'function') {
       scheduleAutoCloudSettingsPush();

@@ -458,6 +458,9 @@
       state.blocks.set(page.id, children.map((child, index) => normalizeMockBlock(child, `${id}-b${index + 1}`)));
     } else {
       state.parentPages.unshift(page);
+      if (Array.isArray(body.children) && body.children.length) {
+        state.blocks.set(page.id, body.children.map((child, index) => normalizeMockBlock(child, `${id}-b${index + 1}`)));
+      }
     }
     return page;
   }
@@ -964,7 +967,7 @@
       const blockId = blockMatch[1];
       const childrenMatch = Boolean(blockMatch[2]);
       if (method === 'GET' && childrenMatch) {
-        const parentRecord = state.records.find((item) => item.id === blockId);
+        const parentRecord = state.records.concat(state.parentPages).find((item) => item.id === blockId);
         const blocks = parentRecord ? state.blocks.get(blockId) || [] : [];
         return responseOptions(options, 200, {
           object: 'list',
@@ -985,7 +988,7 @@
         });
       }
       if (method === 'PATCH') {
-        const record = state.records.find((item) => (state.blocks.get(item.id) || []).some((block) => block.id === blockId));
+        const record = state.records.concat(state.parentPages).find((item) => (state.blocks.get(item.id) || []).some((block) => block.id === blockId));
         if (record) {
           const blocks = state.blocks.get(record.id) || [];
           state.blocks.set(record.id, blocks.map((block) => {
@@ -1008,9 +1011,25 @@
     }
 
     if (method === 'POST' && path === '/v1/search') {
+      const q = String(body.query || '').trim().toLowerCase();
+      let list = state.parentPages.concat(state.records).filter((p) => !p.archived);
+      if (q) {
+        list = list.filter((p) => {
+          const props = p.properties || {};
+          const titleStr = Object.values(props).map((prop) => {
+            if (prop.type === 'title' || Array.isArray(prop.title)) {
+              return (prop.title || []).map((part) => part.plain_text || part.text?.content || '').join('');
+            }
+            return '';
+          }).join(' ').toLowerCase();
+          return titleStr.includes(q);
+        });
+      } else {
+        list = state.parentPages;
+      }
       return responseOptions(options, 200, {
         object: 'list',
-        results: state.parentPages,
+        results: list,
         next_cursor: null,
         has_more: false
       });
