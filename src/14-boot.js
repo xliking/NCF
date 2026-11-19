@@ -163,14 +163,26 @@
           }
         }, 1000);
       }
-      window.addEventListener('ncf:auto-connect', (ev) => {
-        const detail = ev?.detail || {};
-        const workerUrl = normalizeWorkerBase(detail.workerUrl || '');
-        const workerToken = String(detail.workerToken || '').trim();
+      const syncSetupDomFlags = () => {
+        try {
+          document.documentElement.setAttribute('data-nqc-ready', '1');
+          document.documentElement.setAttribute('data-nqc-version', APP.version);
+          if (location.pathname === '/setup') {
+            const sameWorker = typeof cfWorkerReady === 'function'
+              && cfWorkerReady()
+              && normalizeWorkerBase(state.config.cf?.workerUrl) === normalizeWorkerBase(location.origin);
+            document.documentElement.setAttribute('data-nqc-cf-connected', sameWorker ? '1' : '0');
+          }
+        } catch (_) {}
+      };
+      const handleSetupAutoConnectPayload = (detail) => {
+        const workerUrl = normalizeWorkerBase(detail?.workerUrl || '');
+        const workerToken = String(detail?.workerToken || '').trim();
         if (!workerUrl || !workerToken || workerUrl !== normalizeWorkerBase(location.origin)) return;
         cfWorkerRequest('GET', '/api/ping', undefined, { workerUrl, workerToken })
           .then(async () => {
             saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2Enabled: true }) }, { fromCloudSync: true });
+            syncSetupDomFlags();
             await pullAndMergeAutoCloudSettings({ workerUrl, workerToken, onConnect: true, silent: true });
             if (state.config.token && typeof syncCFConfigToNotion === 'function') {
               syncCFConfigToNotion({ workerUrl, workerToken, silent: true });
@@ -182,12 +194,22 @@
           .catch((err) => {
             toast(err.message || L('自动连接验证失败', 'Auto-connect failed'), { type: 'error' });
           });
+      };
+      window.addEventListener('ncf:auto-connect', (ev) => {
+        if (ev?.detail) handleSetupAutoConnectPayload(ev.detail);
+      }, sigOpt());
+      window.addEventListener('message', (ev) => {
+        if (ev.origin !== location.origin) return;
+        const data = ev.data;
+        if (data && typeof data === 'object' && data.source === 'ncf-setup-page' && data.type === 'ncf:auto-connect') {
+          handleSetupAutoConnectPayload(data);
+        }
       }, sigOpt());
       exposeApi();
       registerMenuCommands();
       if (DEMO) demoHooks();
       window.__NQC_READY__ = true;
-      document.documentElement.setAttribute('data-nqc-ready', '1');
+      syncSetupDomFlags();
     } catch (error) {
       console.error('[NCF] boot failed', error);
     }

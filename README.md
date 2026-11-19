@@ -4,7 +4,7 @@
 
 **运行在浏览器与个人 Cloudflare 免费边缘网络上的一体化知识捕捉、多模态 AI、永久图床、跨端空投与临时邮箱工作台**
 
-[![Version](https://img.shields.io/badge/version-v1.3.6-dd6848?style=flat-square)](updates/v1.3.6.md)
+[![Version](https://img.shields.io/badge/version-v1.3.7-dd6848?style=flat-square)](updates/v1.3.7.md)
 [![License](https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square)](LICENSE)
 [![Userscript](https://img.shields.io/badge/Tampermonkey-Manifest_V3-1f1d1a?style=flat-square)](notion-quick-capture.user.js)
 [![Cloudflare](https://img.shields.io/badge/Cloudflare-Workers_%7C_R2_%7C_KV_%7C_AI-f38020?style=flat-square)](cloudflare-worker/worker.js)

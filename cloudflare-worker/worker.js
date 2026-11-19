@@ -952,20 +952,45 @@ function renderSetupOnboardingHTML(origin, env) {
     (function(){
       var detectEl = document.getElementById('nqc-detect');
       function checkInstalled(){
-        if (document.documentElement.getAttribute('data-nqc-ready') === '1' || window.__NQC_READY__) {
+        var docEl = document.documentElement;
+        var hasHost = Boolean(document.getElementById('nqc-host'));
+        var isReady = hasHost || docEl.getAttribute('data-nqc-ready') === '1' || Boolean(window.__NQC_READY__);
+        if (isReady) {
+          var ver = docEl.getAttribute('data-nqc-version') || '';
+          var verTag = ver ? (' v' + ver) : '';
+          var cfConnected = docEl.getAttribute('data-nqc-cf-connected') === '1';
           detectEl.className = 'detect ready';
-          detectEl.textContent = '✅ 已检测到当前浏览器正在运行 NCF 脚本！现在直接在下方第 2 步输入密码点一键连接即可。';
+          detectEl.textContent = cfConnected
+            ? ('✅ 已检测到当前浏览器正在运行 NCF' + verTag + '，且已成功连接至本云端服务！')
+            : ('✅ 已检测到当前浏览器正在运行 NCF' + verTag + '！现在直接在下方第 2 步输入密码点一键连接即可。');
           return true;
         }
         return false;
       }
+
       if (!checkInstalled()) {
+        // Continuously watch DOM mutations (#nqc-host mount or data-nqc-ready attribute) so late document-idle or hot-swapped scripts update immediately!
+        if (typeof MutationObserver === 'function') {
+          var obs = new MutationObserver(function(){
+            checkInstalled();
+          });
+          obs.observe(document.documentElement, { attributes: true, childList: true });
+        }
+        var tries = 0;
+        var pollTimer = setInterval(function(){
+          tries += 1;
+          if (checkInstalled() || tries >= 40) {
+            clearInterval(pollTimer);
+          }
+        }, 350);
         setTimeout(function(){
           if (!checkInstalled()) {
-            detectEl.textContent = '💡 暂未检测到 NCF 脚本运行。请先点击上方按钮安装脚本，安装后点「我已安装，刷新检测」（或使用下方生成的连接口令手动粘贴）。';
+            detectEl.textContent = '💡 暂未检测到 NCF 脚本运行。请先点击上方按钮安装脚本，安装后本页会自动识别（或点「我已安装，刷新检测」）。';
           }
-        }, 1200);
+        }, 2600);
       }
+      window.addEventListener('focus', checkInstalled);
+      document.addEventListener('visibilitychange', checkInstalled);
 
       var inp = document.getElementById('auth-inp');
       var btn = document.getElementById('auto-btn');
@@ -998,9 +1023,19 @@ function renderSetupOnboardingHTML(origin, env) {
             codeWrap.style.display = 'block';
 
             if (checkInstalled()) {
-              window.dispatchEvent(new CustomEvent('ncf:auto-connect', {
-                detail: { workerUrl: location.origin, workerToken: token }
-              }));
+              // Bridge across Chrome Isolated World via window.postMessage + same-world CustomEvent fallback
+              window.postMessage({
+                source: 'ncf-setup-page',
+                type: 'ncf:auto-connect',
+                workerUrl: location.origin,
+                workerToken: token
+              }, location.origin);
+              try {
+                window.dispatchEvent(new CustomEvent('ncf:auto-connect', {
+                  detail: { workerUrl: location.origin, workerToken: token }
+                }));
+              } catch (_) {}
+              setTimeout(checkInstalled, 400);
               msg.style.color = '#1f9d63';
               msg.textContent = '🎉 验证通过！已自动唤醒并连接当前浏览器的 NCF 插件（免费 AI 与云端设置保存已全部开启）！';
             } else {
