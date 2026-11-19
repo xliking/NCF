@@ -1,203 +1,294 @@
+<div align="center">
+
 # NCF · Notion × Cloudflare 云端工作台
 
-> **N**otion × **C**loud**F**lare —— 不再只是网页速记插件，而是运行在浏览器与你个人 Cloudflare 免费边缘网络上的**一体化知识捕捉、AI 助手、永久图床、临时邮箱与多渠道自动化工作台**。
+**运行在浏览器与个人 Cloudflare 免费边缘网络上的一体化知识捕捉、多模态 AI、永久图床、跨端空投与临时邮箱工作台**
 
-![主面板预览](shots/panel.jpg)
+[![Version](https://img.shields.io/badge/version-v1.3.6-dd6848?style=flat-square)](updates/v1.3.6.md)
+[![License](https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square)](LICENSE)
+[![Userscript](https://img.shields.io/badge/Tampermonkey-Manifest_V3-1f1d1a?style=flat-square)](notion-quick-capture.user.js)
+[![Cloudflare](https://img.shields.io/badge/Cloudflare-Workers_%7C_R2_%7C_KV_%7C_AI-f38020?style=flat-square)](cloudflare-worker/worker.js)
+[![Notion API](https://img.shields.io/badge/Notion_API-2022--06--28-000000?style=flat-square)](https://developers.notion.com/)
 
-`NCF` 由一个零依赖单文件 Tampermonkey 油猴脚本（[`notion-quick-capture.user.js`](notion-quick-capture.user.js)）与一个完全跑在 **Cloudflare Free Tier（免费额度）** 内的单文件服务端（[`cloudflare-worker/worker.js`](cloudflare-worker/worker.js)）组成。所有数据与密钥完全掌握在你自己的 Notion 工作区与 Cloudflare 账号中，不经过任何第三方中转服务器。
+[核心特性](#-核心特性) · [系统架构](#-系统架构) · [快速部署](#-快速部署指南) · [开放 API](#-开放-api-参考) · [目录与构建](#-项目结构与本地构建) · [快捷键](#-快捷键与菜单命令) · [常见问题](#-常见问题-faq)
 
----
-
-## 核心能力全景
-
-### 1. 网页划词全能胶囊 & 阅读增强
-选中任意网页文字自动弹出极简操作栏（顺序：`存入 Notion` · `高亮` · `翻译` · `问 AI` · `定时推送` · `工具`）：
-- **富文本划词入库 & 同页连续追加**：自动保留原文超链接、加粗、行内代码与列表结构；支持一键将同一篇文章的多处划线连续追加到同一篇 Notion 页面中，支持 **23 种 Notion 原生区块**、多数据库目标切换、标签与收藏双向同步。
-- **双模式网页原位荧光笔高亮**：点击「高亮」弹出选择框，支持 **临时标记**（仅本次浏览生效，刷新即清，零残留）与 **永久标记**（跨刷新、跨重开自动原位恢复，支持黄/绿/蓝/粉四色切换、临时一键转永久与单条移除）。
-- **断点续读书签 & 历史记忆唤醒**：一键记录当前阅读滚动百分比与楼层位置，重开网页提示续读；浏览曾摘录过的站点时自动唤醒关联旧笔记。
-- **Linux.do 深度适配**：帖子页支持一键归档楼主主楼或「主楼 + 高赞精选回复」至 Notion。
-
-### 2. 零配置 Cloudflare 免费 AI & 速记库 RAG 问答
-- **连接 CF 即开即用（免填 API Key）**：只要连接了你的 Cloudflare Worker，「询问 AI」与「划词翻译」自动走 Worker 内置的免费 Workers AI 网关（支持 `GM_xmlhttpRequest` SSE 实时流式输出与随时中断），无需再手动配置 Account ID 或第三方密钥。
-- **底部快捷切换免费大模型**：聊天窗口底部可直接切换 `Llama 3.3 70B Fast`、`Llama 4 Scout 17B`、`Qwen 3 30B`、`Qwen 2.5 Coder 32B`、`Mistral Small 3.1 24B`；同时也完全兼容自定义 OpenAI / DeepSeek / Claude 接口与有道智云翻译覆盖。
-- **结合我的速记库（RAG）**：开启后提问会自动检索你的 Notion 历史笔记作为个人知识上下文，并在回答下方附上可点击跳转的引用卡片。
-
-### 3. 双轨图片采集 & R2 永久图床管理器
-严格区分 **「存 Notion」** 与 **「存入图床」** 两条独立链路，支持网页大图悬停按钮、`Alt + 点击`、`⌘/Ctrl + V` 粘贴截图与拖拽上传（完整兼容普通 URL、`blob:` 与 `data:image/...;base64` 图片）：
-- **存 Notion**：通过 Notion 官方 File Upload API 原生直传至 Notion 速记库，生成「记录」卡片。
-- **存入图床（CF R2）**：独立上传至你的 Cloudflare R2 存储桶（不污染 Notion 记录列表），自动生成永久外链与 Markdown。
-- **内置图床管理器**：位于「工具 → R2 永久图床管理」，支持 **双列 / 三列 / 紧凑列表** 布局切换、**6 种排序**（最新/最早、名称 A→Z / Z→A、体积大→小 / 小→大）、实时搜索、全屏 Lightbox 预览、一键复制 Markdown/直链、在线重命名以及**真实物理删除**（直接调用 `env.R2_BUCKET.delete(key)` 彻底删除云端对象与 KV 元数据，释放存储空间）。
-
-### 4. CF 临时邮箱矩阵 · HTML 安全转译 · 开放 API 文档
-配合 Cloudflare Email Routing Catch-All，在任意注册页面随手生成无限个 `*@你的域名` 临时邮箱：
-- **多邮箱列表管理**：所有生成过的邮箱统一持久化展示，每行提供 **复制 / 邮件（直达该邮箱专属收件箱）/ 删除** 三个快捷按钮。
-- **验证码自动弹窗 & HTML 邮件转译详情**：后台每 15 秒静默轮询新邮件，自动提取 4–8 位验证码弹窗复制；点击任意邮件可查看完整详情，支持**安全清洗转译 HTML 富文本邮件**与纯文本源码一键切换，还可将重要邮件一键转存 Notion。
-- **内置开放 API 与在线交互文档（`/docs`）**：对外暴露标准 REST API 与 OpenAPI 3.0 规范（`/api/openapi.json`），方便外部脚本、自动化测试流直接调用接码。
-
-### 5. 全部设置自动云端保存 & 多端加密同步
-- **设置自动持久化到 CF KV（`/api/settings`）**：一旦启用 CF Worker，你的 Notion Token、数据库列表、飞书/企微/邮件推送渠道、已生成邮箱、自定义模板、划词黑名单、快捷键、深浅色主题与网页永久高亮都会自动备份到你的 Cloudflare KV。**脚本升级、重装浏览器或换新电脑后，只需填入 CF Worker 地址与密钥，全套配置即刻自动找回，无需重新输入。**
-- **AES-GCM 端到端加密槽（`/api/sync/:slot`）**：额外提供基于 PBKDF2 + AES-GCM 256 位的口令加密配置槽，云端仅存密文。
-
-### 6. CF Cron 定时多渠道推送 & 多端联动
-- **选中文字定时推送**：划词点击「定时推送」，填写推送说明并选择推送时间（CF Cron 分钟级触发或立即推送），到点自动并发推送到所有已开启渠道（**飞书机器人 / 企业微信机器人 / Resend & SMTP2GO 邮件**）。
-- **每日 AI 知识日报（默认关闭，按需开启）**：按设定时间自动汇总近 24 小时新笔记 + 随机漫步历史笔记并由 AI 提炼摘要推送。
-- **私密短链分享（`/s/:id`）**：为单条笔记生成独立阅读网页，支持有效期、访问密码与防社交软件预览爬虫误触发的**阅后即焚**。
-- **五端联动转发槽**：支持一键或保存时自动转发至 **Obsidian Local REST API**、**Telegram Bot**、**飞书**、**企业微信** 与 **AnkiConnect 桌面制卡**。
-
-### 7. 在线版本管理与源码透明审查（`/code`）
-- 面板顶部版本号内置更新检测，云端发布新版时自动亮起 **「发现新版本」** 红色徽章。
-- 新版本代码托管在你自己的 Cloudflare Worker + R2 中：访问 `/code` 可直接在浏览器阅读完整高亮源码、一键复制代码或点击跳转 Tampermonkey 一键覆盖更新。
+</div>
 
 ---
 
-## 架构概览
+## 简介
+
+**NCF（Notion × Cloudflare Workspace）** 由两部分组成：
+
+1. **浏览器端单文件油猴脚本**（[`notion-quick-capture.user.js`](notion-quick-capture.user.js)）：基于 Shadow DOM 完全隔离宿主样式，零第三方前端运行时依赖，在任意网页提供速记面板、划词胶囊、沉浸双语翻译与图片多模态悬浮工具。
+2. **个人无服务器边缘后端**（[`cloudflare-worker/worker.js`](cloudflare-worker/worker.js)）：100% 运行在 **Cloudflare Free Tier（免费额度）** 内，集成 Workers AI 免费大模型网关、R2 永久图床、跨端扫码空投箱、Email Routing 临时邮箱接码、KV 配置云同步、Cron 多渠道定时推送与在线热更新服务。
+
+> [!IMPORTANT]
+> **数据主权与隐私安全**：所有笔记直连 Notion 官方接口，所有图床文件、邮件与加密配置均存储在你自己的 Cloudflare 账号下，不经过任何第三方中转服务器。
+
+<div align="center">
+  <img src="shots/panel.jpg" alt="NCF 主面板预览" width="820" />
+</div>
+
+<details>
+<summary>📸 查看更多界面截图（深色模式 / 划词翻译 / AI 工作台 / 记录管理）</summary>
+<br />
+<table>
+  <tr>
+    <td align="center"><img src="shots/dark.jpg" alt="深色模式" width="380" /><br /><sub>自适应浅色 / 深色主题</sub></td>
+    <td align="center"><img src="shots/pill-translate.jpg" alt="划词胶囊与原位翻译" width="380" /><br /><sub>网页划词胶囊与原位译文框</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="shots/ai.jpg" alt="AI 流式问答" width="380" /><br /><sub>流式 AI 问答与个人笔记 RAG</sub></td>
+    <td align="center"><img src="shots/records.jpg" alt="Notion 记录管理" width="380" /><br /><sub>多数据库记录检索、编辑与灯箱预览</sub></td>
+  </tr>
+</table>
+</details>
+
+---
+
+## ✨ 核心特性
+
+### 1. 网页划词捕捉 · 原位荧光笔高亮 · 滚动稳固翻译
+选中任意网页文字自动弹出快捷胶囊（`存入 Notion` · `高亮` · `翻译` · `问 AI` · `定时推送` · `工具`）：
+- **富文本摘录与同页连续追加**：自动保留原文超链接、加粗、代码与列表结构，支持 **23 种 Notion 原生区块**、多数据库目标切换、模板变量渲染以及标签/收藏双向同步。
+- **双模式网页荧光笔高亮**：支持 **临时标记**（仅当次浏览生效，刷新自动清除）与 **永久标记**（跨刷新、跨重开原位恢复，支持黄/绿/蓝/粉四色切换与一键转永久）。
+- **滚动不消失的划词翻译框**：点击「翻译」后，页面滚动或虚拟列表（如 X / Twitter）重排均不会关闭或打断翻译；支持随段落平滑跟随、滚出可视区自动边缘停靠、标题栏自由拖动、`📌` 一键固定，以及最近 50 条译文 **LRU 内存缓存（再次查看 `0ms` 秒出）**。
+- **断点续读与历史笔记唤醒**：一键保存当前网页阅读进度百分比与锚点；访问曾摘录过的网页或域名时自动提示关联旧笔记；内置 **Linux.do** 帖子一键整帖归档。
+
+### 2. 网页图片多模态悬浮工具（存 Notion · 存图床 · 翻译 · 解析总结）
+鼠标悬停在网页任意大图右上角自动浮现快捷操作栏（同时支持 `Alt + 左键` 快速抓图、`⌘/Ctrl + V` 粘贴截图及拖拽上传，兼容标准 URL、`blob:` 与 `Base64` 图片）：
+- **图片 OCR 识别与多语种翻译**：通过油猴跨域通道突破防盗链与 CSP 限制，调用 Cloudflare 免费多模态视觉模型 `Llama 4 Scout 17B`（或自定义 OpenAI 视觉模型）提取推文截图、界面英文弹窗或图表文字并精准翻译；支持 `自动 / 中文 / EN / 日本語` 切换、展开复制识别原文与**图文一并存入 Notion**。
+- **✨ 看图解析总结**：自动识别截图中的红框、箭头、高亮弹窗、报错日志或数据图表，输出结构化的 **核心结论 + 关键细节**，同一张图在「翻译」与「解析总结」之间支持 `0ms` 缓存秒切。
+- **双轨独立存储**：严格区分 **「存 Notion」**（直传 Notion 原生存储并生成记录卡片）与 **「存入图床」**（独立存入 Cloudflare R2 并复制 Markdown 外链）。
+
+### 3. AI 网页精读总结 & 整页沉浸式双语对照翻译
+- **✨ AI 总结当前网页**：智能提取正文结构，流式输出结构化核心摘要与要点，支持一键 **「⚡ 直存 Notion」**。
+- **🌐 沉浸式双语对照翻译**：基于 `IntersectionObserver` 视口懒加载与 6 段落合并并发请求，在英文网页原文下方柔和插入中文译文，自动跳过 `<pre>` / `<code>` 代码块与纯中文段落，右下角悬浮胶囊支持一键恢复原文。
+- **零配置免费 AI & 速记库 RAG**：连接 Cloudflare Worker 后自动启用免费 Workers AI（内置 `Llama 3.3 70B Fast`、`Llama 4 Scout 17B`、`Qwen 3 30B`、`Qwen 2.5 Coder 32B`、`Mistral Small 3.1 24B`），同时兼容自定义 OpenAI 兼容接口与有道智云翻译；开启「结合我的速记库」即可基于个人历史笔记进行 RAG 问答并附带引用跳转。
+
+### 4. R2 永久图床管理器 & 跨端文件扫码空投箱
+- **R2 永久图床管理**：支持双列 / 三列 / 列表视图、6 种排序规则、关键词检索、全屏灯箱预览、在线重命名，以及**真实物理删除**（直接调用 `R2_BUCKET.delete(key)` 清理云端文件与 KV 元数据，释放存储空间）。
+- **📦 R2 跨端文件/文本空投箱（`/d/:id`）**：内置纯离线 ISO-18004 SVG 二维码引擎，支持将任意格式文件（PDF、压缩包、安装包、图片）或长文本/代码片段一键生成短链与二维码，手机相机扫码即下；支持自定义有效期（1 小时 / 24 小时 / 7 天）、防预览爬虫误触发的 **🔥 1 次即焚**，到期由 Cloudflare Cron 自动从 R2 物理清理。
+
+### 5. CF 临时邮箱接码矩阵 & 开放 REST API
+配合 Cloudflare Email Routing Catch-All 规则，随时生成无限个 `*@你的域名` 临时邮箱：
+- **多邮箱持久化管理**：提供邮箱列表、专属收件箱切换、一键填入网页表单、4–8 位验证码自动提取弹窗，以及安全的 **HTML 富文本邮件清洗渲染 / 纯文本切换**。
+- **开放 API 与交互式文档（`/docs`）**：内置 OpenAPI 3.0 规范（`/api/openapi.json`），支持外部自动化脚本直接调取最新验证码邮件。
+
+### 6. 面板钉住拖动 · 多标签页零刷新热升级 · 多重云备份
+- **📌 面板固定与自由拖拽**：点击面板右上角图钉按钮即可固定在页面任意位置，点击空白处不自动收起，刷新后自动记忆坐标。
+- **⚡ 多标签页免刷新实时热升级**：发布新版本后，在任意标签页点击「一键升级并同步全部页面」，其余已打开标签页通过跨标签存储广播原地卸载旧实例并热挂载新版本（自动保留面板状态并保护未提交的表单输入）。
+- **三重配置持久化保护**：本机跨页凭据保险箱 + Cloudflare KV 自动云保存（`/api/settings`）+ Notion 私密配置页（`⚙️ NCF 系统配置`）+ PBKDF2 / AES-GCM 256 位端到端加密同步槽（`/api/sync/:slot`）。
+
+---
+
+## 🏗 系统架构
 
 ```mermaid
 flowchart LR
-  subgraph Browser["浏览器端 · NCF 油猴工作台"]
-    UI["Shadow DOM 玻璃面板 / 划词胶囊"]
-    Clip["富文本摘录 · 临时/永久高亮 · 抓图"]
-    AIUI["流式 AI 问答 (RAG) & 划词翻译"]
+  subgraph Browser["浏览器端 · NCF 油猴脚本 (Shadow DOM)"]
+    Shell["可钉住拖拽主面板 / 划词胶囊"]
+    Vision["图片悬停抓图 · OCR 翻译 · 看图总结"]
+    Reader["沉浸双语对照 · 网页精读 · 原位高亮"]
+    HotSwap["多标签页零刷新热升级引擎"]
   end
 
   subgraph Notion["Notion 官方 API"]
-    NDB[("速记收件箱 (23 种原生区块)")]
-    NFile[("Notion 原生图片存储")]
+    NDB[("速记数据库 (23 种原生区块)")]
+    NUpload[("Notion File Upload 存储")]
   end
 
-  subgraph CF["Cloudflare 免费边缘网络 (Worker)"]
-    WAI["Workers AI 免费大模型网关"]
-    R2[("R2 永久图床 + 脚本仓库")]
-    KV[("KV: 自动设置备份 / 邮箱 / 短链 / 提醒")]
-    Mail["Email Routing Catch-All 收件解析"]
-    Cron["Cron Triggers 定时推送 & 日报"]
+  subgraph Edge["Cloudflare 免费边缘网络 (Worker)"]
+    WAI["Workers AI 多模态与文本网关"]
+    R2[("R2 存储桶: 永久图床 / 空投箱 / 脚本仓库")]
+    KV[("KV: 设置备份 / 邮箱 / 提醒 / 分享短链")]
+    Email["Email Routing Catch-All 解析器"]
+    Cron["Cron Triggers: 定时推送 / 日报 / 过期空投物理清理"]
   end
 
-  Clip -->|存 Notion| NDB
-  Clip -->|存 Notion 图片| NFile
-  Clip -->|存入图床 / 真实删除| R2
-  AIUI -->|零配置 SSE 流式| WAI
-  AIUI -->|检索个人笔记| NDB
-  UI <-->|自动备份与恢复 /api/settings| KV
-  Mail --> KV
+  Shell -->|富文本速记 / RAG 检索| NDB
+  Vision -->|存 Notion 原图| NUpload
+  Vision -->|存入图床 / 视觉推理| WAI
+  Vision -->|R2 上传与物理删除| R2
+  Reader -->|流式总结 / 批量段落翻译| WAI
+  Shell <-->|自动云备份 / 空投二维码 / 接码| KV
+  HotSwap <-->|拉取新版与跨标签广播| R2
+  Email --> KV
   Cron --> KV
+  Cron -->|清理过期空投文件| R2
 ```
 
 ---
 
-## 快速安装与部署（3 分钟零命令行搞定）
+## 🚀 快速部署指南
 
-### 🌟 方式 A：GitHub Actions 一键全自动部署（推荐）
+### 方式一：GitHub Actions 全自动部署（推荐）
 
-> **无需安装任何本地环境、无需敲一行命令、无需手动查找 Account ID、无需手动创建 KV 命名空间或 R2 存储桶！**
+无需在本地配置 Node.js 或 Wrangler 环境，Actions 会自动创建并幂等绑定 Cloudflare KV、R2 存储桶、Workers AI 与 Cron 触发器。
 
-1. **Fork 本仓库**：点击本页面右上角的 **Fork** 按钮，将仓库复制到你自己的 GitHub 账号下。
-2. **只填 2 个 GitHub Secrets**：
-   在你 Fork 后的仓库顶部打开 **`Settings` → `Secrets and variables` → `Actions` → `New repository secret`**：
-   - **第 1 个 Secret —— `CF_API_TOKEN`**（让 Actions 自动帮你在 Cloudflare 创建和绑定资源）：
-     1. 点击打开 [Cloudflare API 令牌页面](https://dash.cloudflare.com/profile/api-tokens) → 点击 **Create Token（创建令牌）**
-     2. 找到 **Edit Cloudflare Workers（编辑 Cloudflare Workers）** 模板 → 点击右侧 **Use template（使用模板）**
-     3. *(推荐顺手点三下以自动开启图床、免费 AI 与临时邮箱路由)*：在页面上方 **Permissions（权限）** 处点击 `+ Add more`，追加：
-        - `Account（账户）` - `Workers R2 Storage` - `Edit（编辑）`
-        - `Account（账户）` - `Workers AI` - `Read（读取）`
-        - `Zone（区域）` - `Email Routing Rules（电子邮件路由规则）` - `Edit（编辑）`
-     4. 下方 **Account Resources** 选 `Include - All accounts`，**Zone Resources** 选 `Include - All zones` → 点击底部 **Continue to summary → Create Token**，复制生成的那串 `cfat_...` 填入即可！
-   - **第 2 个 Secret —— `AUTH_TOKEN`**（你自己给云端服务设的连接密码）：
-     - 自己随便设一串好记的密码（例如 `ncf_my_secret_888`），填进去保存即可！
-3. **点击 Actions 一键运行**：
-   - 打开你仓库顶部的 **`▶ Actions`** 标签页（如提示启用 Workflows 点击绿色按钮启用）
-   - 点击左侧 **`一键部署 NCF 到 Cloudflare`** → 点击右侧 **`Run workflow`**（如需绑定自定义二级域名或邮箱域名也可在弹窗里选填，不填则自动分配免费 `workers.dev` 域名）
-4. **打开 `/setup` 向导页 10 秒完成安装与自动连接**：
-   - 等待约 20 秒变成绿色 ✅，点进本次运行记录底部的 **Summary 摘要面板**，点击里面的 **`https://xxx.workers.dev/setup`** 专属引导链接：
-   - 点 **「第 1 步：⚡ 一键安装 NCF 油猴脚本」**（需先装好 [Tampermonkey](https://www.tampermonkey.net/) 扩展）
-   - 输入你刚才设的 `AUTH_TOKEN` 密码，点 **「第 2 步：🚀 验证并一键自动连接 NCF」** —— 浏览器上的 NCF 插件会自动唤醒并完成全套连接（连面板设置都不用自己手动去填！换电脑时还可直接粘贴 `ncf://connect?...` 一键口令）！
-   - **后续升级同样全自动**：以后上游有新功能，你只需在 GitHub 点一下 **Sync fork**，Actions 就会自动把最新服务端与脚本同步部署到你的 Cloudflare！
+1. **Fork 仓库**：点击右上角 **Fork** 将本仓库复制到你的 GitHub 账号下。
+2. **配置仓库 Secrets**：进入 `Settings → Secrets and variables → Actions → New repository secret`，添加以下两项：
+   - **`CF_API_TOKEN`**：前往 [Cloudflare API Tokens](https://dash.cloudflare.com/profile/api-tokens) 使用 **Edit Cloudflare Workers** 模板创建令牌，并建议附加以下权限以完整启用图床、免费 AI 与邮箱路由：
+     - `Account` → `Workers R2 Storage` → `Edit`
+     - `Account` → `Workers AI` → `Read`
+     - `Zone` → `Email Routing Rules` → `Edit`（可选，用于临时邮箱）
+   - **`AUTH_TOKEN`**：自定义的云端服务访问密钥（例如一串高强度随机字符串）。
+3. **运行部署工作流**：
+   - 打开仓库顶部的 **Actions** 标签页，选择左侧 **一键部署 NCF 到 Cloudflare**，点击 **Run workflow**（可按需选填自定义域名 `custom_domain` 与邮箱主域名 `mail_domain`，留空则默认使用免费 `workers.dev` 域名）。
+4. **一键安装与自动配对**：
+   - 部署完成后打开 Actions 运行摘要中的 `https://<你的域名>/setup` 向导页（浏览器需提前安装 [Tampermonkey](https://www.tampermonkey.net/) 扩展）：
+     1. 点击安装油猴脚本；
+     2. 输入 `AUTH_TOKEN` 点击验证连接，页面将自动唤醒脚本并完成全套配置写入（或复制 `ncf://connect?...` 连接串在任意设备粘贴连接）。
 
----
+### 方式二：命令行一键部署
 
-### 连接 Notion 速记库（可选但强烈推荐）
-1. 打开 [Notion Developer Connections](https://app.notion.com/developers/connections) → **New connection**，认证方式选 **API token**（内部集成，不要选 OAuth），开启 `Read / Update / Insert content`。
-2. 在 Notion 目标页面右上角 `··· → Connections` 授权给刚刚创建的集成。
-3. 打开网页右侧 `NCF` 悬浮球，按向导粘贴 `ntn_...` Token 并选择页面，即可自动创建「速记收件箱」数据库（且连接信息会自动备份到你的 Cloudflare 云端）。
+克隆仓库后，在本地执行单条命令即可通过 Cloudflare REST API 自动完成资源发现、创建与部署：
 
----
-
-### 方式 B：手动控制台或本地命令行部署（进阶用户）
-详见 [`cloudflare-worker/README.md`](cloudflare-worker/README.md)，也可在本地仅凭一条命令免 Wrangler 完成全自动创建与部署：
 ```bash
-CF_API_TOKEN="你的CF令牌" AUTH_TOKEN="你的自定义密码" node tools/auto-deploy-cf.mjs
+git clone https://github.com/xliking/Notion_Quick_Capture.git
+cd Notion_Quick_Capture
+
+CF_API_TOKEN="<YOUR_CF_API_TOKEN>" \
+AUTH_TOKEN="<YOUR_AUTH_TOKEN>" \
+CUSTOM_DOMAIN="ncf.example.com" \
+MAIL_DOMAIN="example.com" \
+node tools/auto-deploy-cf.mjs
 ```
 
----
+如需使用官方 Wrangler CLI 手动部署，请参阅 [`cloudflare-worker/README.md`](cloudflare-worker/README.md)。
 
-## 临时邮箱开放 API 速查
+### 连接 Notion 速记数据库
 
-部署后可直接浏览器访问 **`https://<你的Worker域名>/docs`** 查看在线交互调试文档（OpenAPI 规范位于 `/api/openapi.json`）。支持以下任意一种鉴权方式：
-- `Authorization: Bearer <AUTH_TOKEN>`
-- `X-API-Key: <AUTH_TOKEN>`
-- URL 查询参数 `?token=<AUTH_TOKEN>`
-
-| 功能 | 方法与路径 | 核心参数 |
-| --- | --- | --- |
-| **1. 生成邮箱** | `POST /api/mail/address` | JSON `{ "prefix": "可选前缀", "domain": "可选域名" }` |
-| **2. 获取最新一封邮件** | `GET /api/mail/latest` | `?address=xxx@domain`（可选 `&since=毫秒时间戳`），直接返回提取好的 `code` 与 `verifyUrl` |
-| **3. 分页获取邮件** | `GET /api/mail/messages` | `?address=xxx@domain&page=1&pageSize=10` |
-| **4. 删除邮件 / 清空** | `DELETE /api/mail/messages` | `?address=xxx@domain&id=邮件ID`（不传 `id` 则清空该邮箱收件箱） |
-| **5. 删除邮箱** | `DELETE /api/mail/address` | `?address=xxx@domain`（同时清理邮箱记录与收件箱全部邮件） |
+1. 前往 [Notion Developer Connections](https://app.notion.com/developers/connections) 点击 **New connection**，类型选择 **Internal（内部集成 API Token）**，开启 `Read / Update / Insert content` 权限。
+2. 打开准备存放速记库的目标 Notion 页面，点击右上角 `··· → Connections` 关联刚创建的集成。
+3. 点击网页右侧 **NCF** 悬浮球，按引导填入 `ntn_...` Token 并选择目标页面，系统将自动创建包含完整属性列的「速记收件箱」数据库并同步备份至云端。
 
 ---
 
-## 常见问题说明
+## 📡 开放 API 参考
 
-- **从图床管理里删除图片，会真实删除 Cloudflare 中的数据吗？**
-  **会的，100% 物理删除。** 在「R2 永久图床管理」点击删除确认后，请求 `DELETE /api/r2/item?key=...` 会直接调用 Cloudflare R2 原生 `env.R2_BUCKET.delete(key)` 删除存储桶内的图片二进制文件，同时清理 Cloudflare KV `r2:meta` 中的自定义名称记录，立即释放 R2 空间且原外链立刻失效（返回 `404`）。
-- **「存 Notion」和「存入图床」有什么区别？**
-  两者完全独立分流：**存 Notion** 会把图片上传到 Notion 官方存储并在你的「记录」列表生成一条速记；**存入图床** 只把图片上传到你的 Cloudflare R2 永久图床并复制 Markdown 外链，可在「工具 → R2 永久图床管理」中独立按布局/名称/时间管理，不会混入 Notion 速记记录。
-- **脚本更新或重装后需要重新填配置吗？**
-  不需要。只要连接过一次 Cloudflare Worker，你的全套配置都会自动保存在 CF KV（`/api/settings`）中；更新脚本自动保留配置，换新浏览器也只需填入 CF Worker 地址与密钥即可一键自动恢复全部 Notion Token、推送渠道、模板与高亮。
+部署完成后，可在浏览器访问 `https://<你的Worker域名>/docs` 查看交互式接口文档（OpenAPI 3.0 规范地址：`/api/openapi.json`）。
+
+**鉴权方式**（任选其一）：
+- 请求头：`Authorization: Bearer <AUTH_TOKEN>`
+- 请求头：`X-API-Key: <AUTH_TOKEN>`
+- 查询参数：`?token=<AUTH_TOKEN>`
+
+| 模块 | 方法与路径 | 说明 |
+| :--- | :--- | :--- |
+| **健康与版本** | `GET /api/ping` | 检查 Worker 在线状态以及 KV / R2 / AI 绑定能力 |
+| | `GET /api/version` | 获取当前托管在云端的最新油猴脚本版本号与更新日志 |
+| **临时邮箱** | `POST /api/mail/address` | 生成随机或指定前缀邮箱 `{ "prefix": "dev", "domain": "example.com" }` |
+| | `GET /api/mail/latest` | 获取指定邮箱最新邮件及自动提取的 `code` / `verifyUrl`（`?address=...`） |
+| | `GET /api/mail/messages` | 分页查询收件箱邮件列表及清洗后的详情（`?address=...&page=1&pageSize=10`） |
+| | `DELETE /api/mail/messages` | 删除单封邮件（传 `&id=`）或清空指定邮箱收件箱 |
+| | `DELETE /api/mail/address` | 删除邮箱地址并同步清空其下全部邮件 |
+| **R2 永久图床** | `POST /api/r2/upload` | 上传二进制图片并返回公开访问 URL 与 Markdown |
+| | `GET /api/r2/list` | 获取 R2 图床文件列表与元数据 |
+| | `DELETE /api/r2/item` | 从 R2 存储桶与 KV 元数据中物理删除指定图片（`?key=...`） |
+| **跨端空投箱** | `POST /api/drop/upload` | 上传任意文件或文本生成短链与过期策略（支持阅后即焚） |
+| | `GET /api/drop/list` | 查询当前有效期内的空投列表 |
+| | `DELETE /api/drop/item` | 立即物理销毁指定空投文件与短链记录（`?id=...`） |
+| **AI 网关** | `POST /api/ai/v1/chat/completions` | OpenAI 兼容聊天与多模态视觉接口（支持 SSE 流式输出） |
 
 ---
 
-## 目录结构与开发构建
+## 📂 项目结构与本地构建
 
 ```text
-notion-quick-capture.user.js   # 构建产物：单文件 Tampermonkey 脚本（NCF 主程序）
-src/                           # 模块化前端源码（00-header.js ~ 14-boot.js + 06-styles.css）
-cloudflare-worker/
-  worker.js                    # 零依赖 Cloudflare Worker 服务端（AI / R2 / 邮箱 / 同步 / 推送 / 文档 / 版本托管）
-  wrangler.toml                # Wrangler 部署配置模板
-  README.md                    # Cloudflare 服务端部署与绑定说明
-tools/
-  build.mjs                    # 零依赖模块化打包与语法校验工具
-  publish-cf.mjs               # 一键将最新油猴脚本发布到 CF 云端版本管理
-demo/                          # 本地离线交互演示与全套 Mock API
-updates/                       # 历次版本独立更新日志
+.
+├── notion-quick-capture.user.js     # 构建产物：单文件 Tampermonkey 脚本
+├── src/                             # 模块化前端源码（按序号拼接为单文件 IIFE）
+│   ├── 00-header.js                 # UserScript 元数据头与权限声明
+│   ├── 01-constants-i18n.js         # 全局常量、默认配置与中英双语词典
+│   ├── 02-blocks-markdown.js        # Markdown 解析器与 23 种 Notion 区块构建器
+│   ├── 03-storage-sync.js           # 存储封装、跨标签页同步与凭据保险箱
+│   ├── 04-api-schema.js             # Notion API 客户端、Schema 自适应映射与文件上传
+│   ├── 05-state.js                  # 集中式运行时状态树
+│   ├── 06-styles.css                # Shadow DOM 完整样式表（亮/暗双主题 + 动效）
+│   ├── 07-ui-shell.js               # 面板骨架挂载、图标库与本地化树更新
+│   ├── 08-orb-selection.js          # 磁吸悬浮球、面板拖拽钉住与划词胶囊跟随定位
+│   ├── 09-records-crud.js           # 记录增删改查、批量管理与离线队列刷新
+│   ├── 10-ai.js                     # 流式 AI 问答、个人笔记 RAG 与划词译文缓存
+│   ├── 11-settings-edit-events.js   # 设置子页面导航栈、开关原位更新与全局事件委托
+│   ├── 12-cf-companion.js           # R2 图床、空投箱 SVG 二维码、临时邮箱、加密同步与热升级
+│   ├── 13-knowledge-clipper-integrations.js # 图片 OCR 翻译/解析、沉浸双语翻译、高亮与多端转发
+│   └── 14-boot.js                   # 生命周期控制器、热卸载/状态恢复与油猴菜单注册
+├── cloudflare-worker/
+│   ├── worker.js                    # 单文件零依赖 Cloudflare Worker 服务端
+│   ├── wrangler.toml                # Wrangler 部署配置模板
+│   └── README.md                    # Worker 端配置与调试说明
+├── tools/
+│   ├── build.mjs                    # 模块打包与 Node VM 语法校验脚本
+│   ├── publish-cf.mjs               # 将构建后的脚本直接发布至 Worker 版本中心
+│   └── auto-deploy-cf.mjs           # Cloudflare 全资源自动发现、绑定与部署脚本
+├── demo/                            # 离线沙盒演示环境与完整 Mock 服务端
+├── shots/                           # README 界面预览截图
+└── updates/                         # 各版本详细变更记录
 ```
 
-常用命令：
+### 本地开发常用命令
 
 ```bash
-# 1. 修改 src/ 后重新打包单文件油猴脚本并执行语法检查
+# 1. 修改 src/ 源码后重新构建 notion-quick-capture.user.js 并执行语法检查
 node tools/build.mjs
 
-# 2. 将最新打包的脚本一键发布到你的 Cloudflare Worker（触发客户端「发现新版本」）
-CF_WORKER_URL="https://你的Worker域名" CF_AUTH_TOKEN="你的密钥" node tools/publish-cf.mjs "本次更新说明"
+# 2. 将构建产物一键发布至个人 Cloudflare Worker 在线更新中心
+CF_WORKER_URL="https://ncf.example.com" \
+CF_AUTH_TOKEN="<YOUR_AUTH_TOKEN>" \
+node tools/publish-cf.mjs "发布说明"
 ```
 
 ---
 
-## 快捷键
+## ⌨️ 快捷键与菜单命令
 
-| 操作 | 默认快捷键（支持在设置中自定义） |
-| --- | --- |
-| 打开 / 关闭 NCF 面板 | `⌥ ⇧ N` (`Alt + Shift + N`) |
-| 快速保存速记 / 提交编辑 | `⌘ / Ctrl + ↵` |
-| AI 问答发送 / 换行 | `↵` / `Shift + ↵` |
-| 网页图片快捷抓取 | `Alt + 左键点击图片`（或悬停大图右上角胶囊） |
-| 关闭当前最上层浮窗 | `Esc` |
+### 键盘快捷键
+
+| 功能操作 | 默认快捷键（可在「设置 → 快捷键」中自定义） |
+| :--- | :--- |
+| 打开 / 收起 NCF 主面板 | `⌥ ⇧ N`（Windows / Linux：`Alt + Shift + N`） |
+| 保存速记 / 提交编辑 | `⌘ + Enter` / `Ctrl + Enter` |
+| AI 对话发送 / 换行 | `Enter` / `Shift + Enter` |
+| 快速抓取网页图片入 Notion | `Alt + 鼠标左键点击图片` |
+| 关闭当前浮窗或返回上级 | `Esc` |
+
+### Tampermonkey 扩展菜单快捷项
+点击浏览器工具栏 Tampermonkey 图标可直接触发：
+- `打开 / 关闭速记`
+- `✨ AI 总结当前网页`
+- `🌐 开启 / 关闭整页双语对照翻译`
+- `📦 跨端文件空投箱（R2 扫码快传）`
+- `保存选中文字到 Notion` / `翻译选中文字` / `询问 AI`
+- `记录当前阅读进度书签` / `打开 CF 临时邮箱` / `版本管理 / 检查在线更新`
 
 ---
 
-## License
+## ❓ 常见问题 (FAQ)
 
-[MIT](LICENSE)
+<details>
+<summary><strong>1. 在「R2 图床管理」或「跨端空投箱」中点击删除，云端文件会被彻底删除吗？</strong></summary>
+<p><strong>会的，执行的是真实物理删除。</strong> 删除操作会直接调用 Cloudflare R2 原生 <code>env.R2_BUCKET.delete(key)</code> 接口删除存储桶中的二进制对象，并同步清除 KV 索引与元数据，立即释放 R2 存储配额，原外链随即返回 <code>404</code>。空投箱中到期的文件同样由 Cron 定时任务在后台执行物理清理。</p>
+</details>
+
+<details>
+<summary><strong>2. 打开了多个浏览器标签页时点击升级脚本，需要逐个手动刷新网页吗？</strong></summary>
+<p><strong>不需要。</strong> 自 <code>v1.3.2+</code> 起内置了跨标签页零刷新热升级机制：在任意页面点击「⚡ 一键升级并同步全部页面」，其余已打开页面会自动通过存储广播在后台卸载旧实例并挂载新版代码，面板开关状态与阅读位置均完整保留；遇到极少数严格 CSP 限制内联执行的站点，也会先检测页面是否存在未保存的输入内容再安全同步。</p>
+</details>
+
+<details>
+<summary><strong>3. 这个脚本常驻浏览器，对网页滚动与内存性能有影响吗？</strong></summary>
+<p>经过专项性能优化：界面完全隔离在 Shadow DOM 中；<code>scroll</code> 监听采用 <code>{ passive: true }</code> 与 <code>O(1)</code> 隐藏态短路返回；在没有保存永久高亮的普通网页上 <strong>0 个宿主 <code>MutationObserver</code> 运行</strong>；版本检查与云同步具备跨标签页冷却缓存，临时邮箱轮询仅在当前聚焦窗口激活自适应频率。</p>
+</details>
+
+<details>
+<summary><strong>4. 重装浏览器或更换新电脑后如何快速恢复全部配置？</strong></summary>
+<p>只要此前连接过你的 Cloudflare Worker，全套配置（Notion 数据库、推送渠道、模板、快捷键、永久高亮等）均已自动备份在你的 Cloudflare KV 中。在新设备安装脚本后，只需粘贴 <code>ncf://connect?...</code> 连接串（或填入 Worker 地址与 <code>AUTH_TOKEN</code>），所有设置即刻自动拉取恢复。</p>
+</details>
+
+---
+
+## 📄 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。

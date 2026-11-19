@@ -1579,6 +1579,28 @@
     return `<div class="select-translation-text">${escapeHTML(st.text)}</div>`;
   }
 
+  const selectionTranslationCache = new Map();
+
+  function getCachedSelectionTranslation(target, source) {
+    const key = `${target || 'auto'}::${source}`;
+    if (!selectionTranslationCache.has(key)) return '';
+    const val = selectionTranslationCache.get(key);
+    selectionTranslationCache.delete(key);
+    selectionTranslationCache.set(key, val);
+    return val;
+  }
+
+  function setCachedSelectionTranslation(target, source, text) {
+    if (!source || !text) return;
+    const key = `${target || 'auto'}::${source}`;
+    if (selectionTranslationCache.has(key)) selectionTranslationCache.delete(key);
+    selectionTranslationCache.set(key, text);
+    if (selectionTranslationCache.size > 50) {
+      const oldest = selectionTranslationCache.keys().next().value;
+      selectionTranslationCache.delete(oldest);
+    }
+  }
+
   function renderSelectionTranslation() {
     const st = state.selectionTranslate;
     if (!ui.selectPill || !ui.selectTranslation) return;
@@ -1602,7 +1624,7 @@
       return;
     }
     ui.selectTranslation.innerHTML = `
-      <div class="select-translation-head">
+      <div class="select-translation-head" title="${L('按住此栏可拖动位置；滚动页面译文不会消失', 'Drag to reposition; stays open while scrolling')}">
         <span class="select-translation-kicker">${icon('translate', 11)}<span>译文</span></span>
         ${st.lang ? `<span class="select-translation-target" title="目标语言">${escapeHTML(st.lang)}</span>` : ''}
         <span class="select-translation-spacer"></span>
@@ -1611,33 +1633,45 @@
           <button class="select-translation-btn" data-action="inline-translate-panel" type="button" title="在完整面板中翻译">${icon('arrowUpRight', 11)}<span>面板</span></button>
           <button class="select-translation-btn" data-action="inline-translate-copy" type="button" title="复制译文">${icon('copy', 11)}<span>复制</span></button>
         ` : ''}
+        <button class="select-translation-close select-translation-pin${st.pinned ? ' active' : ''}" data-action="inline-translate-pin" type="button" title="${st.pinned ? L('取消固定（当前点击页面空白处不会关闭）', 'Unpin translation card') : L('固定译文框（点击页面空白处不关闭）', 'Pin translation card on page')}" aria-pressed="${Boolean(st.pinned)}">${icon('pin', 11)}</button>
         <button class="select-translation-close" data-action="inline-translate-close" type="button" title="关闭翻译" aria-label="关闭翻译">${icon('close', 11)}</button>
       </div>
       <div class="select-translation-body" aria-live="polite" aria-atomic="true">${selectionTranslationBodyHTML(st)}</div>
     `;
-    if (ui.selectPill.classList.contains('open') && state.selection?.rect) {
-      positionSelectionPill(state.selection.rect);
+    if (ui.selectPill.classList.contains('open') && (state.selection?.rect || st.draggedPos)) {
+      positionSelectionPill(state.selection?.rect || null);
     }
   }
 
-  function startSelectionTranslation() {
+  function startSelectionTranslation(options = {}) {
     const selection = state.selection;
-    const source = String(selection?.text || '').trim();
+    const source = String(selection?.text || state.selectionTranslate.source || '').trim();
     if (!source) return;
     const st = state.selectionTranslate;
     if (st.busy) return;
 
     const preferred = String(aiConfigOf('translate').target || 'auto');
     const target = preferred === 'auto' || AI_LANGUAGE_NAMES[preferred] ? preferred : 'auto';
+    const langLabel = translationTarget(source, target).label;
+    const cached = !options.forceRefresh ? getCachedSelectionTranslation(target, source) : '';
+
     st.active = true;
-    st.busy = true;
-    st.text = '';
     st.error = '';
     st.missingConfig = false;
     st.source = source;
     st.target = target;
-    st.lang = translationTarget(source, target).label;
+    st.lang = langLabel;
     const seq = ++st.seq;
+
+    if (cached) {
+      st.busy = false;
+      st.text = cached;
+      renderSelectionTranslation();
+      return;
+    }
+
+    st.busy = true;
+    st.text = '';
 
     if (!aiConfigReady('translate')) {
       st.busy = false;
@@ -1653,6 +1687,12 @@
       { role: 'user', content: source }
     ], { maxTokens: 1600, target: st.target })
       .then((result) => {
+        setCachedSelectionTranslation(target, source, result);
+        if (!state.ai.translation.busy) {
+          state.ai.source = source;
+          state.ai.target = target;
+          state.ai.translation = { text: result, busy: false, error: '' };
+        }
         if (seq !== st.seq || !st.active) return;
         st.text = result;
       })
@@ -1673,9 +1713,12 @@
     st.seq += 1;
     st.active = false;
     st.busy = false;
+    st.pinned = false;
+    st.draggedPos = null;
     st.text = '';
     st.error = '';
     st.missingConfig = false;
+    ui.selectPill?.classList.remove('detached');
     renderSelectionTranslation();
     if (ui.selectTranslateBtn) ui.selectTranslateBtn.focus({ preventScroll: true });
   }

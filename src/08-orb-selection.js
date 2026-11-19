@@ -662,7 +662,12 @@
     window.setTimeout(() => {
       const selection = readingSelection();
       if (!selection) {
-        hideSelectionPill();
+        if (!state.selectionTranslate.active) {
+          hideSelectionPill();
+        }
+        return;
+      }
+      if (state.selectionTranslate.active && state.selectionTranslate.pinned && selection.text === state.selectionTranslate.source) {
         return;
       }
       if (state.mini.open) {
@@ -680,11 +685,26 @@
     }, 10);
   }
 
+  let selectScrollRaf = 0;
+
   function positionSelectionPill(rect) {
-    if (!ui.selectPill || !rect) return;
+    if (!ui.selectPill) return;
     const pill = ui.selectPill;
     const width = pill.offsetWidth || 236;
     const height = pill.offsetHeight || 39;
+
+    if (state.selectionTranslate.active && state.selectionTranslate.draggedPos) {
+      const dLeft = clamp(state.selectionTranslate.draggedPos.left, 9, Math.max(9, window.innerWidth - width - 9));
+      const dTop = clamp(state.selectionTranslate.draggedPos.top, 8, Math.max(8, window.innerHeight - Math.min(height, 150) - 8));
+      pill.classList.remove('above');
+      pill.classList.add('detached');
+      pill.style.left = `${Math.round(dLeft)}px`;
+      pill.style.top = `${Math.round(dTop)}px`;
+      delete pill.dataset.placement;
+      return;
+    }
+
+    if (!rect) return;
     const left = clamp(
       rect.left + rect.width / 2 - width / 2,
       9,
@@ -697,15 +717,57 @@
       below = true;
     }
     const maxTop = window.innerHeight - height - 8;
+    const offscreen = state.selectionTranslate.active && (rect.bottom < 8 || rect.top > window.innerHeight - 8);
     top = maxTop >= 8 ? clamp(top, 8, maxTop) : 8;
-    pill.classList.toggle('above', below);
+    pill.classList.toggle('above', below && !offscreen);
+    pill.classList.toggle('detached', Boolean(offscreen));
     pill.style.left = `${Math.round(left)}px`;
     pill.style.top = `${Math.round(top)}px`;
     pill.style.transformOrigin = below ? '50% 0' : '50% 100%';
     const arrow = clamp(rect.left + rect.width / 2 - left, 15, Math.max(15, width - 15));
     pill.style.setProperty('--pill-arrow-x', `${Math.round(arrow)}px`);
-    if (below) pill.dataset.placement = 'below';
+    if (below && !offscreen) pill.dataset.placement = 'below';
     else delete pill.dataset.placement;
+  }
+
+  function syncSelectionPillOnScroll() {
+    selectScrollRaf = 0;
+    if (!ui.selectPill?.classList.contains('open') || !state.selectionTranslate.active) return;
+    if (state.selectionTranslate.draggedPos) {
+      positionSelectionPill(null);
+      return;
+    }
+    const range = state.selection?.range;
+    if (range && range.startContainer?.isConnected !== false) {
+      try {
+        const rects = Array.from(range.getClientRects?.() || []).filter((r) => r.width > 0 && r.height > 0);
+        if (!rects.length && typeof range.getBoundingClientRect === 'function') {
+          const single = range.getBoundingClientRect();
+          if (single && single.width > 0 && single.height > 0) rects.push(single);
+        }
+        if (rects.length) {
+          const first = rects[0];
+          const last = rects[rects.length - 1];
+          state.selection.rect = {
+            left: last.left,
+            right: last.right,
+            top: first.top,
+            bottom: last.bottom,
+            width: last.width,
+            height: first.height
+          };
+          positionSelectionPill(state.selection.rect);
+          return;
+        }
+      } catch (_) {}
+    }
+    // Virtualized timeline unmounted the node off-screen -> keep translation card stably parked on screen!
+    ui.selectPill.classList.add('detached');
+  }
+
+  function scheduleSelectionPillScrollFollow() {
+    if (selectScrollRaf) return;
+    selectScrollRaf = requestAnimationFrame(syncSelectionPillOnScroll);
   }
 
   function showSelectionPill(rect) {
@@ -725,6 +787,8 @@
     st.seq += 1;
     st.active = false;
     st.busy = false;
+    st.pinned = false;
+    st.draggedPos = null;
     st.text = '';
     st.error = '';
     st.missingConfig = false;
@@ -733,7 +797,7 @@
     st.lang = '';
     if (!ui.selectPill) return;
     ui.selectPill.setAttribute('aria-label', L('选中文字操作', 'Selection actions'));
-    ui.selectPill.classList.remove('has-translation', 'translating');
+    ui.selectPill.classList.remove('has-translation', 'translating', 'detached');
     if (ui.selectTranslation) {
       ui.selectTranslation.hidden = true;
       ui.selectTranslation.innerHTML = '';

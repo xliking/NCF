@@ -1579,8 +1579,12 @@
       case 'inline-translate-close':
         closeSelectionTranslation();
         break;
+      case 'inline-translate-pin':
+        state.selectionTranslate.pinned = !state.selectionTranslate.pinned;
+        renderSelectionTranslation();
+        break;
       case 'inline-translate-retry':
-        startSelectionTranslation();
+        startSelectionTranslation({ forceRefresh: true });
         break;
       case 'inline-translate-copy':
         copyAIOutput(state.selectionTranslate.text, '译文已复制');
@@ -3063,6 +3067,39 @@
     ui.panel.addEventListener('pointerup', onPanelHeadPointerEnd);
     ui.panel.addEventListener('pointercancel', onPanelHeadPointerEnd);
 
+    if (ui.selectPill) {
+      let pillDrag = null;
+      ui.selectPill.addEventListener('pointerdown', (event) => {
+        if ((event.button !== undefined && event.button !== 0) || !state.selectionTranslate.active) return;
+        const t = event.target instanceof Element ? event.target : null;
+        if (!t || !t.closest('.select-translation-head') || t.closest('button')) return;
+        const box = ui.selectPill.getBoundingClientRect();
+        pillDrag = {
+          pointerId: event.pointerId,
+          startX: event.clientX,
+          startY: event.clientY,
+          origLeft: parseFloat(ui.selectPill.style.left) || box.left || 40,
+          origTop: parseFloat(ui.selectPill.style.top) || box.top || 80
+        };
+        try { ui.selectPill.setPointerCapture?.(event.pointerId); } catch (_) {}
+      });
+      ui.selectPill.addEventListener('pointermove', (event) => {
+        if (!pillDrag || event.pointerId !== pillDrag.pointerId) return;
+        state.selectionTranslate.draggedPos = {
+          left: pillDrag.origLeft + (event.clientX - pillDrag.startX),
+          top: pillDrag.origTop + (event.clientY - pillDrag.startY)
+        };
+        positionSelectionPill(null);
+      });
+      const endPillDrag = (event) => {
+        if (!pillDrag || (event?.pointerId != null && event.pointerId !== pillDrag.pointerId)) return;
+        try { ui.selectPill.releasePointerCapture?.(pillDrag.pointerId); } catch (_) {}
+        pillDrag = null;
+      };
+      ui.selectPill.addEventListener('pointerup', endPillDrag);
+      ui.selectPill.addEventListener('pointercancel', endPillDrag);
+    }
+
     ui.root.addEventListener('input', onInput);
     ui.root.addEventListener('change', onChange);
     ui.root.addEventListener('keydown', onRootKeyDown);
@@ -3669,10 +3706,13 @@
     if (state.mini.open) closeMini();
 
     // Only dismiss & clear selection if our selection pill was actually open;
-    // never interfere with host page editors or quote-reply buttons otherwise.
+    // keep active translation open when loading (`busy`) or pinned (`pinned`).
     if (ui.selectPill?.classList.contains('open')) {
-      hideSelectionPill();
-      clearPageSelection();
+      const keepActiveTranslation = state.selectionTranslate.active && (state.selectionTranslate.pinned || state.selectionTranslate.busy);
+      if (!keepActiveTranslation) {
+        hideSelectionPill();
+        clearPageSelection();
+      }
     }
 
     if (!state.panelOpen && !state.orb.dragging && state.orb.side) {
@@ -3705,6 +3745,7 @@
   function onDocumentSelectionChange() {
     if (state.selectionPointerActive || Date.now() < state.selectionGuardUntil) return;
     if (!ui.selectPill?.classList.contains('open')) return;
+    if (state.selectionTranslate.active) return;
     const selection = window.getSelection();
     if (!selection || selection.isCollapsed || !selection.toString().trim()) {
       hideSelectionPill();
@@ -3717,7 +3758,11 @@
     if (state.panelOpen) positionPanel();
     if (state.mini.open) positionMini();
     if (state.imgTranslate?.active && typeof positionImgTransPopover === 'function') positionImgTransPopover();
-    hideSelectionPill();
+    if (state.selectionTranslate.active && ui.selectPill?.classList.contains('open')) {
+      positionSelectionPill(state.selection?.rect || null);
+    } else {
+      hideSelectionPill();
+    }
   }
 
   function onWindowScroll(event) {
@@ -3726,6 +3771,12 @@
     if (!pillOpen && !imgPillVisible) return;
     const path = event.composedPath?.() || [];
     if (path.includes(ui.host)) return;
-    if (pillOpen) hideSelectionUi();
+    if (pillOpen) {
+      if (state.selectionTranslate.active) {
+        scheduleSelectionPillScrollFollow();
+      } else {
+        hideSelectionUi();
+      }
+    }
     if (imgPillVisible) hideImgGrabPill();
   }

@@ -523,6 +523,10 @@
       top: -4px;
     }
 
+    .select-pill.detached::after {
+      display: none;
+    }
+
     .select-pill.open {
       opacity: 1;
       pointer-events: auto;
@@ -602,6 +606,17 @@
       align-items: center;
       gap: 5px;
       padding: 5px 4px 4px;
+      cursor: grab;
+      user-select: none;
+    }
+
+    .select-translation-head:active {
+      cursor: grabbing;
+    }
+
+    .select-translation-pin.active {
+      color: #ff9f84;
+      background: rgba(221, 104, 72, 0.22);
     }
 
     .select-translation-kicker {

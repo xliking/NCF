@@ -4,7 +4,7 @@
 // @namespace    https://github.com/xliking/Notion_Quick_Capture
 // @homepage     https://github.com/xliking/Notion_Quick_Capture
 // @supportURL   https://github.com/xliking/Notion_Quick_Capture/issues
-// @version      1.3.5
+// @version      1.3.6
 // @updateURL    https://nqc.mcxlike.com/notion-quick-capture.user.js
 // @downloadURL  https://nqc.mcxlike.com/notion-quick-capture.user.js
 // @description  NCF（Notion × Cloudflare）一体化网页知识与云端效率工作台：网页划词存入 Notion、临时/永久原位高亮、断点续读书签、零配置 Cloudflare 免费 AI 流式问答与翻译、R2 永久图床管理、CF 临时邮箱接码（含 HTML 转译与开放 API）、全部设置自动云端持久化、Cron 多渠道定时推送与每日日报、阅后即焚短链、Linux.do 整帖归档及 Obsidian/飞书/企微/TG/Anki 联动。
@@ -56,7 +56,7 @@
   const APP = Object.freeze({
     name: 'NCF',
     shortName: 'NCF',
-    version: '1.3.5',
+    version: '1.3.6',
     defaultUpdateOrigin: 'https://nqc.mcxlike.com',
     notionVersion: '2022-06-28',
     apiBase: 'https://api.notion.com/v1',
@@ -3245,6 +3245,8 @@
     selectionTranslate: {
       active: false,
       busy: false,
+      pinned: false,
+      draggedPos: null,
       text: '',
       error: '',
       missingConfig: false,
@@ -3836,6 +3838,10 @@
       top: -4px;
     }
 
+    .select-pill.detached::after {
+      display: none;
+    }
+
     .select-pill.open {
       opacity: 1;
       pointer-events: auto;
@@ -3915,6 +3921,17 @@
       align-items: center;
       gap: 5px;
       padding: 5px 4px 4px;
+      cursor: grab;
+      user-select: none;
+    }
+
+    .select-translation-head:active {
+      cursor: grabbing;
+    }
+
+    .select-translation-pin.active {
+      color: #ff9f84;
+      background: rgba(221, 104, 72, 0.22);
     }
 
     .select-translation-kicker {
@@ -12912,7 +12929,12 @@
     window.setTimeout(() => {
       const selection = readingSelection();
       if (!selection) {
-        hideSelectionPill();
+        if (!state.selectionTranslate.active) {
+          hideSelectionPill();
+        }
+        return;
+      }
+      if (state.selectionTranslate.active && state.selectionTranslate.pinned && selection.text === state.selectionTranslate.source) {
         return;
       }
       if (state.mini.open) {
@@ -12930,11 +12952,26 @@
     }, 10);
   }
 
+  let selectScrollRaf = 0;
+
   function positionSelectionPill(rect) {
-    if (!ui.selectPill || !rect) return;
+    if (!ui.selectPill) return;
     const pill = ui.selectPill;
     const width = pill.offsetWidth || 236;
     const height = pill.offsetHeight || 39;
+
+    if (state.selectionTranslate.active && state.selectionTranslate.draggedPos) {
+      const dLeft = clamp(state.selectionTranslate.draggedPos.left, 9, Math.max(9, window.innerWidth - width - 9));
+      const dTop = clamp(state.selectionTranslate.draggedPos.top, 8, Math.max(8, window.innerHeight - Math.min(height, 150) - 8));
+      pill.classList.remove('above');
+      pill.classList.add('detached');
+      pill.style.left = `${Math.round(dLeft)}px`;
+      pill.style.top = `${Math.round(dTop)}px`;
+      delete pill.dataset.placement;
+      return;
+    }
+
+    if (!rect) return;
     const left = clamp(
       rect.left + rect.width / 2 - width / 2,
       9,
@@ -12947,15 +12984,57 @@
       below = true;
     }
     const maxTop = window.innerHeight - height - 8;
+    const offscreen = state.selectionTranslate.active && (rect.bottom < 8 || rect.top > window.innerHeight - 8);
     top = maxTop >= 8 ? clamp(top, 8, maxTop) : 8;
-    pill.classList.toggle('above', below);
+    pill.classList.toggle('above', below && !offscreen);
+    pill.classList.toggle('detached', Boolean(offscreen));
     pill.style.left = `${Math.round(left)}px`;
     pill.style.top = `${Math.round(top)}px`;
     pill.style.transformOrigin = below ? '50% 0' : '50% 100%';
     const arrow = clamp(rect.left + rect.width / 2 - left, 15, Math.max(15, width - 15));
     pill.style.setProperty('--pill-arrow-x', `${Math.round(arrow)}px`);
-    if (below) pill.dataset.placement = 'below';
+    if (below && !offscreen) pill.dataset.placement = 'below';
     else delete pill.dataset.placement;
+  }
+
+  function syncSelectionPillOnScroll() {
+    selectScrollRaf = 0;
+    if (!ui.selectPill?.classList.contains('open') || !state.selectionTranslate.active) return;
+    if (state.selectionTranslate.draggedPos) {
+      positionSelectionPill(null);
+      return;
+    }
+    const range = state.selection?.range;
+    if (range && range.startContainer?.isConnected !== false) {
+      try {
+        const rects = Array.from(range.getClientRects?.() || []).filter((r) => r.width > 0 && r.height > 0);
+        if (!rects.length && typeof range.getBoundingClientRect === 'function') {
+          const single = range.getBoundingClientRect();
+          if (single && single.width > 0 && single.height > 0) rects.push(single);
+        }
+        if (rects.length) {
+          const first = rects[0];
+          const last = rects[rects.length - 1];
+          state.selection.rect = {
+            left: last.left,
+            right: last.right,
+            top: first.top,
+            bottom: last.bottom,
+            width: last.width,
+            height: first.height
+          };
+          positionSelectionPill(state.selection.rect);
+          return;
+        }
+      } catch (_) {}
+    }
+    // Virtualized timeline unmounted the node off-screen -> keep translation card stably parked on screen!
+    ui.selectPill.classList.add('detached');
+  }
+
+  function scheduleSelectionPillScrollFollow() {
+    if (selectScrollRaf) return;
+    selectScrollRaf = requestAnimationFrame(syncSelectionPillOnScroll);
   }
 
   function showSelectionPill(rect) {
@@ -12975,6 +13054,8 @@
     st.seq += 1;
     st.active = false;
     st.busy = false;
+    st.pinned = false;
+    st.draggedPos = null;
     st.text = '';
     st.error = '';
     st.missingConfig = false;
@@ -12983,7 +13064,7 @@
     st.lang = '';
     if (!ui.selectPill) return;
     ui.selectPill.setAttribute('aria-label', L('选中文字操作', 'Selection actions'));
-    ui.selectPill.classList.remove('has-translation', 'translating');
+    ui.selectPill.classList.remove('has-translation', 'translating', 'detached');
     if (ui.selectTranslation) {
       ui.selectTranslation.hidden = true;
       ui.selectTranslation.innerHTML = '';
@@ -15899,6 +15980,28 @@
     return `<div class="select-translation-text">${escapeHTML(st.text)}</div>`;
   }
 
+  const selectionTranslationCache = new Map();
+
+  function getCachedSelectionTranslation(target, source) {
+    const key = `${target || 'auto'}::${source}`;
+    if (!selectionTranslationCache.has(key)) return '';
+    const val = selectionTranslationCache.get(key);
+    selectionTranslationCache.delete(key);
+    selectionTranslationCache.set(key, val);
+    return val;
+  }
+
+  function setCachedSelectionTranslation(target, source, text) {
+    if (!source || !text) return;
+    const key = `${target || 'auto'}::${source}`;
+    if (selectionTranslationCache.has(key)) selectionTranslationCache.delete(key);
+    selectionTranslationCache.set(key, text);
+    if (selectionTranslationCache.size > 50) {
+      const oldest = selectionTranslationCache.keys().next().value;
+      selectionTranslationCache.delete(oldest);
+    }
+  }
+
   function renderSelectionTranslation() {
     const st = state.selectionTranslate;
     if (!ui.selectPill || !ui.selectTranslation) return;
@@ -15922,7 +16025,7 @@
       return;
     }
     ui.selectTranslation.innerHTML = `
-      <div class="select-translation-head">
+      <div class="select-translation-head" title="${L('按住此栏可拖动位置；滚动页面译文不会消失', 'Drag to reposition; stays open while scrolling')}">
         <span class="select-translation-kicker">${icon('translate', 11)}<span>译文</span></span>
         ${st.lang ? `<span class="select-translation-target" title="目标语言">${escapeHTML(st.lang)}</span>` : ''}
         <span class="select-translation-spacer"></span>
@@ -15931,33 +16034,45 @@
           <button class="select-translation-btn" data-action="inline-translate-panel" type="button" title="在完整面板中翻译">${icon('arrowUpRight', 11)}<span>面板</span></button>
           <button class="select-translation-btn" data-action="inline-translate-copy" type="button" title="复制译文">${icon('copy', 11)}<span>复制</span></button>
         ` : ''}
+        <button class="select-translation-close select-translation-pin${st.pinned ? ' active' : ''}" data-action="inline-translate-pin" type="button" title="${st.pinned ? L('取消固定（当前点击页面空白处不会关闭）', 'Unpin translation card') : L('固定译文框（点击页面空白处不关闭）', 'Pin translation card on page')}" aria-pressed="${Boolean(st.pinned)}">${icon('pin', 11)}</button>
         <button class="select-translation-close" data-action="inline-translate-close" type="button" title="关闭翻译" aria-label="关闭翻译">${icon('close', 11)}</button>
       </div>
       <div class="select-translation-body" aria-live="polite" aria-atomic="true">${selectionTranslationBodyHTML(st)}</div>
     `;
-    if (ui.selectPill.classList.contains('open') && state.selection?.rect) {
-      positionSelectionPill(state.selection.rect);
+    if (ui.selectPill.classList.contains('open') && (state.selection?.rect || st.draggedPos)) {
+      positionSelectionPill(state.selection?.rect || null);
     }
   }
 
-  function startSelectionTranslation() {
+  function startSelectionTranslation(options = {}) {
     const selection = state.selection;
-    const source = String(selection?.text || '').trim();
+    const source = String(selection?.text || state.selectionTranslate.source || '').trim();
     if (!source) return;
     const st = state.selectionTranslate;
     if (st.busy) return;
 
     const preferred = String(aiConfigOf('translate').target || 'auto');
     const target = preferred === 'auto' || AI_LANGUAGE_NAMES[preferred] ? preferred : 'auto';
+    const langLabel = translationTarget(source, target).label;
+    const cached = !options.forceRefresh ? getCachedSelectionTranslation(target, source) : '';
+
     st.active = true;
-    st.busy = true;
-    st.text = '';
     st.error = '';
     st.missingConfig = false;
     st.source = source;
     st.target = target;
-    st.lang = translationTarget(source, target).label;
+    st.lang = langLabel;
     const seq = ++st.seq;
+
+    if (cached) {
+      st.busy = false;
+      st.text = cached;
+      renderSelectionTranslation();
+      return;
+    }
+
+    st.busy = true;
+    st.text = '';
 
     if (!aiConfigReady('translate')) {
       st.busy = false;
@@ -15973,6 +16088,12 @@
       { role: 'user', content: source }
     ], { maxTokens: 1600, target: st.target })
       .then((result) => {
+        setCachedSelectionTranslation(target, source, result);
+        if (!state.ai.translation.busy) {
+          state.ai.source = source;
+          state.ai.target = target;
+          state.ai.translation = { text: result, busy: false, error: '' };
+        }
         if (seq !== st.seq || !st.active) return;
         st.text = result;
       })
@@ -15993,9 +16114,12 @@
     st.seq += 1;
     st.active = false;
     st.busy = false;
+    st.pinned = false;
+    st.draggedPos = null;
     st.text = '';
     st.error = '';
     st.missingConfig = false;
+    ui.selectPill?.classList.remove('detached');
     renderSelectionTranslation();
     if (ui.selectTranslateBtn) ui.selectTranslateBtn.focus({ preventScroll: true });
   }
@@ -18070,8 +18194,12 @@
       case 'inline-translate-close':
         closeSelectionTranslation();
         break;
+      case 'inline-translate-pin':
+        state.selectionTranslate.pinned = !state.selectionTranslate.pinned;
+        renderSelectionTranslation();
+        break;
       case 'inline-translate-retry':
-        startSelectionTranslation();
+        startSelectionTranslation({ forceRefresh: true });
         break;
       case 'inline-translate-copy':
         copyAIOutput(state.selectionTranslate.text, '译文已复制');
@@ -19554,6 +19682,39 @@
     ui.panel.addEventListener('pointerup', onPanelHeadPointerEnd);
     ui.panel.addEventListener('pointercancel', onPanelHeadPointerEnd);
 
+    if (ui.selectPill) {
+      let pillDrag = null;
+      ui.selectPill.addEventListener('pointerdown', (event) => {
+        if ((event.button !== undefined && event.button !== 0) || !state.selectionTranslate.active) return;
+        const t = event.target instanceof Element ? event.target : null;
+        if (!t || !t.closest('.select-translation-head') || t.closest('button')) return;
+        const box = ui.selectPill.getBoundingClientRect();
+        pillDrag = {
+          pointerId: event.pointerId,
+          startX: event.clientX,
+          startY: event.clientY,
+          origLeft: parseFloat(ui.selectPill.style.left) || box.left || 40,
+          origTop: parseFloat(ui.selectPill.style.top) || box.top || 80
+        };
+        try { ui.selectPill.setPointerCapture?.(event.pointerId); } catch (_) {}
+      });
+      ui.selectPill.addEventListener('pointermove', (event) => {
+        if (!pillDrag || event.pointerId !== pillDrag.pointerId) return;
+        state.selectionTranslate.draggedPos = {
+          left: pillDrag.origLeft + (event.clientX - pillDrag.startX),
+          top: pillDrag.origTop + (event.clientY - pillDrag.startY)
+        };
+        positionSelectionPill(null);
+      });
+      const endPillDrag = (event) => {
+        if (!pillDrag || (event?.pointerId != null && event.pointerId !== pillDrag.pointerId)) return;
+        try { ui.selectPill.releasePointerCapture?.(pillDrag.pointerId); } catch (_) {}
+        pillDrag = null;
+      };
+      ui.selectPill.addEventListener('pointerup', endPillDrag);
+      ui.selectPill.addEventListener('pointercancel', endPillDrag);
+    }
+
     ui.root.addEventListener('input', onInput);
     ui.root.addEventListener('change', onChange);
     ui.root.addEventListener('keydown', onRootKeyDown);
@@ -20160,10 +20321,13 @@
     if (state.mini.open) closeMini();
 
     // Only dismiss & clear selection if our selection pill was actually open;
-    // never interfere with host page editors or quote-reply buttons otherwise.
+    // keep active translation open when loading (`busy`) or pinned (`pinned`).
     if (ui.selectPill?.classList.contains('open')) {
-      hideSelectionPill();
-      clearPageSelection();
+      const keepActiveTranslation = state.selectionTranslate.active && (state.selectionTranslate.pinned || state.selectionTranslate.busy);
+      if (!keepActiveTranslation) {
+        hideSelectionPill();
+        clearPageSelection();
+      }
     }
 
     if (!state.panelOpen && !state.orb.dragging && state.orb.side) {
@@ -20196,6 +20360,7 @@
   function onDocumentSelectionChange() {
     if (state.selectionPointerActive || Date.now() < state.selectionGuardUntil) return;
     if (!ui.selectPill?.classList.contains('open')) return;
+    if (state.selectionTranslate.active) return;
     const selection = window.getSelection();
     if (!selection || selection.isCollapsed || !selection.toString().trim()) {
       hideSelectionPill();
@@ -20208,7 +20373,11 @@
     if (state.panelOpen) positionPanel();
     if (state.mini.open) positionMini();
     if (state.imgTranslate?.active && typeof positionImgTransPopover === 'function') positionImgTransPopover();
-    hideSelectionPill();
+    if (state.selectionTranslate.active && ui.selectPill?.classList.contains('open')) {
+      positionSelectionPill(state.selection?.rect || null);
+    } else {
+      hideSelectionPill();
+    }
   }
 
   function onWindowScroll(event) {
@@ -20217,7 +20386,13 @@
     if (!pillOpen && !imgPillVisible) return;
     const path = event.composedPath?.() || [];
     if (path.includes(ui.host)) return;
-    if (pillOpen) hideSelectionUi();
+    if (pillOpen) {
+      if (state.selectionTranslate.active) {
+        scheduleSelectionPillScrollFollow();
+      } else {
+        hideSelectionUi();
+      }
+    }
     if (imgPillVisible) hideImgGrabPill();
   }
 

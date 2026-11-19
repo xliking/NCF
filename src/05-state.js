@@ -177,6 +177,8 @@
     selectionTranslate: {
       active: false,
       busy: false,
+      pinned: false,
+      draggedPos: null,
       text: '',
       error: '',
       missingConfig: false,
