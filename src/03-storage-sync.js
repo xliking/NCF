@@ -222,6 +222,7 @@
   }
 
   let suppressStorageSync = false;
+  let lastSelfSavedConfigRaw = '';
 
   function saveConfig(patch, options = {}) {
     // Merge against latest stored config first so concurrent edits in other
@@ -235,6 +236,7 @@
       stampedPatch.configUpdatedAt = Date.now();
     }
     state.config = normalizeConfigObject(Object.assign({}, base, state.config, stampedPatch));
+    lastSelfSavedConfigRaw = JSON.stringify(state.config);
     suppressStorageSync = true;
     try {
       storage.set(APP.storageKey, state.config);
@@ -368,6 +370,10 @@
     if (!parsed) return;
 
     if (key === APP.storageKey) {
+      const incomingRaw = typeof rawNewValue === 'string' ? rawNewValue : JSON.stringify(parsed);
+      if (lastSelfSavedConfigRaw && incomingRaw === lastSelfSavedConfigRaw) {
+        return;
+      }
       const prevDb = state.config.databaseId;
       const prevToken = state.config.token;
       const prevLang = state.config.language;
@@ -418,24 +424,60 @@
       state.pageStore = parsed;
       if (typeof restorePageHighlights === 'function') restorePageHighlights();
       if (typeof refreshPageContextBanners === 'function') refreshPageContextBanners();
+      return;
+    }
+
+    if (key === APP.hotBundleKey && parsed && typeof parsed === 'object') {
+      if (typeof handleRemoteHotBundleEvent === 'function') handleRemoteHotBundleEvent(parsed);
+      return;
+    }
+
+    if (key === APP.syncReloadKey && parsed && typeof parsed === 'object') {
+      if (typeof handleRemoteSyncReloadEvent === 'function') handleRemoteSyncReloadEvent(parsed);
+      return;
+    }
+
+    if (key === APP.highestVerKey && typeof parsed === 'string') {
+      if (typeof handleRemoteHighestVersionEvent === 'function') handleRemoteHighestVersionEvent(parsed);
+    }
+  }
+
+  const gmSyncListenerIds = [];
+
+  function teardownStorageSync() {
+    if (typeof GM_removeValueChangeListener === 'function') {
+      while (gmSyncListenerIds.length) {
+        const id = gmSyncListenerIds.pop();
+        try { GM_removeValueChangeListener(id); } catch (_) {}
+      }
     }
   }
 
   function setupStorageSync() {
-    const keys = [APP.storageKey, APP.metaKey, APP.queueKey, APP.cacheKey, APP.highlightsKey];
+    const keys = [
+      APP.storageKey,
+      APP.metaKey,
+      APP.queueKey,
+      APP.cacheKey,
+      APP.highlightsKey,
+      APP.hotBundleKey,
+      APP.syncReloadKey,
+      APP.highestVerKey
+    ];
     if (typeof GM_addValueChangeListener === 'function') {
       for (const key of keys) {
         try {
-          GM_addValueChangeListener(key, (_name, _oldVal, newVal, remote) => {
-            if (remote !== false) handleExternalStorageChange(key, newVal);
+          const listenerId = GM_addValueChangeListener(key, (_name, _oldVal, newVal, remote) => {
+            if (!suppressStorageSync && remote !== false) handleExternalStorageChange(key, newVal);
           });
+          if (listenerId != null) gmSyncListenerIds.push(listenerId);
         } catch (_) {}
       }
     }
     window.addEventListener('storage', (event) => {
       if (!event.key || !event.key.startsWith('nqc:')) return;
       handleExternalStorageChange(event.key.slice(4), event.newValue);
-    });
+    }, sigOpt({ passive: true }));
   }
 
   function metaFor(recordId) {

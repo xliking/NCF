@@ -906,6 +906,8 @@
         return;
       }
     }
+    const prevHasUpdate = Boolean(state.versionInfo.hasUpdate);
+    const prevRemoteVer = state.versionInfo.remoteVersion || '';
     state.versionInfo.checking = true;
     state.versionInfo.error = '';
     if (state.view === 'settings' && state.settingsPage === 'cf-version') refreshSettingsView();
@@ -954,9 +956,241 @@
       }
     } finally {
       state.versionInfo.checking = false;
-      if (state.view === 'settings' && (state.settingsPage === 'cf-version' || state.settingsPage === '')) {
+      const versionMetaChanged = Boolean(state.versionInfo.hasUpdate) !== prevHasUpdate || (state.versionInfo.remoteVersion || '') !== prevRemoteVer;
+      if (state.view === 'settings' && (state.settingsPage === 'cf-version' || (state.settingsPage === '' && versionMetaChanged))) {
         refreshSettingsView();
       }
+    }
+  }
+
+  let awaitingTmReturn = null;
+  let pendingUpgradeReloadVersion = '';
+  let hotSwapInProgress = false;
+
+  function parseUserscriptVersionHeader(code) {
+    const m = /\/\/\s*@version\s+([^\s]+)/.exec(String(code || ''));
+    return m ? m[1].trim().replace(/^v/i, '') : '';
+  }
+
+  function isPageSafeToAutoReload() {
+    try {
+      const rootEl = document.body || document;
+      const mediaEls = rootEl.querySelectorAll?.('video, audio') || [];
+      for (const m of mediaEls) {
+        if (!m.paused && !m.ended && Number(m.currentTime) > 0) return false;
+      }
+      const active = document.activeElement;
+      if (active && active !== document.body && !active.closest?.(`#${HOST_ID}`)) {
+        const tag = String(active.tagName || '').toUpperCase();
+        if (active.isContentEditable || tag === 'TEXTAREA' || tag === 'INPUT') return false;
+      }
+      const editables = rootEl.querySelectorAll?.('textarea, [contenteditable="true"]') || [];
+      for (const el of editables) {
+        if (el.closest?.(`#${HOST_ID}`)) continue;
+        const val = String(el.tagName === 'TEXTAREA' ? el.value : el.textContent || '').trim();
+        const defVal = String(el.tagName === 'TEXTAREA' ? el.defaultValue : '').trim();
+        if (val && val !== defVal) return false;
+      }
+    } catch (_) {}
+    return true;
+  }
+
+  function executeSafePageReload(targetVersion, reopenPanel = false) {
+    try {
+      saveDraftNow('composer');
+      if (state.edit) saveDraftNow('edit');
+      if (reopenPanel && typeof sessionStorage !== 'undefined') {
+        sessionStorage.setItem('nqc:reopen_after_update', JSON.stringify({
+          version: targetVersion || '',
+          tab: state.tab || 'capture',
+          view: state.view || 'main',
+          settingsPage: state.settingsPage || '',
+          at: Date.now()
+        }));
+      }
+    } catch (_) {}
+    location.reload();
+  }
+
+  function scheduleOrRunSafeReload(targetVersion, options = {}) {
+    const ver = String(targetVersion || '').trim().replace(/^v/i, '');
+    if (!ver || compareSemver(ver, APP.version) <= 0) return;
+    if (document.visibilityState === 'hidden') {
+      pendingUpgradeReloadVersion = ver;
+      return;
+    }
+    pendingUpgradeReloadVersion = '';
+    if (isPageSafeToAutoReload()) {
+      executeSafePageReload(ver, Boolean(options.reopenPanel || state.panelOpen));
+    } else {
+      toast(L(`⚡ NCF 已升级至 v${ver}（本页有正在编辑的输入内容，未强制刷新）`, `⚡ NCF updated to v${ver} (unsaved input protected)`), {
+        type: 'info',
+        timeout: 15000,
+        actionLabel: L('立即刷新同步', 'Reload now'),
+        onAction: () => executeSafePageReload(ver, Boolean(state.panelOpen))
+      });
+    }
+  }
+
+  function tryHotSwapWithCode(code, targetVersion, options = {}) {
+    if (hotSwapInProgress) return { ok: false };
+    const cleanVer = String(targetVersion || parseUserscriptVersionHeader(code) || '').trim().replace(/^v/i, '');
+    if (!cleanVer || compareSemver(cleanVer, APP.version) <= 0) return { ok: false, alreadyLatest: true };
+    if (!code || !code.includes('// ==UserScript==') || !code.includes('https://github.com/xliking/Notion_Quick_Capture')) {
+      return { ok: false };
+    }
+
+    let runner;
+    try {
+      runner = new Function(
+        'GM_xmlhttpRequest',
+        'GM_getValue',
+        'GM_setValue',
+        'GM_deleteValue',
+        'GM_addValueChangeListener',
+        'GM_removeValueChangeListener',
+        'GM_openInTab',
+        'GM_info',
+        'GM_setClipboard',
+        'GM_registerMenuCommand',
+        code
+      );
+    } catch (cspErr) {
+      // Strict host CSP forbids `new Function`; existing instance remains untouched!
+      return { ok: false, cspBlocked: true, error: cspErr };
+    }
+
+    hotSwapInProgress = true;
+    try {
+      if (typeof unmountCurrentInstance === 'function') {
+        unmountCurrentInstance(true, {
+          upgradedTo: cleanVer,
+          silentToast: Boolean(options.silent)
+        });
+      }
+      runner(
+        typeof GM_xmlhttpRequest !== 'undefined' ? GM_xmlhttpRequest : undefined,
+        typeof GM_getValue !== 'undefined' ? GM_getValue : undefined,
+        typeof GM_setValue !== 'undefined' ? GM_setValue : undefined,
+        typeof GM_deleteValue !== 'undefined' ? GM_deleteValue : undefined,
+        typeof GM_addValueChangeListener !== 'undefined' ? GM_addValueChangeListener : undefined,
+        typeof GM_removeValueChangeListener !== 'undefined' ? GM_removeValueChangeListener : undefined,
+        typeof GM_openInTab !== 'undefined' ? GM_openInTab : undefined,
+        typeof GM_info !== 'undefined' ? GM_info : undefined,
+        typeof GM_setClipboard !== 'undefined' ? GM_setClipboard : undefined,
+        typeof GM_registerMenuCommand !== 'undefined' ? GM_registerMenuCommand : undefined
+      );
+      return { ok: true, version: cleanVer };
+    } catch (err) {
+      hotSwapInProgress = false;
+      console.error('[NCF] Hot-swap failed:', err);
+      return { ok: false, error: err };
+    }
+  }
+
+  async function triggerUnifiedMultiTabUpgrade(installUrl) {
+    const origin = resolveUpdateOrigin();
+    const finalInstallUrl = installUrl || state.versionInfo?.installUrl || `${origin}/notion-quick-capture.user.js`;
+    const rawUrl = state.versionInfo?.rawUrl || `${origin}/script/raw.txt`;
+    const loadingToast = toast(L('正在拉取新版代码并同步升级所有已打开页面…', 'Upgrading & syncing all open tabs…'), { timeout: 15000 });
+
+    let code = '';
+    let targetVer = String(state.versionInfo?.remoteVersion || '').trim().replace(/^v/i, '');
+    try {
+      code = await fetchPublicUrlText(`${rawUrl}?t=${Date.now()}`, 20000);
+      const parsedVer = parseUserscriptVersionHeader(code);
+      if (parsedVer) targetVer = parsedVer;
+    } catch (_) {}
+    removeToast(loadingToast);
+
+    // 1. Open Tampermonkey `.user.js` install tab so Tampermonkey persists the new version permanently for future tabs!
+    openExternal(finalInstallUrl);
+
+    // 2. Broadcast hot bundle to ALL open tabs across all domains via GM_setValue -> instant zero-reload hot-swap everywhere!
+    if (code && targetVer && compareSemver(targetVer, APP.version) > 0) {
+      patchPerfState({ versionCache: null });
+      storage.set(APP.hotBundleKey, {
+        version: targetVer,
+        origin,
+        code,
+        updatedAt: Date.now()
+      });
+
+      const swapRes = tryHotSwapWithCode(code, targetVer, { silent: false });
+      if (swapRes.ok) {
+        // Current tab already upgraded in-place without reloading!
+        return;
+      }
+    }
+
+    // 3. Fallback when current tab has strict CSP (e.g. Cloudflare / GitHub): auto-reload cleanly as soon as user returns from Tampermonkey tab!
+    if (targetVer && compareSemver(targetVer, APP.version) > 0) {
+      awaitingTmReturn = { targetVersion: targetVer, openedAt: Date.now() };
+      toast(L(`已打开 Tampermonkey 更新页；点完「更新」切回本页后，当前页与其他已打开页面将自动同步为 v${targetVer}！`, `Click Update in Tampermonkey; all open tabs will sync to v${targetVer} automatically!`), {
+        type: 'success',
+        timeout: 9000
+      });
+    }
+  }
+
+  function handleRemoteHotBundleEvent(bundle) {
+    if (!bundle || typeof bundle !== 'object') return;
+    const targetVer = String(bundle.version || '').trim().replace(/^v/i, '');
+    const code = String(bundle.code || '');
+    if (!targetVer || compareSemver(targetVer, APP.version) <= 0) return;
+    const expectedOrigin = resolveUpdateOrigin();
+    if (bundle.origin && expectedOrigin && normalizeWorkerBase(bundle.origin) !== normalizeWorkerBase(expectedOrigin)) return;
+
+    const swapRes = tryHotSwapWithCode(code, targetVer, { silent: !state.panelOpen });
+    if (!swapRes.ok && swapRes.cspBlocked) {
+      // Strict-CSP tab: queue safe reload so switching to this tab upgrades it automatically
+      scheduleOrRunSafeReload(targetVer, { reopenPanel: state.panelOpen });
+    }
+  }
+
+  function handleRemoteSyncReloadEvent(payload) {
+    const targetVer = String(payload?.targetVersion || '').trim().replace(/^v/i, '');
+    if (!targetVer || compareSemver(targetVer, APP.version) <= 0) return;
+    scheduleOrRunSafeReload(targetVer, { reopenPanel: state.panelOpen });
+  }
+
+  async function handleRemoteHighestVersionEvent(newVer) {
+    const targetVer = String(newVer || '').trim().replace(/^v/i, '');
+    if (!targetVer || compareSemver(targetVer, APP.version) <= 0) return;
+    // Another tab just booted with a newer Tampermonkey version! Try hot-swap from cached bundle or cloud first:
+    const cachedBundle = storage.get(APP.hotBundleKey, null);
+    if (cachedBundle?.code && String(cachedBundle.version || '').replace(/^v/i, '') === targetVer) {
+      const res = tryHotSwapWithCode(cachedBundle.code, targetVer, { silent: !state.panelOpen });
+      if (res.ok) return;
+    } else {
+      try {
+        const origin = resolveUpdateOrigin();
+        const code = await fetchPublicUrlText(`${origin}/script/raw.txt?t=${Date.now()}`, 15000);
+        const parsedVer = parseUserscriptVersionHeader(code);
+        if (parsedVer && compareSemver(parsedVer, APP.version) > 0) {
+          const res = tryHotSwapWithCode(code, parsedVer, { silent: !state.panelOpen });
+          if (res.ok) return;
+        }
+      } catch (_) {}
+    }
+    scheduleOrRunSafeReload(targetVer, { reopenPanel: state.panelOpen });
+  }
+
+  function onUpgradeWindowFocusReturn() {
+    if (document.visibilityState === 'hidden') return;
+    if (awaitingTmReturn && Date.now() - awaitingTmReturn.openedAt >= 900) {
+      const targetVer = awaitingTmReturn.targetVersion;
+      awaitingTmReturn = null;
+      storage.set(APP.syncReloadKey, { targetVersion: targetVer, at: Date.now() });
+      if (compareSemver(targetVer, APP.version) > 0) {
+        scheduleOrRunSafeReload(targetVer, { reopenPanel: true });
+        return;
+      }
+    }
+    if (pendingUpgradeReloadVersion && compareSemver(pendingUpgradeReloadVersion, APP.version) > 0) {
+      const targetVer = pendingUpgradeReloadVersion;
+      pendingUpgradeReloadVersion = '';
+      scheduleOrRunSafeReload(targetVer, { reopenPanel: state.panelOpen });
     }
   }
 
@@ -2087,6 +2321,8 @@
       refreshCFRemindersList();
     } else if (page === 'cf-r2-gallery' && cfWorkerReady()) {
       loadR2GalleryItems({ silent: Boolean(state.cfRuntime.r2Loaded) });
+    } else if (page === 'cf-drop' && cfWorkerReady()) {
+      loadCFDropItems({ silent: Boolean(state.cfRuntime.dropLoaded) });
     } else if (page === 'cf-mail' && cfWorkerReady()) {
       markTempMailActiveWindow();
       syncTempMailAddresses({ silent: true });
@@ -2518,7 +2754,7 @@
           </div>
           <div style="display:flex;gap:7px;flex-wrap:wrap;margin-top:2px">
             <button type="button" class="btn-primary accent" data-action="version-install-update" data-url="${escapeAttr(installUrl)}">
-              ${icon('bolt', 13)} 一键触发 Tampermonkey 更新
+              ${icon('bolt', 13)} 一键升级并同步全部页面
             </button>
             <button type="button" class="btn-secondary" data-action="version-open-code" data-url="${escapeAttr(codeUrl)}">
               ${icon('external', 12)} 浏览器直接查看新版代码
@@ -2526,6 +2762,9 @@
             <button type="button" class="btn-secondary" data-action="version-copy-code">
               ${icon('copy', 12)} 一键复制云端最新源码
             </button>
+          </div>
+          <div style="font-size:11px;color:var(--ink-3);line-height:1.5;margin-top:2px">
+            ✨ 已支持<strong>全标签页自动热同步</strong>：任意一个页面点击升级，所有已打开页面自动免刷新热替换为新版（开启严苛安全策略的站点会在切回该页时自动无感同步，正在编辑的输入框受保护不丢失）。
           </div>
         </div>
 
@@ -2738,6 +2977,505 @@
   }
 
   // ---------------------------------------------------------------------------
+  // [#Drop] Pure Offline ISO-18004 SVG QR Code Encoder + R2 Cross-Device Airdrop
+  // ---------------------------------------------------------------------------
+
+  const QR_VER_TABLE = [
+    null,
+    [21, 19, 7, [], 1],
+    [25, 34, 10, [6, 18], 1],
+    [29, 55, 15, [6, 22], 1],
+    [33, 80, 20, [6, 26], 1],
+    [37, 108, 26, [6, 30], 1],
+    [41, 136, 18, [6, 34], 2],
+    [45, 156, 20, [6, 22, 38], 2],
+    [49, 194, 24, [6, 24, 42], 2]
+  ];
+
+  function encodeQrSvg(text, pixelSize = 156) {
+    const bytes = Array.from(new TextEncoder().encode(String(text || '')));
+    let ver = 1;
+    while (ver <= 8 && bytes.length + 2 > QR_VER_TABLE[ver][1]) ver += 1;
+    if (ver > 8) return '';
+    const [dim, totalDataCw, ecPerBlock, alignCenters, numBlocks] = QR_VER_TABLE[ver];
+
+    // 1. Bitstream: Byte mode (0100) + 8-bit length + UTF-8 bytes + terminator + pad 0xEC/0x11
+    const bits = [];
+    const pushBits = (val, len) => {
+      for (let i = len - 1; i >= 0; i -= 1) bits.push((val >>> i) & 1);
+    };
+    pushBits(0b0100, 4);
+    pushBits(bytes.length, 8);
+    for (const b of bytes) pushBits(b, 8);
+    const maxBits = totalDataCw * 8;
+    pushBits(0, Math.min(4, maxBits - bits.length));
+    while (bits.length % 8 !== 0) bits.push(0);
+    const dataCw = [];
+    for (let i = 0; i < bits.length; i += 8) {
+      let b = 0;
+      for (let j = 0; j < 8; j += 1) b = (b << 1) | bits[i + j];
+      dataCw.push(b);
+    }
+    let padToggle = true;
+    while (dataCw.length < totalDataCw) {
+      dataCw.push(padToggle ? 0xec : 0x11);
+      padToggle = !padToggle;
+    }
+
+    // 2. GF(256) & Reed-Solomon Error Correction + Interleaving
+    const EXP = new Uint8Array(512);
+    const LOG = new Uint8Array(256);
+    let gVal = 1;
+    for (let i = 0; i < 255; i += 1) {
+      EXP[i] = gVal;
+      LOG[gVal] = i;
+      gVal = (gVal << 1) ^ (gVal & 0x80 ? 0x11d : 0);
+    }
+    for (let i = 255; i < 512; i += 1) EXP[i] = EXP[i - 255];
+    const gfMul = (a, b) => (a && b ? EXP[LOG[a] + LOG[b]] : 0);
+    let gen = [1];
+    for (let i = 0; i < ecPerBlock; i += 1) {
+      const next = new Array(gen.length + 1).fill(0);
+      for (let j = 0; j < gen.length; j += 1) {
+        next[j] ^= gen[j];
+        next[j + 1] ^= gfMul(gen[j], EXP[i]);
+      }
+      gen = next;
+    }
+    const blockLen = Math.floor(totalDataCw / numBlocks);
+    const dataBlocks = [];
+    const ecBlocks = [];
+    for (let b = 0; b < numBlocks; b += 1) {
+      const slice = dataCw.slice(b * blockLen, (b + 1) * blockLen);
+      dataBlocks.push(slice);
+      const rem = new Uint8Array(ecPerBlock);
+      for (const byte of slice) {
+        const factor = byte ^ rem[0];
+        rem.copyWithin(0, 1);
+        rem[ecPerBlock - 1] = 0;
+        for (let j = 0; j < ecPerBlock; j += 1) rem[j] ^= gfMul(gen[j + 1], factor);
+      }
+      ecBlocks.push(Array.from(rem));
+    }
+    const finalCw = [];
+    for (let i = 0; i < blockLen; i += 1) {
+      for (let b = 0; b < numBlocks; b += 1) finalCw.push(dataBlocks[b][i]);
+    }
+    for (let i = 0; i < ecPerBlock; i += 1) {
+      for (let b = 0; b < numBlocks; b += 1) finalCw.push(ecBlocks[b][i]);
+    }
+
+    // 3. Matrix Construction (0 = light, 1 = dark; isFunc tracks non-data modules)
+    const mat = Array.from({ length: dim }, () => new Uint8Array(dim));
+    const isFunc = Array.from({ length: dim }, () => new Uint8Array(dim));
+    const setFn = (r, c, dark) => {
+      if (r < 0 || c < 0 || r >= dim || c >= dim) return;
+      mat[r][c] = dark ? 1 : 0;
+      isFunc[r][c] = 1;
+    };
+    const drawFinder = (r0, c0) => {
+      for (let dr = -1; dr <= 7; dr += 1) {
+        for (let dc = -1; dc <= 7; dc += 1) {
+          const inOuter = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
+          const onRing = dr === 0 || dr === 6 || dc === 0 || dc === 6;
+          const inCore = dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4;
+          setFn(r0 + dr, c0 + dc, inOuter && (onRing || inCore));
+        }
+      }
+    };
+    drawFinder(0, 0);
+    drawFinder(0, dim - 7);
+    drawFinder(dim - 7, 0);
+    for (let i = 8; i < dim - 8; i += 1) {
+      setFn(6, i, i % 2 === 0);
+      setFn(i, 6, i % 2 === 0);
+    }
+    for (const rC of alignCenters) {
+      for (const cC of alignCenters) {
+        if ((rC <= 8 && cC <= 8) || (rC <= 8 && cC >= dim - 9) || (rC >= dim - 9 && cC <= 8)) continue;
+        for (let dr = -2; dr <= 2; dr += 1) {
+          for (let dc = -2; dc <= 2; dc += 1) {
+            setFn(rC + dr, cC + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1);
+          }
+        }
+      }
+    }
+    // Reserve format areas + dark module
+    for (let i = 0; i <= 8; i += 1) {
+      if (!isFunc[8][i]) setFn(8, i, false);
+      if (!isFunc[i][8]) setFn(i, 8, false);
+      if (i < 8) {
+        setFn(8, dim - 1 - i, false);
+        setFn(dim - 1 - i, 8, false);
+      }
+    }
+    setFn(dim - 8, 8, true);
+    if (ver >= 7) {
+      let vRem = ver << 12;
+      for (let i = 17; i >= 12; i -= 1) if ((vRem >>> i) & 1) vRem ^= 0x1f25 << (i - 12);
+      const vBits = (ver << 12) | vRem;
+      for (let i = 0; i < 18; i += 1) {
+        const bit = ((vBits >>> i) & 1) === 1;
+        const a = dim - 11 + (i % 3);
+        const b = Math.floor(i / 3);
+        setFn(a, b, bit);
+        setFn(b, a, bit);
+      }
+    }
+
+    // 4. Zigzag Data Placement + Mask 0 ((r + c) % 2 === 0) + Format Bits (L, Mask 0 = 0x77c4)
+    let bitIdx = 0;
+    const totalBits = finalCw.length * 8;
+    let upward = true;
+    for (let right = dim - 1; right >= 1; right -= 2) {
+      if (right === 6) right = 5;
+      for (let v = 0; v < dim; v += 1) {
+        const r = upward ? dim - 1 - v : v;
+        for (let j = 0; j < 2; j += 1) {
+          const c = right - j;
+          if (!isFunc[r][c]) {
+            let dark = 0;
+            if (bitIdx < totalBits) {
+              dark = (finalCw[bitIdx >>> 3] >>> (7 - (bitIdx & 7))) & 1;
+              bitIdx += 1;
+            }
+            if ((r + c) % 2 === 0) dark ^= 1;
+            mat[r][c] = dark;
+          }
+        }
+      }
+      upward = !upward;
+    }
+    const fmt = 0x77c4;
+    for (let i = 0; i <= 5; i += 1) mat[8][i] = (fmt >>> (14 - i)) & 1;
+    mat[8][7] = (fmt >>> 8) & 1;
+    mat[8][8] = (fmt >>> 7) & 1;
+    mat[7][8] = (fmt >>> 6) & 1;
+    for (let i = 9; i < 15; i += 1) mat[14 - i][8] = (fmt >>> (14 - i)) & 1;
+    for (let i = 0; i < 8; i += 1) mat[8][dim - 1 - i] = (fmt >>> i) & 1;
+    for (let i = 8; i < 15; i += 1) mat[dim - 15 + i][8] = (fmt >>> i) & 1;
+
+    // 5. Render crisp single-<path> SVG
+    let d = '';
+    for (let r = 0; r < dim; r += 1) {
+      for (let c = 0; c < dim; c += 1) {
+        if (mat[r][c]) d += `M${c + 2},${r + 2}h1v1h-1z`;
+      }
+    }
+    const vb = dim + 4;
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${vb} ${vb}" width="${pixelSize}" height="${pixelSize}" shape-rendering="crispEdges"><rect width="${vb}" height="${vb}" fill="#fff"/><path d="${d}" fill="#141312"/></svg>`;
+  }
+
+  function formatDropRemaining(item) {
+    if (!item) return '';
+    if (item.burnAfterRead) return L('🔥 1 次后即焚', '🔥 Burn after 1 download');
+    if (!item.expiresAt) return L('永久保留', 'Permanent');
+    const rem = Math.max(0, item.expiresAt - Date.now());
+    if (rem <= 0) return L('已过期', 'Expired');
+    if (rem >= 86400000) return L(`${Math.ceil(rem / 86400000)} 天后清理`, `${Math.ceil(rem / 86400000)}d left`);
+    if (rem >= 3600000) return L(`${Math.ceil(rem / 3600000)} 小时后清理`, `${Math.ceil(rem / 3600000)}h left`);
+    return L(`${Math.max(1, Math.ceil(rem / 60000))} 分钟后清理`, `${Math.max(1, Math.ceil(rem / 60000))}m left`);
+  }
+
+  let dropListSeq = 0;
+
+  async function loadCFDropItems(options = {}) {
+    if (!cfWorkerReady()) return;
+    const seq = ++dropListSeq;
+    if (!options.silent) {
+      state.cfRuntime.dropBusy = true;
+      if (state.view === 'settings' && state.settingsPage === 'cf-drop') refreshSettingsView();
+    }
+    try {
+      const res = await cfWorkerRequest('GET', '/api/drop/list');
+      if (seq !== dropListSeq) return;
+      const list = Array.isArray(res.items) ? res.items : [];
+      state.cfRuntime.dropItems = list;
+      state.cfRuntime.dropLoaded = true;
+      if (state.cfRuntime.lastDrop && !list.some((x) => x.id === state.cfRuntime.lastDrop.id)) {
+        state.cfRuntime.lastDrop = list[0] || null;
+      } else if (!state.cfRuntime.lastDrop && list[0]) {
+        state.cfRuntime.lastDrop = list[0];
+      }
+    } catch (err) {
+      if (!options.silent) toast(err.message || L('加载空投箱失败', 'Failed to load Airdrop list'), { type: 'error' });
+    } finally {
+      state.cfRuntime.dropBusy = false;
+      if (state.view === 'settings' && state.settingsPage === 'cf-drop') refreshSettingsView();
+      if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+    }
+  }
+
+  async function uploadFileToCFDrop(file, options = {}) {
+    if (!file) return null;
+    if (!cfWorkerReady()) {
+      toast(L('请先连接 Cloudflare Worker', 'Connect Cloudflare Worker first'), { type: 'error' });
+      return null;
+    }
+    const ttlSeconds = Number(options.ttlSeconds ?? state.cfRuntime.dropTtl ?? 86400);
+    const burnAfterRead = Boolean(options.burnAfterRead ?? state.cfRuntime.dropBurn);
+    const loading = toast(L(`正在上传空投文件「${file.name}」…`, `Uploading "${file.name}"…`), { timeout: 60000 });
+    state.cfRuntime.dropBusy = true;
+    try {
+      const contentType = file.type || 'application/octet-stream';
+      const bytes = typeof file.arrayBuffer === 'function' ? await file.arrayBuffer() : file;
+      const bodyBlob = typeof Blob !== 'undefined' && !(bytes instanceof Blob) ? new Blob([bytes], { type: contentType }) : bytes;
+      const res = await cfWorkerRequest('POST', '/api/drop/upload', bodyBlob, {
+        timeout: 120000,
+        headers: {
+          'Content-Type': contentType,
+          'X-NCF-Content-Type': contentType,
+          'X-NCF-Filename': encodeURIComponent(file.name || 'file.bin'),
+          'X-NCF-TTL': String(ttlSeconds),
+          'X-NCF-Burn': burnAfterRead ? '1' : '0'
+        }
+      });
+      if (!res?.item) throw new Error(L('空投上传失败', 'Drop upload failed'));
+      state.cfRuntime.lastDrop = res.item;
+      state.cfRuntime.dropItems = [res.item, ...(state.cfRuntime.dropItems || []).filter((x) => x.id !== res.item.id)];
+      state.cfRuntime.dropLoaded = true;
+      await copyText(res.item.pageUrl);
+      removeToast(loading);
+      if (state.view === 'settings' && state.settingsPage === 'cf-drop') refreshSettingsView();
+      if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+      openDropQrDialog(res.item);
+      toast(L('已生成跨端空投链接并复制！手机扫码即可下载', 'Airdrop ready & copied! Scan QR on phone'), { type: 'success' });
+      return res.item;
+    } catch (err) {
+      removeToast(loading);
+      toast(err.message || L('空投上传失败', 'Airdrop upload failed'), { type: 'error' });
+      return null;
+    } finally {
+      state.cfRuntime.dropBusy = false;
+    }
+  }
+
+  async function uploadTextToCFDrop(text, title = '', options = {}) {
+    const clean = String(text || '').trim();
+    if (!clean) {
+      toast(L('请输入要投递的文本内容', 'Enter text to drop'), { type: 'error' });
+      return null;
+    }
+    if (!cfWorkerReady()) {
+      toast(L('请先连接 Cloudflare Worker', 'Connect Cloudflare Worker first'), { type: 'error' });
+      return null;
+    }
+    const ttlSeconds = Number(options.ttlSeconds ?? state.cfRuntime.dropTtl ?? 86400);
+    const burnAfterRead = Boolean(options.burnAfterRead ?? state.cfRuntime.dropBurn);
+    state.cfRuntime.dropBusy = true;
+    try {
+      const res = await cfWorkerRequest('POST', '/api/drop/upload', {
+        kind: 'text',
+        title: String(title || '').trim(),
+        text: clean,
+        ttlSeconds,
+        burnAfterRead
+      });
+      if (!res?.item) throw new Error(L('投递失败', 'Drop failed'));
+      state.cfRuntime.lastDrop = res.item;
+      state.cfRuntime.dropItems = [res.item, ...(state.cfRuntime.dropItems || []).filter((x) => x.id !== res.item.id)];
+      state.cfRuntime.dropLoaded = true;
+      await copyText(res.item.pageUrl);
+      if (state.view === 'settings' && state.settingsPage === 'cf-drop') refreshSettingsView();
+      if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+      openDropQrDialog(res.item);
+      toast(L('文本快传已生成并复制链接！手机扫码即可一键复制', 'Text drop ready! Scan QR on phone'), { type: 'success' });
+      return res.item;
+    } catch (err) {
+      toast(err.message || L('文本快传失败', 'Text drop failed'), { type: 'error' });
+      return null;
+    } finally {
+      state.cfRuntime.dropBusy = false;
+    }
+  }
+
+  function openDropQrDialog(item) {
+    if (!item?.pageUrl) return;
+    const qrSvg = encodeQrSvg(item.pageUrl, 152);
+    showDialog({
+      type: 'custom-html',
+      title: L('📱 手机扫码接收空投', '📱 Scan QR on Mobile'),
+      confirmLabel: L('复制下载链接', 'Copy Link'),
+      cancelLabel: L('完成', 'Done'),
+      html: `
+        <div class="drop-qr-wrap">
+          ${qrSvg ? `<div class="drop-qr-svg">${qrSvg}</div>` : ''}
+          <div style="font-size:13px;font-weight:650;color:var(--ink);word-break:break-all" data-i18n-skip>${escapeHTML(item.name || '空投文件')}</div>
+          <div style="font-size:11.5px;color:var(--ink-3)">${formatFileSize(item.size || 0)} · ${escapeHTML(formatDropRemaining(item))}</div>
+          <div class="share-result-box" style="width:100%;margin-top:2px">
+            <span class="share-result-url" data-i18n-skip>${escapeHTML(item.pageUrl)}</span>
+          </div>
+          <div style="font-size:11px;color:var(--ink-3)">手机相机 / 微信扫一扫直接下载或一键复制文本（离线本地生成二维码，不经过任何第三方服务器）</div>
+        </div>
+      `,
+      onConfirm() {
+        copyText(item.pageUrl);
+        toast(L('空投短链已复制', 'Airdrop link copied'), { type: 'success' });
+      }
+    });
+  }
+
+  function openDropTextDialog() {
+    if (!cfWorkerReady()) {
+      toast(L('请先连接 Cloudflare Worker', 'Connect CF Worker first'), { type: 'error' });
+      return;
+    }
+    const sel = String(state.selection?.text || '').trim();
+    showDialog({
+      type: 'custom-html',
+      keepOpenOnConfirm: true,
+      title: L('📋 跨端投递文本 / 代码 / 链接', '📋 Cross-Device Text Drop'),
+      confirmLabel: L('生成二维码与短链', 'Create QR & Link'),
+      html: `
+        <div class="settings-form-field" style="margin-bottom:8px">
+          <label>${L('标题备注（可选）', 'Title (optional)')}</label>
+          <input class="drop-text-title blocklist-input" type="text" maxlength="80" placeholder="${L('例如：Wi-Fi 密码 / 终端命令 / 临时密钥…', 'e.g. Wi-Fi password / CLI snippet…')}" />
+        </div>
+        <div class="settings-form-field" style="margin-bottom:8px">
+          <label>${L('要传到手机或另一台设备的内容', 'Text content')}</label>
+          <textarea class="drop-text-body blocklist-input" rows="4" style="height:auto;padding:8px 10px;line-height:1.5" placeholder="${L('粘贴任意文本、长链接、代码或配置…', 'Paste text, URL, or code…')}">${escapeHTML(sel)}</textarea>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <select class="drop-modal-ttl r2-sort-select">
+            <option value="3600">1 小时后自动销毁</option>
+            <option value="86400" selected>24 小时后自动销毁</option>
+            <option value="604800">7 天后自动销毁</option>
+            <option value="0">永久保留</option>
+          </select>
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer">
+            <input type="checkbox" class="drop-modal-burn" ${state.cfRuntime.dropBurn ? 'checked' : ''} />
+            <span>🔥 查看 1 次后即焚</span>
+          </label>
+        </div>
+      `,
+      async onConfirm() {
+        const title = String(ui.dialogCard?.querySelector('.drop-text-title')?.value || '').trim();
+        const body = String(ui.dialogCard?.querySelector('.drop-text-body')?.value || '').trim();
+        const ttlSeconds = Number(ui.dialogCard?.querySelector('.drop-modal-ttl')?.value ?? 86400);
+        const burnAfterRead = Boolean(ui.dialogCard?.querySelector('.drop-modal-burn')?.checked);
+        if (!body) {
+          toast(L('请输入文本内容', 'Enter text first'), { type: 'error' });
+          return;
+        }
+        closeDialog();
+        await uploadTextToCFDrop(body, title, { ttlSeconds, burnAfterRead });
+      }
+    });
+  }
+
+  function confirmDeleteCFDropItem(dropId) {
+    if (!dropId || !cfWorkerReady()) return;
+    const item = (state.cfRuntime.dropItems || []).find((x) => x.id === dropId);
+    const label = item?.name || dropId;
+    showDialog({
+      type: 'confirm',
+      icon: 'trash',
+      title: L('从 Cloudflare R2 彻底物理删除？', 'Permanently delete from CF R2?'),
+      copy: L(
+        `确定删除空投「${label}」吗？确认后将直接从你的 Cloudflare R2 存储桶与 KV 中彻底物理删除原文件，释放云端空间，下载链接与二维码立即失效。`,
+        `Permanently delete "${label}" from your Cloudflare R2 bucket and KV? Its download link and QR code will immediately 404.`
+      ),
+      confirmLabel: L('确认真实删除', 'Delete permanently'),
+      danger: true,
+      async onConfirm() {
+        await deleteCFDropItem(dropId);
+      }
+    });
+  }
+
+  async function deleteCFDropItem(dropId) {
+    if (!dropId || !cfWorkerReady()) return;
+    dropListSeq += 1;
+    try {
+      await cfWorkerRequest('DELETE', `/api/drop/item?id=${encodeURIComponent(dropId)}`);
+      state.cfRuntime.dropItems = (state.cfRuntime.dropItems || []).filter((x) => x.id !== dropId);
+      if (state.cfRuntime.lastDrop?.id === dropId) {
+        state.cfRuntime.lastDrop = state.cfRuntime.dropItems[0] || null;
+      }
+      if (state.view === 'settings' && state.settingsPage === 'cf-drop') refreshSettingsView();
+      if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+      toast(L('已从 Cloudflare R2 存储桶与 KV 彻底物理删除！', 'Permanently deleted from Cloudflare R2 & KV!'), { type: 'success' });
+    } catch (err) {
+      toast(err.message || L('删除失败', 'Delete failed'), { type: 'error' });
+    }
+  }
+
+  function renderCFDropSettings() {
+    const items = state.cfRuntime.dropItems || [];
+    const ttl = Number(state.cfRuntime.dropTtl ?? 86400);
+    const burn = Boolean(state.cfRuntime.dropBurn);
+    const latest = state.cfRuntime.lastDrop && items.some((x) => x.id === state.cfRuntime.lastDrop.id)
+      ? state.cfRuntime.lastDrop
+      : (items[0] || null);
+    const qrSvg = latest?.pageUrl ? encodeQrSvg(latest.pageUrl, 136) : '';
+
+    ui.subview.innerHTML = `
+      ${settingsPageHead(L('R2 跨端文件空投箱', 'R2 Cross-Device Airdrop'))}
+      <div class="subview-body">
+        <div class="settings-card" style="margin-bottom:12px">
+          <div class="tool-card-body">
+            <div style="font-size:11.5px;color:var(--ink-2);line-height:1.55">
+              支持任意格式文件（PDF / 压缩包 / 安装包 / 图片）与长文本跨电脑 ↔ 手机互传。到期后由 Cloudflare Cron 自动从 R2 存储桶物理清理，不留垃圾占空间。
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <select class="drop-ttl-select r2-sort-select" aria-label="自动清理时间">
+                <option value="3600" ${ttl === 3600 ? 'selected' : ''}>有效期：1 小时自动清理</option>
+                <option value="86400" ${ttl === 86400 ? 'selected' : ''}>有效期：24 小时自动清理</option>
+                <option value="604800" ${ttl === 604800 ? 'selected' : ''}>有效期：7 天自动清理</option>
+                <option value="0" ${ttl === 0 ? 'selected' : ''}>有效期：永久保留</option>
+              </select>
+              <button type="button" class="tool-btn${burn ? ' primary' : ''}" data-action="drop-toggle-burn">
+                🔥 1次即焚：${burn ? '已开启' : '关闭'}
+              </button>
+            </div>
+            <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
+              <input type="file" class="drop-page-file-input" multiple hidden />
+              <button type="button" class="tool-btn primary" data-action="drop-pick-file">${icon('upload', 12)} 选择文件生成二维码</button>
+              <button type="button" class="tool-btn" data-action="drop-send-text-dialog">${icon('copy', 12)} 投递文本 / 代码</button>
+              <button type="button" class="tool-btn" style="margin-left:auto;padding:0 9px" data-action="drop-refresh-list" title="刷新">${icon('refresh', 12)}</button>
+            </div>
+          </div>
+        </div>
+
+        ${latest ? `
+          <div class="drop-qr-wrap" style="margin-bottom:12px">
+            <div style="font-size:11px;font-weight:650;color:var(--accent-strong)">最新空投 · 手机相机扫一扫即刻下载</div>
+            ${qrSvg ? `<div class="drop-qr-svg" style="width:148px;height:148px">${qrSvg}</div>` : ''}
+            <div style="font-size:12.5px;font-weight:650;word-break:break-all" data-i18n-skip>${escapeHTML(latest.name)}</div>
+            <div style="font-size:11px;color:var(--ink-3)">${formatFileSize(latest.size || 0)} · ${escapeHTML(formatDropRemaining(latest))}</div>
+            <div style="display:flex;gap:7px">
+              <button type="button" class="tool-btn primary" data-action="drop-copy-url" data-url="${escapeAttr(latest.pageUrl)}">${icon('copy', 11)} 复制短链</button>
+              <button type="button" class="tool-btn" data-action="open-record-url" data-url="${escapeAttr(latest.pageUrl)}">${icon('external', 11)} 打开接收页</button>
+            </div>
+          </div>
+        ` : ''}
+
+        <div class="settings-subhead">当前生效中的空投 (${items.length})</div>
+        <div class="settings-card">
+          ${items.length ? items.map((it) => `
+            <div class="settings-row drop-item-row">
+              <span class="row-icon">${icon(it.kind === 'text' ? 'page' : 'airdrop', 14)}</span>
+              <div class="row-main">
+                <div class="row-title" data-i18n-skip title="${escapeAttr(it.name)}">${escapeHTML(it.name)}</div>
+                <div class="row-sub">${formatFileSize(it.size || 0)} · ${escapeHTML(formatDropRemaining(it))}</div>
+              </div>
+              <div class="drop-item-actions">
+                <button type="button" class="r2-mini-btn primary" data-action="drop-show-qr" data-id="${escapeAttr(it.id)}" title="显示二维码">${icon('qrcode', 11)} 码</button>
+                <button type="button" class="r2-mini-btn" data-action="drop-copy-url" data-url="${escapeAttr(it.pageUrl)}">复制</button>
+                <button type="button" class="r2-mini-btn danger" data-action="drop-delete-item" data-id="${escapeAttr(it.id)}" title="从 R2 物理删除">${icon('trash', 10)}</button>
+              </div>
+            </div>
+          `).join('') : `
+            <div class="settings-row">
+              <div class="row-sub">当前没有暂存的空投文件。点击上方「选择文件生成二维码」即可跨电脑与手机极速互传。</div>
+            </div>
+          `}
+        </div>
+      </div>
+    `;
+  }
+
+  // ---------------------------------------------------------------------------
   // Main Panel "工具" (Tools) Workbench Tab
   // ---------------------------------------------------------------------------
 
@@ -2866,10 +3604,14 @@
 
   function renderToolsPane() {
     if (!ui.toolsPane) return;
+    const prevToolsTop = ui.toolsPane.scrollTop || 0;
     const cf = state.config.cf || CF_DEFAULTS;
     const ready = cfWorkerReady();
     if (ready && !state.cfRuntime.r2Loaded && !state.cfRuntime.r2Busy) {
       loadR2GalleryItems({ silent: true });
+    }
+    if (ready && !state.cfRuntime.dropLoaded && !state.cfRuntime.dropBusy) {
+      loadCFDropItems({ silent: true });
     }
     if (ready && !state.cfRuntime.mailAddrsLoaded && !state.cfRuntime.mailBusy) {
       syncTempMailAddresses({ silent: true });
@@ -2877,6 +3619,8 @@
     const addr = cf.mailActiveAddress || '';
     const latestMail = (state.cfRuntime.mailMessages || [])[0] || null;
     const r2Count = (state.cfRuntime.r2Items || []).length;
+    const dropCount = (state.cfRuntime.dropItems || []).length;
+    const immActive = Boolean(state.immersiveTranslate?.active);
     const pageEntry = typeof currentPageStoreEntry === 'function' ? currentPageStoreEntry() : null;
     const pageHighlights = Array.isArray(pageEntry?.highlights) ? pageEntry.highlights : [];
     const bm = pageEntry?.bookmark || null;
@@ -2956,7 +3700,7 @@
       <div class="settings-card" style="margin-bottom:12px">
         <div class="tool-card-body">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-            <div style="font-size:11.5px;color:var(--ink-2)">独立存储在你的 Cloudflare R2 图床（与 Notion 记录分开管理，支持本页直接 ⌘/Ctrl+V 粘贴上传）</div>
+            <div style="font-size:11.5px;color:var(--ink-2)">独立存储在你的 Cloudflare R2 图床（支持本页 ⌘/Ctrl+V 粘贴上传）</div>
           </div>
           <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
             <button type="button" class="tool-btn primary" data-action="open-cf-page" data-page="cf-r2-gallery">${icon('image', 12)} 图床管理${state.cfRuntime.r2Loaded ? ` (${r2Count})` : ''}</button>
@@ -2969,6 +3713,30 @@
               <button type="button" class="tool-btn" style="height:24px;padding:0 8px;font-size:10.5px" data-action="copy-last-r2-md">${icon('copy', 10)} 复制</button>
             </div>
           ` : ''}
+        </div>
+      </div>
+
+      <div class="settings-subhead">R2 跨端文件空投箱（电脑 ↔ 手机扫码快传）</div>
+      <div class="settings-card" style="margin-bottom:12px">
+        <div class="tool-card-body">
+          <div style="font-size:11.5px;color:var(--ink-2)">传任意文件或文本秒生离线二维码</div>
+          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
+            <input type="file" class="tools-drop-file-input" multiple hidden />
+            <button type="button" class="tool-btn primary" data-action="tools-pick-drop-file">${icon('airdrop', 12)} 传文件生二维码</button>
+            <button type="button" class="tool-btn" data-action="drop-send-text-dialog">${icon('copy', 12)} 投递文本</button>
+            <button type="button" class="tool-btn" data-action="open-cf-page" data-page="cf-drop">${icon('qrcode', 12)} 空投箱${state.cfRuntime.dropLoaded ? ` (${dropCount})` : ''}</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-subhead">AI 网页精读与沉浸双语对照</div>
+      <div class="settings-card" style="margin-bottom:12px">
+        <div class="tool-card-body">
+          <div style="font-size:11.5px;color:var(--ink-2)">一键提炼当前长文核心要点存入 Notion</div>
+          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
+            <button type="button" class="tool-btn primary" data-action="ai-summarize-page">${icon('sparkle', 12)} AI 总结当前网页</button>
+            <button type="button" class="tool-btn${immActive ? ' primary' : ''}" data-action="toggle-immersive-translate">${icon('globe', 12)} ${immActive ? '关闭双语对照（恢复原文）' : '整页双语对照翻译'}</button>
+          </div>
         </div>
       </div>
 
@@ -3030,4 +3798,10 @@
         </div>
       </div>
     `;
+    if (prevToolsTop > 0) {
+      ui.toolsPane.scrollTop = prevToolsTop;
+      requestAnimationFrame(() => {
+        if (ui.toolsPane?.isConnected && ui.toolsPane.scrollTop === 0) ui.toolsPane.scrollTop = prevToolsTop;
+      });
+    }
   }

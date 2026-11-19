@@ -2,8 +2,94 @@
   // Boot, Menu Commands & Public API
   // ---------------------------------------------------------------------------
 
+  function unmountCurrentInstance(preserveUi = true, extra = {}) {
+    try {
+      if (preserveUi) {
+        window.__NQC_HOTSWAP_STATE__ = {
+          panelOpen: Boolean(state.panelOpen),
+          tab: state.tab || 'capture',
+          view: state.view || 'main',
+          settingsPage: state.settingsPage || '',
+          settingsNavStack: Array.isArray(state.settingsNavStack) ? state.settingsNavStack.slice() : [],
+          upgradedTo: extra.upgradedTo || '',
+          silentToast: Boolean(extra.silentToast)
+        };
+      }
+      saveDraftNow('composer');
+      if (state.edit) saveDraftNow('edit');
+    } catch (_) {}
+    try { lifecycleController?.abort(); } catch (_) {}
+    try { clearInterval(tempMailPollTimer); } catch (_) {}
+    try { clearTimeout(autoCloudPushTimer); } catch (_) {}
+    try { clearTimeout(draftTimer); } catch (_) {}
+    try { if (typeof teardownStorageSync === 'function') teardownStorageSync(); } catch (_) {}
+    try { i18nObserver?.disconnect(); } catch (_) {}
+    try { hostDomObserver?.disconnect(); hostDomObserving = false; } catch (_) {}
+    try { if (typeof stopImmersivePageTranslation === 'function' && state.immersiveTranslate?.active) stopImmersivePageTranslation({ silent: true }); } catch (_) {}
+    try { ui?.host?.remove?.(); } catch (_) {}
+    state.mounted = false;
+    delete window.__NQC_UNMOUNT__;
+    delete window.__NQC_LOADED__;
+    delete window.__NQC_READY__;
+  }
+
+  function restorePostUpgradeUiState() {
+    let snap = window.__NQC_HOTSWAP_STATE__ || null;
+    delete window.__NQC_HOTSWAP_STATE__;
+    if (!snap && typeof sessionStorage !== 'undefined') {
+      try {
+        const raw = sessionStorage.getItem('nqc:reopen_after_update');
+        if (raw) {
+          sessionStorage.removeItem('nqc:reopen_after_update');
+          const parsed = JSON.parse(raw);
+          if (parsed && Date.now() - Number(parsed.at || 0) < 60000) {
+            snap = Object.assign({ panelOpen: true, upgradedTo: APP.version }, parsed);
+          }
+        }
+      } catch (_) {}
+    }
+    if (!snap) return false;
+    if (snap.panelOpen) {
+      openPanel(snap.tab || 'capture', { allowDisconnected: true });
+      if (snap.view === 'settings') {
+        if (snap.settingsPage) {
+          state.settingsNavStack = Array.isArray(snap.settingsNavStack) && snap.settingsNavStack.length
+            ? snap.settingsNavStack
+            : ['__SETTINGS_ROOT__'];
+          openCFSettingsPage(snap.settingsPage);
+        } else {
+          openSettings();
+        }
+      }
+    }
+    if (snap.upgradedTo && !snap.silentToast) {
+      toast(L(`🎉 已自动热升级至 v${APP.version}（无需手动刷新页面）`, `🎉 Live-upgraded to v${APP.version} without page reload!`), {
+        type: 'success',
+        timeout: 4500
+      });
+    }
+    return true;
+  }
+
   function boot() {
     if (state.mounted) return;
+    // Fast-path: if a newer hot-swapped bundle is stored across tabs and Tampermonkey hasn't updated yet, boot directly into the newer bundle!
+    if (!window.__NQC_BOOT_FROM_HOT__) {
+      try {
+        const hotBundle = storage.get(APP.hotBundleKey, null);
+        if (hotBundle?.code && hotBundle?.version && compareSemver(String(hotBundle.version), APP.version) > 0) {
+          window.__NQC_BOOT_FROM_HOT__ = true;
+          const bootedNew = tryHotSwapWithCode(hotBundle.code, hotBundle.version, { silent: true });
+          window.__NQC_BOOT_FROM_HOT__ = false;
+          if (bootedNew?.ok) return;
+        }
+      } catch (_) {
+        window.__NQC_BOOT_FROM_HOT__ = false;
+      }
+    }
+    if (typeof window.__NQC_UNMOUNT__ === 'function') {
+      try { window.__NQC_UNMOUNT__(true); } catch (_) {}
+    }
     try {
       state.config = loadConfig();
       state.cache = loadCache();
@@ -18,6 +104,23 @@
       mount();
       bindHostEnhancementEvents();
       setupStorageSync();
+      window.__NQC_UNMOUNT__ = unmountCurrentInstance;
+
+      // Announce highest active version across tabs & clean stale hot bundle if Tampermonkey caught up
+      try {
+        const hotBundle = storage.get(APP.hotBundleKey, null);
+        if (hotBundle?.version && compareSemver(APP.version, String(hotBundle.version)) >= 0) {
+          storage.remove(APP.hotBundleKey);
+        }
+        const prevHighest = String(storage.get(APP.highestVerKey, '') || '');
+        if (!prevHighest || compareSemver(APP.version, prevHighest) > 0) {
+          storage.set(APP.highestVerKey, APP.version);
+        }
+      } catch (_) {}
+
+      window.addEventListener('focus', onUpgradeWindowFocusReturn, sigOpt({ passive: true }));
+      document.addEventListener('visibilitychange', onUpgradeWindowFocusReturn, sigOpt({ passive: true }));
+      restorePostUpgradeUiState();
       setTimeout(() => {
         const entry = currentPageStoreEntry();
         if (entry?.highlights?.length) {
@@ -79,7 +182,7 @@
           .catch((err) => {
             toast(err.message || L('自动连接验证失败', 'Auto-connect failed'), { type: 'error' });
           });
-      });
+      }, sigOpt());
       exposeApi();
       registerMenuCommands();
       if (DEMO) demoHooks();
@@ -132,6 +235,12 @@
     if (typeof GM_registerMenuCommand !== 'function') return;
     try {
       GM_registerMenuCommand(L('打开 / 关闭速记', 'Open / close capture'), () => togglePanel());
+      GM_registerMenuCommand(L('✨ AI 总结当前网页', '✨ Summarize current page'), () => summarizeCurrentPage());
+      GM_registerMenuCommand(L('🌐 开启 / 关闭整页双语对照翻译', '🌐 Toggle bilingual page translation'), () => toggleImmersivePageTranslation());
+      GM_registerMenuCommand(L('📦 跨端文件空投箱（R2 扫码快传）', '📦 Cross-device R2 Airdrop'), () => {
+        if (!state.panelOpen) openPanel('tools', { allowDisconnected: true });
+        openCFSettingsPage('cf-drop');
+      });
       GM_registerMenuCommand(L('保存选中文字到 Notion', 'Save selection to Notion'), () => menuSaveSelection());
       GM_registerMenuCommand(L('翻译选中文字', 'Translate selection'), () => menuTranslateSelection());
       GM_registerMenuCommand(L('询问 AI', 'Ask AI'), () => menuAskSelection());
@@ -176,6 +285,13 @@
       pullAndMergeAutoCloudSettings,
       syncCFConfigToNotion,
       pullCFConfigFromNotion,
+      summarizeCurrentPage,
+      toggleImmersivePageTranslation,
+      startImmersivePageTranslation,
+      stopImmersivePageTranslation,
+      uploadFileToCFDrop,
+      uploadTextToCFDrop,
+      encodeQrSvg,
       showMini(text, rect) {
         const safeRect = rect || {
           left: Math.max(24, window.innerWidth / 2 - 120),
@@ -220,7 +336,10 @@
         readPerfState,
         patchPerfState,
         syncHostHighlightObserver,
-        isHostHighlightObserving: () => hostDomObserving
+        isHostHighlightObserving: () => hostDomObserving,
+        tryHotSwapWithCode,
+        isPageSafeToAutoReload,
+        handleRemoteHotBundleEvent
       };
     }
   }

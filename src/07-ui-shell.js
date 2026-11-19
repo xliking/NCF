@@ -240,7 +240,6 @@
   function setLanguage(language) {
     const next = language === 'en' ? 'en' : 'zh';
     if (state.config.language === next) {
-      renderSettings();
       return;
     }
     saveConfig({ language: next });
@@ -701,7 +700,9 @@
       <div class="lightbox-overlay" aria-hidden="true" role="dialog" aria-modal="true" aria-label="图片预览"></div>
 
       <div class="img-grab-pill" hidden></div>
+      <div class="img-trans-popover" hidden></div>
       <div class="hl-popover" hidden></div>
+      <div class="imm-float-bar" data-imm-bar hidden></div>
 
       <div class="toasts" aria-live="polite" aria-atomic="false"></div>
     `;
@@ -775,7 +776,9 @@
       reminderLabel: root.querySelector('[data-reminder-label]'),
       miniHlPicker: root.querySelector('[data-mini-hl-picker]'),
       imgGrabPill: root.querySelector('.img-grab-pill'),
+      imgTransPopover: root.querySelector('.img-trans-popover'),
       hlPopover: root.querySelector('.hl-popover'),
+      immBar: root.querySelector('[data-imm-bar]'),
       blockOptions: root.querySelector('.block-options'),
       codeLanguage: root.querySelector('.code-language'),
       codeLanguageWrap: root.querySelector('[data-code-language]'),

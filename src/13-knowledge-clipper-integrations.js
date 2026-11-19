@@ -505,30 +505,36 @@
     });
   }
 
-  async function grabWebImage(imgEl, targetMode = 'notion') {
+  async function resolveWebImageFile(imgEl) {
     const candidates = resolveBestWebImageUrls(imgEl);
-    if (!candidates.length) return;
+    if (!candidates.length) throw new Error(L('未找到有效的图片地址', 'No valid image source found'));
     const altHint = String(imgEl?.getAttribute?.('alt') || imgEl?.getAttribute?.('title') || document.title || '').trim().slice(0, 80);
+    let file = null;
+    let lastErr = null;
+    for (const candidateUrl of candidates) {
+      try {
+        file = await fetchWebImageAsFile(candidateUrl, altHint);
+        if (file) break;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (!file) {
+      try {
+        file = await rasterizeImgElementToFile(imgEl, altHint);
+      } catch (_) {}
+    }
+    if (!file) throw lastErr || new Error(L('抓取图片失败', 'Failed to grab image'));
+    return file;
+  }
+
+  async function grabWebImage(imgEl, targetMode = 'notion') {
+    if (!imgEl) return;
     imgGrabSuppressUntil = Date.now() + 650;
     hideImgGrabPill();
     const loadingToast = toast(L('正在抓取图片…', 'Grabbing image…'), { timeout: 25000 });
     try {
-      let file = null;
-      let lastErr = null;
-      for (const candidateUrl of candidates) {
-        try {
-          file = await fetchWebImageAsFile(candidateUrl, altHint);
-          if (file) break;
-        } catch (err) {
-          lastErr = err;
-        }
-      }
-      if (!file) {
-        try {
-          file = await rasterizeImgElementToFile(imgEl, altHint);
-        } catch (_) {}
-      }
-      if (!file) throw lastErr || new Error(L('转存图片失败', 'Failed to grab image'));
+      const file = await resolveWebImageFile(imgEl);
 
       if (targetMode === 'r2') {
         const uploaded = await uploadFileToCFR2(file);
@@ -571,6 +577,500 @@
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Multimodal Web Image OCR + AI Translation (`grab-img-translate`)
+  // ---------------------------------------------------------------------------
+
+  async function fileToVisionDataUrl(file, maxSide = 1560) {
+    const mime = /^image\/(png|jpeg|jpg|webp|gif)$/i.test(file.type || '') ? file.type : 'image/jpeg';
+    if (typeof createImageBitmap === 'function' && typeof document.createElement === 'function') {
+      try {
+        const bmp = await createImageBitmap(file);
+        const w = bmp.width || 0;
+        const h = bmp.height || 0;
+        if (w > 0 && h > 0 && (w > maxSide || h > maxSide || file.size > 680 * 1024 || !/^image\/(png|jpeg)$/i.test(mime))) {
+          const scale = Math.min(1, maxSide / Math.max(w, h));
+          const cw = Math.max(1, Math.round(w * scale));
+          const ch = Math.max(1, Math.round(h * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = cw;
+          canvas.height = ch;
+          const ctx = canvas.getContext?.('2d');
+          if (ctx) {
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, cw, ch);
+            ctx.drawImage(bmp, 0, 0, cw, ch);
+            bmp.close?.();
+            const out = canvas.toDataURL('image/jpeg', 0.88);
+            if (typeof out === 'string' && out.startsWith('data:image/')) return out;
+          }
+        }
+        bmp.close?.();
+      } catch (_) {}
+    }
+    const buf = await file.arrayBuffer();
+    return `data:${mime};base64,${bytesToBase64(new Uint8Array(buf))}`;
+  }
+
+  function normalizeVisionModelId(modelId) {
+    const id = String(modelId || '').trim();
+    if (!id.startsWith('@cf/')) return id;
+    if (/llama-4-scout|llama-3\.2.*vision|mistral-small-3\.1|llava/i.test(id)) return id;
+    return '@cf/meta/llama-4-scout-17b-16e-instruct';
+  }
+
+  function visionModelConfigs() {
+    const list = [];
+    const customGeneral = rawAiConfigOf('general');
+    const customTranslate = rawAiConfigOf('translate');
+    if (translationModelReady(customTranslate)) {
+      list.push(Object.assign({}, customTranslate, {
+        model: normalizeVisionModelId(customTranslate.model),
+        temperature: 0.15
+      }));
+    } else if (translationModelReady(customGeneral)) {
+      list.push(Object.assign({}, customGeneral, {
+        model: normalizeVisionModelId(customGeneral.model),
+        temperature: 0.15
+      }));
+    }
+    if (typeof cfWorkerReady === 'function' && cfWorkerReady()) {
+      const cf = state.config.cf || CF_DEFAULTS;
+      const workerBase = normalizeWorkerBase(cf.workerUrl);
+      const workerToken = String(cf.workerToken || '').trim();
+      if (workerBase && workerToken) {
+        list.push({
+          baseUrl: `${workerBase}/api/ai/v1`,
+          apiKey: workerToken,
+          model: '@cf/meta/llama-4-scout-17b-16e-instruct',
+          temperature: 0.15,
+          _viaCFWorker: true
+        });
+      }
+    }
+    return list;
+  }
+
+  function parseVisionTranslateOutput(raw) {
+    const text = String(raw || '').replace(/^```[a-z]*\s*/i, '').replace(/\s*```$/i, '').trim();
+    if (!text || /\[\[EMPTY\]\]/i.test(text)) {
+      return { empty: true, ocrText: '', translatedText: '' };
+    }
+    const tagged = text.match(/\[\[OCR\]\]\s*([\s\S]*?)\s*\[\[TRANS\]\]\s*([\s\S]*)$/i);
+    if (tagged) {
+      return {
+        empty: false,
+        ocrText: tagged[1].trim(),
+        translatedText: tagged[2].trim()
+      };
+    }
+    const transOnly = text.match(/\[\[TRANS\]\]\s*([\s\S]*)$/i);
+    if (transOnly) {
+      return { empty: false, ocrText: '', translatedText: transOnly[1].trim() };
+    }
+    const cleaned = text.replace(/^(以下是图片中文字的[^：\n]*译文[：:]\s*)/i, '').trim();
+    return { empty: !cleaned, ocrText: '', translatedText: cleaned };
+  }
+
+  function positionImgTransPopover() {
+    if (!ui.imgTransPopover || ui.imgTransPopover.hidden) return;
+    const it = state.imgTranslate;
+    const cardW = 364;
+    const cardH = ui.imgTransPopover.offsetHeight > 40 ? ui.imgTransPopover.offsetHeight : 230;
+    if (it.pos && Number.isFinite(it.pos.left) && Number.isFinite(it.pos.top)) {
+      const left = clamp(it.pos.left, 8, Math.max(8, window.innerWidth - cardW - 8));
+      const top = clamp(it.pos.top, 8, Math.max(8, window.innerHeight - Math.min(cardH, 160) - 8));
+      ui.imgTransPopover.style.left = `${Math.round(left)}px`;
+      ui.imgTransPopover.style.top = `${Math.round(top)}px`;
+      return;
+    }
+    const rect = it.rect || { top: 80, right: window.innerWidth - 40, left: 40, bottom: 320 };
+    const rightSpace = window.innerWidth - rect.right;
+    const preferredLeft = rightSpace >= cardW + 20
+      ? rect.right + 10
+      : Math.min(window.innerWidth - cardW - 10, rect.right - cardW - 8);
+    const left = clamp(preferredLeft, 10, Math.max(10, window.innerWidth - cardW - 10));
+    const top = clamp(Math.max(10, rect.top + 8), 10, Math.max(10, window.innerHeight - Math.min(cardH, 260) - 12));
+    ui.imgTransPopover.style.left = `${Math.round(left)}px`;
+    ui.imgTransPopover.style.top = `${Math.round(top)}px`;
+  }
+
+  function renderImgTransPopover() {
+    if (!ui.imgTransPopover) return;
+    const it = state.imgTranslate;
+    if (!it.active) {
+      ui.imgTransPopover.hidden = true;
+      ui.imgTransPopover.innerHTML = '';
+      return;
+    }
+    const isAnalyze = it.mode === 'analyze';
+    const langChoices = [
+      ['auto', L('自动', 'Auto')],
+      ['zh', '中文'],
+      ['en', 'EN'],
+      ['ja', '日本語']
+    ];
+    let bodyHtml = '';
+    if (it.busy) {
+      const stageTitle = it.stage === 'fetch'
+        ? L('正在读取高清原图…', 'Fetching original image…')
+        : (isAnalyze
+            ? L('AI 正在看图解析与提炼总结…', 'AI is analyzing & summarizing image…')
+            : L('AI 正在识别图片文字并翻译…', 'AI is extracting & translating text…'));
+      const stageSub = isAnalyze
+        ? L('正在识别画面重点、红框标注与核心信息，请稍候…', 'Identifying highlights, annotations & key takeaways…')
+        : L('多模态视觉模型正在提取排版与文字，请稍候…', 'Multimodal vision OCR & translation in progress…');
+      bodyHtml = `
+        <div class="img-vision-loading" role="status" aria-live="polite">
+          <div class="img-vision-loading-row">
+            <span class="img-vision-ring" aria-hidden="true"></span>
+            <div>
+              <div class="img-vision-stage-title">${stageTitle}</div>
+              <div class="img-vision-stage-sub">${stageSub}</div>
+            </div>
+          </div>
+          <div class="img-vision-skels" aria-hidden="true">
+            <div class="img-vision-skel" style="width:94%"></div>
+            <div class="img-vision-skel" style="width:81%"></div>
+            <div class="img-vision-skel" style="width:62%"></div>
+          </div>
+        </div>
+      `;
+    } else if (it.missingConfig) {
+      bodyHtml = `
+        <div class="img-vision-error">
+          ${icon('sparkle', 15)}
+          <div>
+            <div>${L('尚未配置多模态视觉模型。连接 Cloudflare Worker 即可免费启用图片翻译与看图解析总结（Llama 4 Scout 视觉模型），或在 AI 设置中填写支持视觉的 OpenAI 兼容模型。', 'Connect Cloudflare Worker for zero-config free Vision OCR, translation & image analysis, or configure a vision model in AI Settings.')}</div>
+            <div style="display:flex;gap:6px;margin-top:9px;flex-wrap:wrap">
+              <button class="img-trans-btn primary" data-action="img-trans-open-cf" type="button">${L('连接 CF 免费 AI', 'Connect CF Free AI')}</button>
+              <button class="img-trans-btn" data-action="img-trans-open-settings" type="button">${L('AI 设置', 'AI Settings')}</button>
+            </div>
+          </div>
+        </div>
+      `;
+    } else if (it.error) {
+      bodyHtml = `
+        <div class="img-vision-error">
+          ${icon('warning', 15)}
+          <div>
+            <div>${escapeHTML(it.error)}</div>
+            <div style="display:flex;gap:6px;margin-top:9px;flex-wrap:wrap">
+              <button class="img-trans-btn primary" data-action="retry-img-trans" type="button">${L('重试', 'Retry')}</button>
+              <button class="img-trans-btn" data-action="img-trans-open-settings" type="button">${L('AI 设置', 'AI Settings')}</button>
+            </div>
+          </div>
+        </div>
+      `;
+    } else if (isAnalyze) {
+      bodyHtml = `<div class="img-trans-md" data-i18n-skip>${renderAIText(it.analysisText)}</div>`;
+    } else {
+      bodyHtml = `
+        <div class="img-trans-text" data-i18n-skip>${escapeHTML(it.translatedText)}</div>
+        ${it.ocrText ? `
+          <div class="img-trans-ocr-wrap">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+              <button type="button" class="img-trans-ocr-toggle" data-action="toggle-img-trans-ocr">
+                ${icon(it.showOcr ? 'chevronDown' : 'chevronRight', 11)}
+                <span>${it.showOcr ? L('收起识别原文', 'Hide OCR text') : L('查看识别原文', 'Show OCR source')}</span>
+              </button>
+              ${it.showOcr ? `<button type="button" class="img-trans-ocr-toggle" data-action="copy-img-trans-ocr">${icon('copy', 10)} <span>${L('复制原文', 'Copy OCR')}</span></button>` : ''}
+            </div>
+            ${it.showOcr ? `<div class="img-trans-ocr-box" data-i18n-skip>${escapeHTML(it.ocrText)}</div>` : ''}
+          </div>
+        ` : ''}
+      `;
+    }
+
+    const activeOutput = isAnalyze ? it.analysisText : it.translatedText;
+    const showFoot = Boolean(!it.busy && !it.error && !it.missingConfig && activeOutput);
+    ui.imgTransPopover.innerHTML = `
+      <div class="img-trans-head" title="${L('按住标题栏可自由拖动位置', 'Drag header to move')}">
+        <div class="img-trans-modes" role="tablist" aria-label="${L('图片 AI 模式', 'Image AI mode')}">
+          <button type="button" role="tab" aria-selected="${!isAnalyze}" class="img-trans-mode${!isAnalyze ? ' active' : ''}" data-action="img-trans-mode" data-mode="translate" ${it.busy ? 'disabled' : ''}>
+            ${icon('translate', 12)} <span>${L('翻译', 'Translate')}</span>
+          </button>
+          <button type="button" role="tab" aria-selected="${isAnalyze}" class="img-trans-mode${isAnalyze ? ' active' : ''}" data-action="img-trans-mode" data-mode="analyze" ${it.busy ? 'disabled' : ''}>
+            ${icon('sparkle', 12)} <span>${L('解析总结', 'Analyze')}</span>
+          </button>
+        </div>
+        ${!isAnalyze ? `
+          <div class="img-trans-langs" role="group" aria-label="${L('目标语言', 'Target language')}">
+            ${langChoices.map(([code, label]) => `<button type="button" class="img-trans-lang${it.target === code ? ' active' : ''}" data-action="img-trans-target" data-target="${code}" ${it.busy ? 'disabled' : ''}>${label}</button>`).join('')}
+          </div>
+        ` : '<span style="margin-left:auto"></span>'}
+        <button type="button" class="img-trans-close" data-action="close-img-trans" title="${L('关闭 (Esc)', 'Close (Esc)')}" aria-label="${L('关闭', 'Close')}">${icon('close', 13)}</button>
+      </div>
+      ${it.busy ? `<div class="img-vision-bar" role="progressbar" aria-label="${L('正在处理', 'Loading')}"><span class="img-vision-bar-fill"></span></div>` : ''}
+      <div class="img-trans-body">${bodyHtml}</div>
+      ${showFoot ? `
+        <div class="img-trans-foot">
+          <button type="button" class="img-trans-btn" data-action="copy-img-trans">${icon('copy', 11)} <span>${isAnalyze ? L('复制总结', 'Copy') : L('复制译文', 'Copy')}</span></button>
+          <button type="button" class="img-trans-btn primary" data-action="save-img-trans-notion" ${it.savingNotion ? 'disabled' : ''}>
+            ${it.savingNotion ? `<span class="spinner" style="width:11px;height:11px;border-width:1.6px"></span>` : icon('logo', 11)}
+            <span>${it.savingNotion ? L('保存中…', 'Saving…') : L('图文存 Notion', 'Save to Notion')}</span>
+          </button>
+          <button type="button" class="img-trans-btn" data-action="retry-img-trans" title="${L('重新生成', 'Regenerate')}">${icon('refresh', 11)}</button>
+          <button type="button" class="img-trans-btn" data-action="ask-img-trans-ai" style="margin-left:auto">${icon('sparkle', 11)} <span>${L('问 AI', 'Ask AI')}</span></button>
+        </div>
+      ` : ''}
+    `;
+    ui.imgTransPopover.hidden = false;
+    positionImgTransPopover();
+  }
+
+  function closeImgTransPopover() {
+    const it = state.imgTranslate;
+    it.seq += 1;
+    it.active = false;
+    it.busy = false;
+    it.stage = '';
+    it.savingNotion = false;
+    renderImgTransPopover();
+  }
+
+  async function runWebImageVision(imgEl, options = {}) {
+    const it = state.imgTranslate;
+    const nextMode = options.mode === 'analyze' ? 'analyze' : 'translate';
+    const nextTarget = options.target || it.target || 'auto';
+    const sameImg = Boolean(imgEl && it.imgEl === imgEl && it.dataUrl && it.file);
+    const reuseLoaded = Boolean((options.reuseImage || sameImg) && it.dataUrl && it.file);
+    const targetImg = imgEl || it.imgEl;
+    if (!targetImg && !reuseLoaded) return;
+
+    // Instant cache hit when switching tabs on the exact same already-processed image (unless forceRefresh)
+    if (reuseLoaded && !options.forceRefresh) {
+      if (nextMode === 'analyze' && it.analysisText) {
+        it.active = true;
+        it.busy = false;
+        it.mode = 'analyze';
+        it.error = '';
+        it.missingConfig = false;
+        imgGrabSuppressUntil = Date.now() + 650;
+        hideImgGrabPill();
+        renderImgTransPopover();
+        return;
+      }
+      if (nextMode === 'translate' && it.translatedText && it.translatedLang === nextTarget) {
+        it.active = true;
+        it.busy = false;
+        it.mode = 'translate';
+        it.error = '';
+        it.missingConfig = false;
+        imgGrabSuppressUntil = Date.now() + 650;
+        hideImgGrabPill();
+        renderImgTransPopover();
+        return;
+      }
+    }
+
+    const seq = ++it.seq;
+    it.active = true;
+    it.busy = true;
+    it.mode = nextMode;
+    it.target = nextTarget;
+    it.stage = reuseLoaded ? 'ai' : 'fetch';
+    it.error = '';
+    it.missingConfig = false;
+
+    if (!reuseLoaded) {
+      it.imgEl = targetImg;
+      it.rect = targetImg.getBoundingClientRect();
+      it.pos = null;
+      it.file = null;
+      it.dataUrl = '';
+      it.ocrText = '';
+      it.translatedText = '';
+      it.translatedLang = '';
+      it.analysisText = '';
+      it.showOcr = false;
+    }
+    imgGrabSuppressUntil = Date.now() + 650;
+    hideImgGrabPill();
+
+    const candidates = visionModelConfigs();
+    if (!candidates.length) {
+      it.busy = false;
+      it.stage = '';
+      it.missingConfig = true;
+      renderImgTransPopover();
+      return;
+    }
+
+    // Render loading animation immediately before any async fetch/encode work!
+    renderImgTransPopover();
+    await new Promise((r) => setTimeout(r, 0));
+    if (seq !== it.seq || !it.active) return;
+
+    try {
+      if (!reuseLoaded) {
+        const file = await resolveWebImageFile(targetImg);
+        if (seq !== it.seq || !it.active) return;
+        const dataUrl = await fileToVisionDataUrl(file);
+        if (seq !== it.seq || !it.active) return;
+        it.file = file;
+        it.dataUrl = dataUrl;
+        it.stage = 'ai';
+        renderImgTransPopover();
+      }
+
+      let visionPrompt = '';
+      if (nextMode === 'analyze') {
+        visionPrompt = [
+          '请仔细观察并深度解析这张图片，使用清晰简洁的简体中文输出结构化总结（可使用 **加粗** 与 `- ` 要点列表，不要输出无关寒暄）：',
+          '1. **核心结论**：一句话精准概括这张图片表达的核心内容、公告意图或问题结论（若图中有红框、箭头、高亮区域、弹窗提示或报错日志，请优先重点解读被标记区域；若包含英文/外文关键信息，请直接给出准确的中文含义）。',
+          '2. **关键细节**：用 2～5 条精炼要点提炼图中的重要细节、数值/日期变化、功能对比或后续应对建议。'
+        ].join('\n');
+      } else {
+        const targetInstruction = nextTarget === 'auto'
+          ? '自动判断图片语言：若图片包含英文或其他外语（包括中英混排界面中的英文提示框、红框标注的英文段落或外文推文），请将外文准确翻译为自然流畅的简体中文（原有中文保持通顺）；仅当整张图片完全是纯中文且无外文段落时，才将其翻译为地道的 English。'
+          : `请将图片中的所有文字准确翻译为自然地道的${AI_LANGUAGE_NAMES[nextTarget] || '简体中文'}。`;
+
+        visionPrompt = [
+          '请完整识别这张图片中的所有正文与提示框文字（忽略无关的浏览器按钮水印），并完成翻译（若图中有红框或箭头重点标注的文字，请务必完整准确翻译）。',
+          targetInstruction,
+          '如果图片中完全没有任何可识别的文字，只输出 [[EMPTY]]。',
+          '否则请严格按照以下标记格式输出，不要添加任何开场白、说明或多余解释：',
+          '[[OCR]]',
+          '（识别出的原始文字，保留原有段落换行）',
+          '[[TRANS]]',
+          '（对应的译文，保留原有段落换行）'
+        ].join('\n');
+      }
+
+      const messages = [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: visionPrompt },
+            { type: 'image_url', image_url: { url: it.dataUrl } }
+          ]
+        }
+      ];
+
+      let rawOutput = '';
+      let lastModelErr = null;
+      for (const modelCfg of candidates) {
+        try {
+          rawOutput = await aiRequestWithConfig(modelCfg, messages, { maxTokens: 1600, timeout: 45000 });
+          if (rawOutput) break;
+        } catch (err) {
+          lastModelErr = err;
+        }
+      }
+      if (seq !== it.seq || !it.active) return;
+      if (!rawOutput) {
+        throw lastModelErr || new Error(nextMode === 'analyze' ? L('图片解析总结失败，请稍后重试', 'Image analysis failed') : L('图片识别翻译失败，请稍后重试', 'Image OCR & translation failed'));
+      }
+
+      if (nextMode === 'analyze') {
+        it.analysisText = String(rawOutput || '').replace(/^```[a-z]*\s*/i, '').replace(/\s*```$/i, '').trim();
+      } else {
+        const parsed = parseVisionTranslateOutput(rawOutput);
+        if (parsed.empty) {
+          it.error = L('未在该图片中检测到可识别的文字内容，可点击上方「解析总结」进行画面解读', 'No text detected — switch to Analyze tab to summarize visual content');
+        } else {
+          it.ocrText = parsed.ocrText;
+          it.translatedText = parsed.translatedText;
+          it.translatedLang = nextTarget;
+        }
+      }
+    } catch (err) {
+      if (seq !== it.seq || !it.active) return;
+      it.error = err?.message || (nextMode === 'analyze' ? L('图片解析失败，请稍后重试', 'Failed to analyze image') : L('图片翻译失败，请稍后重试', 'Failed to translate image'));
+    } finally {
+      if (seq === it.seq && it.active) {
+        it.busy = false;
+        it.stage = '';
+        renderImgTransPopover();
+      }
+    }
+  }
+
+  function translateWebImage(imgEl, options = {}) {
+    return runWebImageVision(imgEl, Object.assign({}, options, { mode: 'translate' }));
+  }
+
+  function analyzeWebImage(imgEl, options = {}) {
+    return runWebImageVision(imgEl, Object.assign({}, options, { mode: 'analyze' }));
+  }
+
+  async function saveTranslatedImageToNotion() {
+    const it = state.imgTranslate;
+    const isAnalyze = it.mode === 'analyze';
+    const mainBody = isAnalyze ? it.analysisText : it.translatedText;
+    if (!mainBody || it.savingNotion) return;
+
+    const mdParts = [];
+    if (isAnalyze) {
+      mdParts.push(`### ✨ 图片解析总结\n\n${it.analysisText}`);
+      if (it.translatedText) mdParts.push(`### 🌐 图片译文\n\n${it.translatedText}`);
+    } else {
+      mdParts.push(`### 🌐 图片译文\n\n${it.translatedText}`);
+      if (it.ocrText) mdParts.push(`### 🔎 识别原文\n\n${it.ocrText}`);
+    }
+    const combinedMd = mdParts.join('\n\n');
+    const cleanFirstLine = mainBody.replace(/\*\*/g, '').replace(/^【[^】]+】\s*/, '').split('\n').find((l) => l.trim()) || '';
+    const summaryTitle = truncate(cleanFirstLine || document.title || (isAnalyze ? '图片解析总结' : '图片翻译摘录'), 72);
+    const noteTag = isAnalyze ? '图片解析' : '图片翻译';
+
+    if (!state.config.databaseId || !state.config.token) {
+      openPanel('capture', { allowDisconnected: true });
+      state.composer.text = combinedMd;
+      if (it.file) attachComposerImage(it.file, { announce: false });
+      renderComposer();
+      toast(L('已填入速记面板，连接 Notion 后即可保存', 'Loaded into composer — connect Notion to save'));
+      return;
+    }
+
+    it.savingNotion = true;
+    renderImgTransPopover();
+    try {
+      const extraBlocks = buildBlocks('paragraph', combinedMd);
+      const rec = await createRecord(
+        it.file ? 'image' : 'paragraph',
+        mainBody,
+        currentPageSource(),
+        {
+          file: it.file || null,
+          imageCaption: truncate(mainBody.replace(/\*\*/g, '').replace(/\s+/g, ' '), 140),
+          extraBlocks: it.file ? extraBlocks : undefined,
+          customTitle: `${isAnalyze ? '✨' : '🖼️'} ${summaryTitle}`,
+          tags: [noteTag]
+        }
+      );
+      toast(isAnalyze ? L('图片与解析总结已一并存入 Notion！', 'Image & analysis saved to Notion!') : L('图片与译文已一并存入 Notion！', 'Image & translation saved to Notion!'), {
+        type: 'success',
+        actionLabel: L('查看记录', 'View'),
+        onAction: () => {
+          openPanel('records');
+          openEdit(rec);
+        }
+      });
+    } catch (err) {
+      toast(err?.message || L('存入 Notion 失败', 'Failed to save to Notion'), { type: 'error' });
+    } finally {
+      it.savingNotion = false;
+      if (it.active) renderImgTransPopover();
+    }
+  }
+
+  function askAIAboutTranslatedImage() {
+    const it = state.imgTranslate;
+    if (!it.translatedText && !it.ocrText && !it.analysisText) return;
+    const ctxBody = [
+      it.analysisText ? `【图片解析总结】\n${it.analysisText}` : '',
+      it.ocrText ? `【图片原文】\n${it.ocrText}` : '',
+      it.translatedText ? `【图片译文】\n${it.translatedText}` : ''
+    ].filter(Boolean).join('\n\n');
+    closeImgTransPopover();
+    openAIWorkspace('ask', {
+      text: ctxBody,
+      title: `图片解读 · ${document.title || location.hostname}`,
+      url: location.href
+    });
+  }
+
   function showImgGrabPill(imgEl) {
     if (!ui.imgGrabPill || !imgEl || Date.now() < imgGrabSuppressUntil) return;
     const rect = imgEl.getBoundingClientRect();
@@ -584,10 +1084,13 @@
     ui.imgGrabPill.innerHTML = `
       <button type="button" data-action="grab-img-notion" title="${L('直接存入 Notion 速记库（出现在「记录」中）', 'Save directly into Notion database')}">${icon('logo', 11)} <span>存 Notion</span></button>
       ${hasR2 ? `<button type="button" data-action="grab-img-r2" title="${L('仅存入 CF R2 图床并复制外链（出现在「图床管理」中）', 'Upload to CF R2 image host only')}">${icon('cloud', 11)} <span>存入图床</span></button>` : ''}
+      <span class="pill-sep" aria-hidden="true"></span>
+      <button type="button" data-action="grab-img-translate" title="${L('AI 识别图片中的文字并翻译（支持推文截图 / 英文弹窗）', 'OCR & translate text inside this image')}">${icon('translate', 11)} <span>翻译</span></button>
+      <button type="button" data-action="grab-img-analyze" title="${L('AI 深度看图解析并提炼核心结论与要点（优先解读红框 / 箭头标注）', 'Analyze image & summarize key points')}">${icon('sparkle', 11)} <span>解析总结</span></button>
     `;
     ui.imgGrabPill.hidden = false;
     const pillBox = ui.imgGrabPill.getBoundingClientRect();
-    const pillW = pillBox.width > 0 && pillBox.width < 320 ? pillBox.width : (hasR2 ? 182 : 94);
+    const pillW = pillBox.width > 0 && pillBox.width < 355 ? pillBox.width : (hasR2 ? 298 : 210);
     const pillH = pillBox.height > 0 && pillBox.height < 80 ? pillBox.height : 30;
     const maxTop = Math.min(window.innerHeight - pillH - 8, rect.bottom - pillH - 8);
     if (maxTop < 8) {
@@ -1457,7 +1960,7 @@
       if (target.closest(`#${HOST_ID}`)) return;
       clearTimeout(imgPillHideTimer);
       showImgGrabPill(target);
-    }, { passive: true });
+    }, sigOpt({ passive: true }));
 
     document.addEventListener('pointerout', (event) => {
       const target = event.target;
@@ -1466,7 +1969,7 @@
           if (!isImgPillHovered && !ui.imgGrabPill?.matches?.(':hover')) hideImgGrabPill();
         }, 280);
       }
-    }, { passive: true });
+    }, sigOpt({ passive: true }));
 
     if (ui.imgGrabPill) {
       ui.imgGrabPill.addEventListener('pointerenter', () => {
@@ -1477,6 +1980,39 @@
         isImgPillHovered = false;
         imgPillHideTimer = setTimeout(hideImgGrabPill, 200);
       });
+    }
+
+    if (ui.imgTransPopover) {
+      let dragState = null;
+      ui.imgTransPopover.addEventListener('pointerdown', (event) => {
+        if (event.button && event.button !== 0) return;
+        const t = event.target instanceof Element ? event.target : null;
+        if (!t || !t.closest('.img-trans-head') || t.closest('button')) return;
+        const box = ui.imgTransPopover.getBoundingClientRect();
+        dragState = {
+          pointerId: event.pointerId,
+          startX: event.clientX,
+          startY: event.clientY,
+          origLeft: parseFloat(ui.imgTransPopover.style.left) || box.left || 40,
+          origTop: parseFloat(ui.imgTransPopover.style.top) || box.top || 80
+        };
+        try { ui.imgTransPopover.setPointerCapture?.(event.pointerId); } catch (_) {}
+      });
+      ui.imgTransPopover.addEventListener('pointermove', (event) => {
+        if (!dragState || event.pointerId !== dragState.pointerId) return;
+        state.imgTranslate.pos = {
+          left: dragState.origLeft + (event.clientX - dragState.startX),
+          top: dragState.origTop + (event.clientY - dragState.startY)
+        };
+        positionImgTransPopover();
+      });
+      const endImgTransDrag = (event) => {
+        if (!dragState || (event?.pointerId != null && event.pointerId !== dragState.pointerId)) return;
+        try { ui.imgTransPopover.releasePointerCapture?.(dragState.pointerId); } catch (_) {}
+        dragState = null;
+      };
+      ui.imgTransPopover.addEventListener('pointerup', endImgTransDrag);
+      ui.imgTransPopover.addEventListener('pointercancel', endImgTransDrag);
     }
 
     document.addEventListener('click', (event) => {
@@ -1528,7 +2064,7 @@
       if (ui.hlPopover && !ui.hlPopover.hidden) {
         ui.hlPopover.hidden = true;
       }
-    }, true);
+    }, sigOpt({ capture: true }));
 
     // Re-apply permanent highlights when async SPA/table content renders — ONLY attach observer on pages that actually have saved highlights!
     syncHostHighlightObserver();
@@ -1536,8 +2072,8 @@
       syncHostHighlightObserver();
       if (currentPageStoreEntry()?.highlights?.length) scheduleRestoreHighlights(300);
     };
-    window.addEventListener('hashchange', onSpaRouteChange, { passive: true });
-    window.addEventListener('popstate', onSpaRouteChange, { passive: true });
+    window.addEventListener('hashchange', onSpaRouteChange, sigOpt({ passive: true }));
+    window.addEventListener('popstate', onSpaRouteChange, sigOpt({ passive: true }));
   }
 
   let hostDomObserver = null;
@@ -1578,5 +2114,388 @@
     if (!hostDomObserving) {
       hostDomObserver.observe(document.body, { childList: true, subtree: true });
       hostDomObserving = true;
+    }
+  }
+
+  // ===========================================================================
+  // [Feature #1] Smart Webpage Main Content Extractor (for AI Page Summary)
+  // ===========================================================================
+
+  function extractReadablePageContent(maxChars = 11500) {
+    const title = String(document.title || location.hostname || '网页正文').trim();
+    const url = location.href;
+    if (!document.body) return { title, url, text: '' };
+
+    const prioritySelectors = [
+      'article[id^="post_1"] .cooked',
+      '.topic-post .cooked',
+      '#js_content',
+      'article.markdown-body',
+      '.markdown-body',
+      'article',
+      'main',
+      '[role="main"]',
+      '.post-content',
+      '.article-content',
+      '.entry-content',
+      '#content'
+    ];
+    let root = null;
+    for (const sel of prioritySelectors) {
+      const candidate = document.querySelector?.(sel);
+      const candidateText = String(candidate?.innerText || candidate?.textContent || '').trim();
+      if (candidate && candidateText.length >= 120) {
+        root = candidate;
+        break;
+      }
+    }
+    if (!root) root = document.body;
+
+    const skipSel = `#${HOST_ID}, script, style, noscript, svg, nav, footer, aside, form, [hidden], [aria-hidden="true"], [data-nqc-imm]`;
+    const blockNodes = root.querySelectorAll?.('h1, h2, h3, h4, p, li, blockquote, pre') || [];
+    const lines = [];
+    const seen = new Set();
+
+    for (const el of blockNodes) {
+      if (el.closest?.(skipSel)) continue;
+      const tag = String(el.tagName || '').toUpperCase();
+      if (tag !== 'PRE' && el.querySelector?.('p, ul, ol, pre, blockquote')) continue;
+      const raw = String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (raw.length < 3 || seen.has(raw)) continue;
+      seen.add(raw);
+      if (tag === 'H1') lines.push(`# ${raw}`);
+      else if (tag === 'H2') lines.push(`## ${raw}`);
+      else if (tag === 'H3' || tag === 'H4') lines.push(`### ${raw}`);
+      else if (tag === 'LI') lines.push(`- ${raw}`);
+      else if (tag === 'BLOCKQUOTE') lines.push(`> ${raw}`);
+      else if (tag === 'PRE') lines.push(`\`\`\`\n${String(el.textContent || '').trim().slice(0, 900)}\n\`\`\``);
+      else lines.push(raw);
+      if (lines.join('\n\n').length >= maxChars) break;
+    }
+
+    let finalBody = lines.join('\n\n').trim();
+    if (finalBody.length < 60) {
+      finalBody = String(root.innerText || root.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
+    }
+    return {
+      title,
+      url,
+      text: finalBody.slice(0, maxChars)
+    };
+  }
+
+  // ===========================================================================
+  // [Feature #4] Immersive Bilingual Page Translation (Viewport-First + Lazy)
+  // ===========================================================================
+
+  let immObserver = null;
+  let immPendingSet = new Set();
+  let immFlushTimer = 0;
+
+  function ensureHostImmersiveStyle() {
+    if (document.getElementById?.('nqc-imm-style')) return;
+    const style = document.createElement('style');
+    style.id = 'nqc-imm-style';
+    style.textContent = `
+      .nqc-imm-trans {
+        display: block;
+        margin: 6px 0 8px;
+        padding: 5px 10px;
+        border-left: 2.5px solid #dd6848;
+        background: rgba(221, 104, 72, 0.065);
+        border-radius: 0 6px 6px 0;
+        font-size: 0.94em;
+        line-height: 1.62;
+        color: inherit;
+        opacity: 0.92;
+        font-weight: normal;
+        text-align: start;
+      }
+      .nqc-imm-trans.loading {
+        opacity: 0.52;
+        font-size: 0.86em;
+      }
+    `;
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  function renderImmersiveFloatBar() {
+    if (!ui?.immBar) return;
+    const imm = state.immersiveTranslate;
+    if (!imm?.active) {
+      ui.immBar.hidden = true;
+      ui.immBar.innerHTML = '';
+      return;
+    }
+    ui.immBar.hidden = false;
+    const statusText = imm.busy
+      ? L(`双语译文中 ${imm.done}/${imm.total}`, `Translating ${imm.done}/${imm.total}`)
+      : L(`双语对照 ${imm.done}/${imm.total}`, `Bilingual ${imm.done}/${imm.total}`);
+    ui.immBar.innerHTML = `
+      ${imm.busy ? '<span class="spinner"></span>' : icon('globe', 13)}
+      <span>${escapeHTML(statusText)}</span>
+      <button type="button" class="imm-stop-btn" data-action="stop-immersive-translate">${L('恢复原文', 'Restore')}</button>
+    `;
+  }
+
+  function isMostlyTargetLang(text, targetLang) {
+    const clean = String(text || '').replace(/https?:\/\/\S+/g, '').replace(/[0-9\s\p{P}\p{S}]/gu, '');
+    if (!clean) return true;
+    const cjkCount = (clean.match(/[\u3400-\u9fff]/g) || []).length;
+    const cjkRatio = cjkCount / clean.length;
+    if (targetLang === 'zh-CHS' || targetLang === 'zh-CHT') {
+      return cjkRatio > 0.58;
+    }
+    if (targetLang === 'en') {
+      const asciiLetters = (clean.match(/[A-Za-z]/g) || []).length;
+      return asciiLetters / clean.length > 0.78 && cjkCount === 0;
+    }
+    return false;
+  }
+
+  function extractBlockTextPreservingInlineCode(el) {
+    const walk = (node) => {
+      if (!node) return '';
+      if (node.nodeType === 3) return node.nodeValue || '';
+      if (node.nodeType !== 1) return '';
+      if (node.hasAttribute?.('data-nqc-imm')) return '';
+      const tag = String(node.tagName || '').toUpperCase();
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'SVG') return '';
+      if (tag === 'BR') return '\n';
+      if (tag === 'CODE' || tag === 'KBD' || tag === 'SAMP') {
+        const codeTxt = String(node.textContent || '').trim();
+        return codeTxt ? `\`${codeTxt}\`` : '';
+      }
+      let out = '';
+      for (const child of (node.childNodes || [])) out += walk(child);
+      return out;
+    };
+    return walk(el).replace(/[ \t]+/g, ' ').trim();
+  }
+
+  function collectImmersiveTranslatableBlocks(targetLang) {
+    if (!document.body) return [];
+    const root = document.querySelector?.('article, main, [role="main"], .markdown-body, #content') || document.body;
+    const skipSel = `#${HOST_ID}, pre, code, kbd, samp, script, style, noscript, svg, math, .katex, .MathJax, .highlight, .hljs, nav, footer, form, textarea, input, select, button, [contenteditable="true"], [data-nqc-imm]`;
+    const candidates = Array.from(root.querySelectorAll?.('p, li, h1, h2, h3, h4, h5, blockquote, figcaption, dd') || []);
+    const result = [];
+    for (const el of candidates) {
+      if (el.closest?.(skipSel)) continue;
+      if (el.querySelector?.('p, ul, ol, pre, table, blockquote')) continue;
+      if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) continue;
+      if (el.querySelector?.(':scope > .nqc-imm-trans') || el.nextElementSibling?.classList?.contains('nqc-imm-trans')) continue;
+      const text = extractBlockTextPreservingInlineCode(el);
+      if (text.length < 4 || /^https?:\/\/\S+$/i.test(text)) continue;
+      if (isMostlyTargetLang(text, targetLang)) continue;
+      result.push({ el, text: text.slice(0, 1400) });
+      if (result.length >= 260) break;
+    }
+    return result;
+  }
+
+  async function translateImmersiveBatch(batchItems, targetLang) {
+    const config = aiConfigOf('translate');
+    const engine = translationEngineOf(config);
+    const targetName = AI_LANGUAGE_NAMES[targetLang] || '简体中文';
+
+    if (engine === 'youdao') {
+      const joined = batchItems.map((it) => it.text.replace(/\n+/g, ' ')).join('\n');
+      const res = await youdaoTranslateWithConfig(config, joined, { target: targetLang });
+      const lines = String(res || '').split('\n');
+      return batchItems.map((_, idx) => (lines[idx] || lines[0] || '').trim());
+    }
+
+    const promptBody = batchItems.map((it, idx) => `[[#${idx}]]\n${it.text}\n[[/#${idx}]]`).join('\n\n');
+    const sys = `You are a professional bilingual webpage translator. Translate EVERY numbered segment [[#N]]...[[/#N]] accurately and naturally into ${targetName}. Keep technical terms and backticked inline \`code\` intact. Return ONLY the translated segments wrapped in the EXACT SAME [[#N]]...[[/#N]] markers, with no extra commentary.`;
+    const rawReply = await aiRequestWithConfig(config, [
+      { role: 'system', content: sys },
+      { role: 'user', content: promptBody }
+    ], { maxTokens: 2000, timeout: 35000 });
+
+    const out = new Array(batchItems.length).fill('');
+    const re = /\[\[#(\d+)\]\]\s*([\s\S]*?)\s*\[\[\/#\1\]\]/g;
+    let m;
+    let matchedCount = 0;
+    while ((m = re.exec(String(rawReply || '')))) {
+      const idx = Number(m[1]);
+      if (idx >= 0 && idx < out.length) {
+        out[idx] = m[2].trim();
+        matchedCount += 1;
+      }
+    }
+    if (matchedCount === 0 && batchItems.length === 1) {
+      out[0] = String(rawReply || '').trim();
+    }
+    return out;
+  }
+
+  async function processImmersiveQueue(runId, targetLang) {
+    if (state.immersiveTranslate.runId !== runId || !state.immersiveTranslate.active) return;
+    const pending = Array.from(immPendingSet);
+    immPendingSet.clear();
+    if (!pending.length) return;
+
+    state.immersiveTranslate.busy = true;
+    renderImmersiveFloatBar();
+    const BATCH_SIZE = 6;
+
+    for (let i = 0; i < pending.length; i += BATCH_SIZE) {
+      if (state.immersiveTranslate.runId !== runId || !state.immersiveTranslate.active) return;
+      const chunk = pending.slice(i, i + BATCH_SIZE).filter((item) => item && !item.translated);
+      if (!chunk.length) continue;
+
+      for (const item of chunk) {
+        if (!item.node) {
+          const span = document.createElement('span');
+          span.className = 'nqc-imm-trans loading';
+          span.setAttribute('data-nqc-imm', '1');
+          span.textContent = L('译文中…', 'Translating…');
+          item.el.appendChild(span);
+          item.node = span;
+        }
+      }
+
+      try {
+        const translations = await translateImmersiveBatch(chunk, targetLang);
+        if (state.immersiveTranslate.runId !== runId || !state.immersiveTranslate.active) return;
+        chunk.forEach((item, idx) => {
+          const trans = String(translations[idx] || '').trim();
+          if (trans && item.node) {
+            item.node.classList.remove('loading');
+            item.node.textContent = trans;
+            item.translated = true;
+            state.immersiveTranslate.done += 1;
+          } else if (item.node) {
+            item.node.remove?.();
+            item.node = null;
+          }
+        });
+      } catch (err) {
+        chunk.forEach((item) => {
+          item.node?.remove?.();
+          item.node = null;
+        });
+        if (i === 0) {
+          toast(err.message || L('沉浸式翻译请求失败', 'Immersive translation failed'), { type: 'error' });
+        }
+        break;
+      }
+      renderImmersiveFloatBar();
+    }
+
+    if (state.immersiveTranslate.runId === runId) {
+      state.immersiveTranslate.busy = false;
+      renderImmersiveFloatBar();
+      if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+    }
+  }
+
+  function stopImmersivePageTranslation(options = {}) {
+    clearTimeout(immFlushTimer);
+    immPendingSet.clear();
+    if (immObserver) {
+      immObserver.disconnect();
+      immObserver = null;
+    }
+    state.immersiveTranslate.runId += 1;
+    state.immersiveTranslate.active = false;
+    state.immersiveTranslate.busy = false;
+    state.immersiveTranslate.total = 0;
+    state.immersiveTranslate.done = 0;
+    if (options.removeDom !== false && document.body) {
+      document.body.querySelectorAll?.('[data-nqc-imm="1"]').forEach((el) => {
+        if (typeof el.remove === 'function') el.remove();
+        else el.parentNode?.removeChild?.(el);
+      });
+    }
+    renderImmersiveFloatBar();
+    if (state.tab === 'tools' && state.view === 'main' && typeof renderToolsPane === 'function') renderToolsPane();
+    if (state.view === 'ai' && state.ai.mode === 'translate') renderAIView();
+    if (!options.silent) {
+      toast(L('已移除双语译文，恢复网页原貌', 'Original webpage restored'), { type: 'success' });
+    }
+  }
+
+  async function startImmersivePageTranslation(customTarget) {
+    if (!aiConfigReady('translate')) {
+      openAISettings('chat');
+      toast(L('请先连接 Cloudflare Worker 或配置翻译引擎', 'Connect CF Worker or configure translation first'), { type: 'error' });
+      return;
+    }
+    stopImmersivePageTranslation({ silent: true });
+    const cfgTarget = aiConfigOf('translate').target;
+    const sample = String(document.body?.innerText || document.body?.textContent || '').slice(0, 1200);
+    const defaultLang = (!cfgTarget || cfgTarget === 'auto')
+      ? ((sample.match(/[\u3400-\u9fff]/g) || []).length > sample.length * 0.25 ? 'en' : 'zh-CHS')
+      : cfgTarget;
+    const targetLang = customTarget || defaultLang;
+
+    const blocks = collectImmersiveTranslatableBlocks(targetLang);
+    if (!blocks.length) {
+      toast(L('当前页面没有需要翻译的外文段落（或已是目标语言）', 'No paragraphs need translation on this page'), { type: 'info' });
+      return;
+    }
+
+    ensureHostImmersiveStyle();
+    const runId = ++state.immersiveTranslate.runId;
+    Object.assign(state.immersiveTranslate, {
+      active: true,
+      busy: true,
+      target: targetLang,
+      total: blocks.length,
+      done: 0
+    });
+    renderImmersiveFloatBar();
+    if (state.tab === 'tools' && state.view === 'main' && typeof renderToolsPane === 'function') renderToolsPane();
+    if (state.view === 'ai' && state.ai.mode === 'translate') renderAIView();
+
+    const itemMap = new WeakMap();
+    const immediate = [];
+    const lazy = [];
+    const vh = window.innerHeight || 900;
+
+    for (const item of blocks) {
+      itemMap.set(item.el, item);
+      const rect = typeof item.el.getBoundingClientRect === 'function' ? item.el.getBoundingClientRect() : { top: 0, bottom: 100 };
+      if (rect.top < vh + 420 && rect.bottom > -200) {
+        immediate.push(item);
+      } else {
+        lazy.push(item);
+      }
+    }
+
+    for (const it of (immediate.length ? immediate : blocks.slice(0, 12))) {
+      immPendingSet.add(it);
+    }
+
+    if (lazy.length && typeof IntersectionObserver === 'function') {
+      immObserver = new IntersectionObserver((entries) => {
+        if (!state.immersiveTranslate.active || state.immersiveTranslate.runId !== runId) return;
+        let added = false;
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const item = itemMap.get(entry.target);
+          immObserver?.unobserve(entry.target);
+          if (item && !item.translated) {
+            immPendingSet.add(item);
+            added = true;
+          }
+        }
+        if (added) {
+          clearTimeout(immFlushTimer);
+          immFlushTimer = setTimeout(() => processImmersiveQueue(runId, targetLang), 120);
+        }
+      }, { rootMargin: '480px 0px' });
+      for (const it of lazy) immObserver.observe(it.el);
+    }
+
+    await processImmersiveQueue(runId, targetLang);
+  }
+
+  function toggleImmersivePageTranslation() {
+    if (state.immersiveTranslate?.active) {
+      stopImmersivePageTranslation({ silent: false });
+    } else {
+      startImmersivePageTranslation();
     }
   }

@@ -934,6 +934,9 @@
           <button class="btn-secondary" data-action="ai-translate" ${!ready || busy ? 'disabled' : ''}>
             ${busy ? '<span class="spinner"></span> 翻译中' : `${icon('refresh', 13)} ${result ? '重新翻译' : ai.translation.error ? '重试翻译' : '开始翻译'}`}
           </button>
+          <button class="btn-secondary" type="button" data-action="toggle-immersive-translate" ${!ready ? 'disabled' : ''} title="${L('将当前网页正文按段落原位插入双语对照译文（自动跳过代码块）', 'Translate entire webpage paragraph-by-paragraph in place')}">
+            ${icon('globe', 13)} ${state.immersiveTranslate?.active ? L('恢复原文', 'Restore original') : L('整页双语对照', 'Bilingual page')}
+          </button>
           <div class="flex-spacer"></div>
           <button class="btn-primary accent" data-action="ai-save-translation" ${result ? '' : 'disabled'}>
             ${icon('database', 13)} 存为速记
@@ -978,6 +981,7 @@
           <div class="ai-empty-title">${hasContext ? L('关于这段内容，想知道什么？', 'What would you like to know?') : L('问点什么', 'Ask anything')}</div>
           <div class="ai-empty-copy">${hasContext ? L('已带上选中的文字作为上下文，可以直接提问或追问。', 'Selected text is attached as context. Ask a question or follow up.') : L('选中网页文字后再打开，会自动带上上下文。', 'Select text before opening to include it as context.')}</div>
           <div class="ai-prompts">
+            ${!hasContext ? `<button class="ai-prompt" style="border-color:rgba(221,104,72,0.45);background:var(--accent-soft);color:var(--accent-strong);font-weight:650" data-action="ai-summarize-page">${icon('sparkle', 12)} ${L('✨ 总结当前网页', '✨ Summarize this page')}</button>` : ''}
             ${prompts.map((item) => `<button class="ai-prompt" data-action="ai-prompt" data-prompt="${escapeAttr(L(item.prompt, item.promptEn))}">${L(item.label, item.labelEn)}</button>`).join('')}
           </div>
         </div>
@@ -1003,7 +1007,8 @@
           ${cites}
           <div class="ai-msg-actions">
             <button class="ai-mini-btn" data-action="ai-copy-message" data-index="${index}">${icon('copy', 11)} 复制</button>
-            <button class="ai-mini-btn" data-action="ai-save-message" data-index="${index}">${icon('database', 11)} 存为速记</button>
+            <button class="ai-mini-btn" style="color:var(--accent-strong);font-weight:620" data-action="ai-direct-save-message" data-index="${index}">${icon('bolt', 11)} 直存 Notion</button>
+            <button class="ai-mini-btn" data-action="ai-save-message" data-index="${index}">${icon('database', 11)} 编辑后存</button>
           </div>
         </div>
       `;
@@ -1044,10 +1049,13 @@
         ${inner}
       </div>
       <div class="ai-rag-row" style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">
-        <button class="ai-rag-chip${useNotesOn ? ' on' : ''}" type="button" data-action="toggle-ask-notes" aria-pressed="${useNotesOn}" title="${L('开启后提问时会自动检索你的 Notion 速记库作为参考上下文', 'Retrieve relevant notes from your Notion database when answering')}">
-          ${icon('database', 11)}
-          <span>${L('结合我的速记库', 'Ask my notes')}${useNotesOn ? ' · ON' : ''}</span>
-        </button>
+        <div style="display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap">
+          <button class="ai-rag-chip${useNotesOn ? ' on' : ''}" type="button" data-action="toggle-ask-notes" aria-pressed="${useNotesOn}" title="${L('开启后提问时会自动检索你的 Notion 速记库作为参考上下文', 'Retrieve relevant notes from your Notion database when answering')}">
+            ${icon('database', 11)}
+            <span>${L('结合我的速记库', 'Ask my notes')}${useNotesOn ? ' · ON' : ''}</span>
+          </button>
+          ${ready ? `<button class="ai-rag-chip" type="button" data-action="ai-summarize-page" title="${L('自动提取当前网页正文并生成结构化精读总结', 'Extract & summarize current webpage')}">${icon('page', 11)}<span>${L('总结本页', 'Summarize page')}</span></button>` : ''}
+        </div>
         ${effCfg._viaCFWorker ? `
           <select class="ai-cf-quick-model" title="${L('切换 Cloudflare 免费 AI 模型', 'Switch Cloudflare free AI model')}" aria-label="Cloudflare 免费模型">
             ${CF_FREE_MODELS.map(([mId, mLabel]) => `<option value="${escapeAttr(mId)}" ${mId === effCfg.model ? 'selected' : ''}>☁️ ${escapeHTML(mLabel.split('（')[0].trim())}</option>`).join('')}
@@ -1119,9 +1127,12 @@
     }, 40);
   }
 
-  function renderAISettings() {
+  function renderAISettings(options = {}) {
     if (!ui.subview) return;
     const ai = state.ai;
+    const prevTop = (!options.resetScroll && state.view === 'ai' && ai.view === 'settings')
+      ? (ui.subview.querySelector('.subview-body')?.scrollTop || 0)
+      : 0;
     ai.view = 'settings';
     const count = (aiConfigReady('translate') ? 1 : 0) + (aiConfigReady('general') ? 1 : 0);
     const cards = ['translate', 'general'].map((kind) => {
@@ -1162,6 +1173,15 @@
         ${cards}
       </div>
     `;
+    if (prevTop > 0) {
+      const nextBody = ui.subview.querySelector('.subview-body');
+      if (nextBody) {
+        nextBody.scrollTop = prevTop;
+        requestAnimationFrame(() => {
+          if (nextBody.isConnected && nextBody.scrollTop === 0) nextBody.scrollTop = prevTop;
+        });
+      }
+    }
   }
 
   function renderAIModelForm(options = {}) {
@@ -1681,15 +1701,20 @@
   function aiQuestionMessages(retrievedNotes = []) {
     const history = state.ai.messages.slice(-20).map((message) => ({
       role: message.role,
-      content: message.content
+      content: message.fullPrompt || message.content
     }));
     return [{ role: 'system', content: aiSystemPrompt(retrievedNotes) }, ...history];
   }
 
-  async function toggleDesktopNotifications() {
+  async function toggleDesktopNotifications(btnEl) {
     if (state.config.desktopNotifications) {
       saveConfig({ desktopNotifications: false });
-      renderSettings();
+      if (btnEl && btnEl.classList?.contains('switch')) {
+        btnEl.classList.remove('on');
+        btnEl.setAttribute('aria-checked', 'false');
+      } else {
+        refreshSettingsView();
+      }
       return;
     }
     if (!('Notification' in window)) {
@@ -1709,7 +1734,12 @@
       return;
     }
     saveConfig({ desktopNotifications: true });
-    renderSettings();
+    if (btnEl && btnEl.classList?.contains('switch')) {
+      btnEl.classList.add('on');
+      btnEl.setAttribute('aria-checked', 'true');
+    } else {
+      refreshSettingsView();
+    }
     toast(L('桌面通知已开启', 'Desktop notifications enabled'), { type: 'success' });
   }
 
@@ -1869,6 +1899,63 @@
       activeAskInput.style.height = '';
     }
     await aiRunAnswer({ clearInput: true });
+  }
+
+  async function summarizeCurrentPage() {
+    if (!aiConfigReady('general')) {
+      openAISettings('chat');
+      toast(L('请先连接 Cloudflare Worker 或配置 AI 模型', 'Configure AI or CF Worker first'), { type: 'error' });
+      return;
+    }
+    const extracted = typeof extractReadablePageContent === 'function'
+      ? extractReadablePageContent(11500)
+      : { title: document.title || location.hostname, url: location.href, text: String(document.body?.innerText || '').trim().slice(0, 10000) };
+    if (!extracted.text || extracted.text.length < 20) {
+      toast(L('当前页面可提取的正文内容过少', 'Not enough readable content on this page'), { type: 'error' });
+      return;
+    }
+    openAIWorkspace('ask', { text: extracted.text });
+    state.ai.context = {
+      text: extracted.text,
+      title: extracted.title || document.title || location.hostname,
+      url: extracted.url || location.href
+    };
+    const prompt = L(
+      `请精读并总结当前网页《${state.ai.context.title}》的核心内容，输出清晰的 Markdown 结构：\n1. **🎯 一句话核心结论**\n2. **📌 关键要点提炼**（3~6 条高密度要点，保留关键数据、命令或专有名词）\n3. **💡 核心价值 / 行动建议**`,
+      `Summarize the webpage "${state.ai.context.title}" in structured Markdown:\n1. **🎯 One-sentence takeaway**\n2. **📌 Key takeaways** (3–6 concise bullets preserving key facts/commands)\n3. **💡 Actionable insights**`
+    );
+    state.ai.messages = [{ role: 'user', content: L(`📄 总结当前网页：${state.ai.context.title}`, `📄 Summarize page: ${state.ai.context.title}`), fullPrompt: prompt }];
+    await aiRunAnswer({ clearInput: true, overrideUserPrompt: prompt });
+  }
+
+  async function directSaveAIMessageToNotion(index) {
+    const msg = state.ai?.messages?.[Number(index)];
+    const content = String(msg?.content || '').trim();
+    if (!content) return;
+    if (!state.config.databaseId || !state.config.token) {
+      toast(L('请先连接 Notion 速记库', 'Connect Notion first'), { type: 'error' });
+      return;
+    }
+    const src = state.ai.context?.url
+      ? { title: state.ai.context.title || document.title || location.hostname, url: state.ai.context.url }
+      : currentPageSource();
+    const loading = toast(L('正在存入 Notion 速记库…', 'Saving to Notion…'), { timeout: 15000 });
+    try {
+      await ensureReady({ refresh: false });
+      const rec = await createRecord('paragraph', content, src, { tags: ['AI总结'] });
+      removeToast(loading);
+      toast(L('已一键存入 Notion 速记库！', 'Saved to Notion!'), {
+        type: 'success',
+        actionLabel: L('查看', 'View'),
+        onAction: () => {
+          openPanel('records');
+          if (rec) openEdit(rec);
+        }
+      });
+    } catch (err) {
+      removeToast(loading);
+      toast(err.message || L('存入 Notion 失败', 'Failed to save to Notion'), { type: 'error' });
+    }
   }
 
   function saveAIToNotion(value) {

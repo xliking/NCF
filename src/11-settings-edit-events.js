@@ -11,10 +11,33 @@
     ui.subview.setAttribute('aria-hidden', 'false');
   }
 
+  let lastSettingsRenderKey = '';
+
+  function restoreSubviewScrollTop(savedTop) {
+    if (!(savedTop > 0) || !ui.subview) return;
+    const nextBody = ui.subview.querySelector('.subview-body');
+    if (!nextBody) return;
+    nextBody.scrollTop = savedTop;
+    requestAnimationFrame(() => {
+      if (nextBody.isConnected && Math.abs(nextBody.scrollTop - savedTop) > 2) {
+        nextBody.scrollTop = savedTop;
+      }
+    });
+  }
+
+  function updateSwitchInPlace(btn, isOn) {
+    if (!btn || !btn.classList?.contains('switch')) return false;
+    const active = Boolean(isOn);
+    btn.classList.toggle('on', active);
+    btn.setAttribute('aria-checked', String(active));
+    return true;
+  }
+
   function closeSubView() {
     state.shortcutCapture = '';
     state.settingsPage = '';
     state.settingsNavStack = [];
+    lastSettingsRenderKey = '';
     if (!ui.subview || !ui.subview.classList.contains('open')) return;
     ui.subview.classList.remove('open');
     ui.subview.setAttribute('aria-hidden', 'true');
@@ -38,28 +61,33 @@
     } else if (state.settingsPage !== nextPage && state.settingsNavStack[state.settingsNavStack.length - 1] !== state.settingsPage) {
       state.settingsNavStack.push(state.settingsPage);
     }
+    if (state.settingsPage !== nextPage) {
+      lastSettingsRenderKey = '';
+    }
     state.settingsPage = nextPage;
   }
 
   function popSettingsPageNav() {
     state.cfRuntime.docsFromPage = '';
+    lastSettingsRenderKey = '';
     const stack = Array.isArray(state.settingsNavStack) ? state.settingsNavStack : [];
     const prev = stack.length ? stack.pop() : '__SETTINGS_ROOT__';
     if (prev === '__MAIN__') {
       closeSubView();
     } else if (!prev || prev === '__SETTINGS_ROOT__') {
       state.settingsPage = '';
-      renderSettings();
+      renderSettings({ resetScroll: true });
     } else {
       state.settingsPage = prev;
-      renderSettingsCurrent();
+      renderSettingsCurrent({ resetScroll: true });
     }
   }
 
   function openSettings() {
     state.settingsPage = '';
     state.settingsNavStack = [];
-    renderSettings();
+    lastSettingsRenderKey = '';
+    renderSettings({ resetScroll: true });
     openSubView('settings');
     closeMini();
   }
@@ -388,12 +416,17 @@
     `;
   }
 
-  function renderSettingsCurrent() {
+  function renderSettingsCurrent(options = {}) {
+    const targetKey = state.settingsPage || '__ROOT__';
+    const shouldKeep = !options.resetScroll && state.view === 'settings' && lastSettingsRenderKey === targetKey;
+    const savedTop = shouldKeep ? (ui.subview?.querySelector('.subview-body')?.scrollTop || 0) : 0;
+
     if (state.settingsPage === 'blocklist') renderBlocklistSettings();
     else if (state.settingsPage === 'templates') renderTemplateSettings();
     else if (state.settingsPage === 'targets') renderSaveTargetSettings();
     else if (state.settingsPage === 'cf-core') renderCFCoreSettings();
     else if (state.settingsPage === 'cf-r2-gallery') renderCFR2GallerySettings();
+    else if (state.settingsPage === 'cf-drop') renderCFDropSettings();
     else if (state.settingsPage === 'cf-mail') renderCFMailSettings();
     else if (state.settingsPage === 'cf-mail-docs') renderCFMailDocsSettings();
     else if (state.settingsPage === 'cf-mail-inbox') renderCFMailInboxSettings();
@@ -402,19 +435,25 @@
     else if (state.settingsPage === 'cf-cron') renderCFCronSettings();
     else if (state.settingsPage === 'cf-sync') renderCFSyncSettings();
     else if (state.settingsPage === 'forwarders') renderForwardersSettings();
-    else renderSettings();
+    else renderSettings(options);
+
+    lastSettingsRenderKey = targetKey;
+    if (shouldKeep && savedTop > 0) {
+      restoreSubviewScrollTop(savedTop);
+    }
   }
 
   function refreshSettingsView() {
     const body = ui.subview?.querySelector('.subview-body');
     const top = body?.scrollTop || 0;
     renderSettingsCurrent();
-    const next = ui.subview?.querySelector('.subview-body');
-    if (next) next.scrollTop = top;
+    restoreSubviewScrollTop(top);
   }
 
-  function renderSettings() {
+  function renderSettings(options = {}) {
     if (!ui.subview) return;
+    const shouldKeep = !options.resetScroll && state.view === 'settings' && !state.settingsPage && lastSettingsRenderKey === '__ROOT__';
+    const savedTop = shouldKeep ? (ui.subview.querySelector('.subview-body')?.scrollTop || 0) : 0;
     const config = state.config;
     const connected = Boolean(config.databaseId);
     const blockedDomains = Array.isArray(config.blockedDomains) ? config.blockedDomains : [];
@@ -787,6 +826,10 @@
         ` : ''}
       </div>
     `;
+    lastSettingsRenderKey = '__ROOT__';
+    if (shouldKeep && savedTop > 0) {
+      restoreSubviewScrollTop(savedTop);
+    }
   }
 
   function editMediaGalleryInnerHTML(edit) {
@@ -1593,6 +1636,18 @@
       case 'ai-prompt':
         aiSendQuestion(element.dataset.prompt);
         break;
+      case 'ai-summarize-page':
+        summarizeCurrentPage();
+        break;
+      case 'ai-direct-save-message':
+        directSaveAIMessageToNotion(element.dataset.index);
+        break;
+      case 'toggle-immersive-translate':
+        toggleImmersivePageTranslation();
+        break;
+      case 'stop-immersive-translate':
+        stopImmersivePageTranslation({ silent: false });
+        break;
       case 'ai-retry':
         aiRunAnswer();
         break;
@@ -1724,16 +1779,20 @@
         ui.subview?.querySelector('.config-import-file')?.click();
         break;
       case 'toggle-desktop-notifications':
-        toggleDesktopNotifications();
+        toggleDesktopNotifications(element);
         break;
-      case 'toggle-streaming':
-        saveConfig({ streaming: state.config.streaming === false });
-        renderSettingsKeepScroll();
+      case 'toggle-streaming': {
+        const nextStream = state.config.streaming === false;
+        saveConfig({ streaming: nextStream });
+        if (!updateSwitchInPlace(element, nextStream)) renderSettingsKeepScroll();
         break;
-      case 'toggle-rich-selection':
-        saveConfig({ richSelection: state.config.richSelection === false });
-        renderSettingsKeepScroll();
+      }
+      case 'toggle-rich-selection': {
+        const nextRich = state.config.richSelection === false;
+        saveConfig({ richSelection: nextRich });
+        if (!updateSwitchInPlace(element, nextRich)) renderSettingsKeepScroll();
         break;
+      }
       case 'flush-queue':
         flushQueue().catch((error) => toast(error.message || L('发送失败', 'Send failed'), { type: 'error' }));
         break;
@@ -1888,19 +1947,25 @@
       case 'lightbox-open-original':
         openExternal(element.dataset.url);
         break;
-      case 'toggle-selection-popup':
-        saveConfig({ selectionPopup: !state.config.selectionPopup });
-        renderSettings();
+      case 'toggle-selection-popup': {
+        const nextPopup = !state.config.selectionPopup;
+        saveConfig({ selectionPopup: nextPopup });
+        if (!updateSwitchInPlace(element, nextPopup)) renderSettingsKeepScroll();
         break;
-      case 'toggle-auto-hide':
-        saveConfig({ autoHidePanel: !state.config.autoHidePanel });
-        renderSettings();
+      }
+      case 'toggle-auto-hide': {
+        const nextHide = !state.config.autoHidePanel;
+        saveConfig({ autoHidePanel: nextHide });
+        if (!updateSwitchInPlace(element, nextHide)) renderSettingsKeepScroll();
         break;
-      case 'toggle-orb':
-        saveConfig({ showOrb: !state.config.showOrb });
+      }
+      case 'toggle-orb': {
+        const nextOrb = !state.config.showOrb;
+        saveConfig({ showOrb: nextOrb });
         updateOrbVisibility();
-        renderSettings();
+        if (!updateSwitchInPlace(element, nextOrb)) renderSettingsKeepScroll();
         break;
+      }
       case 'refresh-records':
         refreshRecords({ silent: false });
         break;
@@ -2009,7 +2074,7 @@
         const workerToken = String(ui.subview?.querySelector('.cf-worker-token')?.value ?? state.config.cf?.workerToken ?? '').trim();
         const r2PublicBase = String(ui.subview?.querySelector('.cf-r2-base')?.value ?? state.config.cf?.r2PublicBase ?? '').trim();
         saveConfig({ cf: Object.assign({}, state.config.cf, { r2Enabled: nextR2, workerUrl, workerToken, r2PublicBase }) });
-        refreshSettingsView();
+        if (!updateSwitchInPlace(element, nextR2)) refreshSettingsView();
         break;
       }
       case 'save-cf-core': {
@@ -2059,7 +2124,7 @@
       case 'toggle-cf-auto-sync': {
         const nextAuto = state.config.cf?.autoCloudSync === false;
         saveConfig({ cf: Object.assign({}, state.config.cf, { autoCloudSync: nextAuto }) }, { fromCloudSync: true });
-        refreshSettingsView();
+        if (!updateSwitchInPlace(element, nextAuto)) refreshSettingsView();
         if (nextAuto && cfWorkerReady()) {
           pushAutoCloudSettingsNow({ silent: false });
         } else {
@@ -2173,6 +2238,8 @@
         checkScriptVersion({ silent: false });
         break;
       case 'version-install-update':
+        triggerUnifiedMultiTabUpgrade(element.dataset.url || '');
+        break;
       case 'version-open-code':
         if (element.dataset.url) openExternal(element.dataset.url);
         break;
@@ -2189,7 +2256,7 @@
         const nextPoll = state.config.cf?.mailAutoPoll === false;
         saveConfig({ cf: Object.assign({}, state.config.cf, { mailAutoPoll: nextPoll }) });
         startTempMailAutoPoll();
-        refreshSettingsView();
+        if (!updateSwitchInPlace(element, nextPoll)) refreshSettingsView();
         break;
       }
       case 'open-reminder-dialog':
@@ -2293,20 +2360,26 @@
         state.memoryDrawerOpen = !state.memoryDrawerOpen;
         refreshPageContextBanners();
         break;
-      case 'toggle-memory-wakeup':
-        saveConfig({ memoryWakeup: state.config.memoryWakeup === false });
-        refreshSettingsView();
+      case 'toggle-memory-wakeup': {
+        const nextWakeup = state.config.memoryWakeup === false;
+        saveConfig({ memoryWakeup: nextWakeup });
+        if (!updateSwitchInPlace(element, nextWakeup)) refreshSettingsView();
         break;
-      case 'toggle-image-grab':
-        saveConfig({ imageHoverGrab: state.config.imageHoverGrab === false });
-        if (state.config.imageHoverGrab === false) hideImgGrabPill();
-        refreshSettingsView();
+      }
+      case 'toggle-image-grab': {
+        const nextGrab = state.config.imageHoverGrab === false;
+        saveConfig({ imageHoverGrab: nextGrab });
+        if (!nextGrab) hideImgGrabPill();
+        if (!updateSwitchInPlace(element, nextGrab)) refreshSettingsView();
         break;
-      case 'toggle-web-highlight':
-        saveConfig({ webHighlight: state.config.webHighlight === false });
-        if (state.config.webHighlight !== false) restorePageHighlights();
-        refreshSettingsView();
+      }
+      case 'toggle-web-highlight': {
+        const nextHl = state.config.webHighlight === false;
+        saveConfig({ webHighlight: nextHl });
+        if (nextHl) restorePageHighlights();
+        if (!updateSwitchInPlace(element, nextHl)) refreshSettingsView();
         break;
+      }
       case 'set-mini-hl': {
         const col = element.dataset.color || 'yellow';
         if (col === 'off') {
@@ -2374,6 +2447,79 @@
         if (targetImg) grabWebImage(targetImg, 'r2');
         break;
       }
+      case 'grab-img-translate': {
+        const targetImg = hoveredPageImg || ui.imgGrabPill?._targetImg;
+        if (targetImg) translateWebImage(targetImg);
+        break;
+      }
+      case 'grab-img-analyze': {
+        const targetImg = hoveredPageImg || ui.imgGrabPill?._targetImg;
+        if (targetImg) analyzeWebImage(targetImg);
+        break;
+      }
+      case 'img-trans-mode': {
+        const nextMode = element.dataset.mode === 'analyze' ? 'analyze' : 'translate';
+        if (nextMode !== state.imgTranslate.mode && !state.imgTranslate.busy) {
+          runWebImageVision(state.imgTranslate.imgEl, {
+            mode: nextMode,
+            reuseImage: Boolean(state.imgTranslate.dataUrl && state.imgTranslate.file)
+          });
+        }
+        break;
+      }
+      case 'close-img-trans':
+        closeImgTransPopover();
+        break;
+      case 'img-trans-target': {
+        const nextLang = element.dataset.target || 'auto';
+        if (nextLang !== state.imgTranslate.target && !state.imgTranslate.busy) {
+          translateWebImage(state.imgTranslate.imgEl, { target: nextLang, reuseImage: true, forceRefresh: true });
+        }
+        break;
+      }
+      case 'toggle-img-trans-ocr':
+        state.imgTranslate.showOcr = !state.imgTranslate.showOcr;
+        renderImgTransPopover();
+        break;
+      case 'copy-img-trans': {
+        const outText = state.imgTranslate.mode === 'analyze'
+          ? state.imgTranslate.analysisText
+          : state.imgTranslate.translatedText;
+        if (outText) {
+          copyText(outText);
+          toast(state.imgTranslate.mode === 'analyze' ? L('图片解析总结已复制', 'Image analysis copied') : L('图片译文已复制', 'Image translation copied'), { type: 'success' });
+        }
+        break;
+      }
+      case 'copy-img-trans-ocr':
+        if (state.imgTranslate.ocrText) {
+          copyText(state.imgTranslate.ocrText);
+          toast(L('图片识别原文已复制', 'OCR source text copied'), { type: 'success' });
+        }
+        break;
+      case 'save-img-trans-notion':
+        saveTranslatedImageToNotion();
+        break;
+      case 'ask-img-trans-ai':
+        askAIAboutTranslatedImage();
+        break;
+      case 'retry-img-trans':
+        runWebImageVision(state.imgTranslate.imgEl, {
+          mode: state.imgTranslate.mode,
+          target: state.imgTranslate.target,
+          reuseImage: Boolean(state.imgTranslate.dataUrl && state.imgTranslate.file),
+          forceRefresh: true
+        });
+        break;
+      case 'img-trans-open-cf':
+        closeImgTransPopover();
+        if (!state.panelOpen) openPanel('tools', { allowDisconnected: true });
+        openCFSettingsPage('cf-core');
+        break;
+      case 'img-trans-open-settings':
+        closeImgTransPopover();
+        openAISettings('chat');
+        break;
       case 'toggle-fwd-switch': {
         const k = element.dataset.key;
         if (!k) break;
@@ -2561,6 +2707,36 @@
       case 'tools-pick-r2-file':
         ui.toolsPane?.querySelector('.tools-r2-file-input')?.click();
         break;
+      case 'tools-pick-drop-file':
+        ui.toolsPane?.querySelector('.tools-drop-file-input')?.click();
+        break;
+      case 'drop-pick-file':
+        ui.subview?.querySelector('.drop-page-file-input')?.click();
+        break;
+      case 'drop-send-text-dialog':
+        openDropTextDialog();
+        break;
+      case 'drop-refresh-list':
+        loadCFDropItems({ silent: false });
+        break;
+      case 'drop-toggle-burn':
+        state.cfRuntime.dropBurn = !state.cfRuntime.dropBurn;
+        refreshSettingsView();
+        break;
+      case 'drop-show-qr': {
+        const dropIt = (state.cfRuntime.dropItems || []).find((x) => x.id === element.dataset.id);
+        if (dropIt) openDropQrDialog(dropIt);
+        break;
+      }
+      case 'drop-copy-url':
+        if (element.dataset.url) {
+          copyText(element.dataset.url);
+          toast(L('空投下载短链已复制！', 'Airdrop link copied!'), { type: 'success' });
+        }
+        break;
+      case 'drop-delete-item':
+        confirmDeleteCFDropItem(element.dataset.id || '');
+        break;
       case 'r2-pick-upload':
         ui.subview?.querySelector('.r2-gallery-file-input')?.click();
         break;
@@ -2747,9 +2923,17 @@
 
       const themeChoice = target.closest('[data-theme-choice]');
       if (themeChoice) {
-        saveConfig({ theme: themeChoice.dataset.themeChoice });
+        const chosenTheme = themeChoice.dataset.themeChoice;
+        saveConfig({ theme: chosenTheme });
         applyTheme();
-        renderSettings();
+        const segGroup = themeChoice.closest('.segmented');
+        if (segGroup) {
+          segGroup.querySelectorAll('[data-theme-choice]').forEach((btn) => {
+            btn.classList.toggle('active', btn.dataset.themeChoice === chosenTheme);
+          });
+        } else {
+          renderSettingsKeepScroll();
+        }
         return;
       }
     });
@@ -2883,22 +3067,22 @@
     ui.root.addEventListener('change', onChange);
     ui.root.addEventListener('keydown', onRootKeyDown);
 
-    document.addEventListener('keydown', onGlobalKeyDown, true);
-    window.addEventListener('online', () => flushQueue().catch(() => {}));
+    document.addEventListener('keydown', onGlobalKeyDown, sigOpt({ capture: true }));
+    window.addEventListener('online', () => flushQueue().catch(() => {}), sigOpt());
     const flushDrafts = () => {
       saveDraftNow('composer');
       if (state.edit) saveDraftNow('edit');
     };
-    window.addEventListener('pagehide', flushDrafts);
-    window.addEventListener('beforeunload', flushDrafts);
-    document.addEventListener('pointerdown', onDocumentPointerDown, { capture: true, passive: true });
-    document.addEventListener('pointerup', onDocumentPointerUp, { capture: true, passive: true });
-    document.addEventListener('pointercancel', settleSelectionPointer, { capture: true, passive: true });
-    window.addEventListener('blur', settleSelectionPointer, { passive: true });
-    document.addEventListener('keyup', onDocumentKeyUp, true);
-    document.addEventListener('selectionchange', onDocumentSelectionChange, { capture: true, passive: true });
-    window.addEventListener('resize', onWindowResize, { passive: true });
-    window.addEventListener('scroll', onWindowScroll, { capture: true, passive: true });
+    window.addEventListener('pagehide', flushDrafts, sigOpt());
+    window.addEventListener('beforeunload', flushDrafts, sigOpt());
+    document.addEventListener('pointerdown', onDocumentPointerDown, sigOpt({ capture: true, passive: true }));
+    document.addEventListener('pointerup', onDocumentPointerUp, sigOpt({ capture: true, passive: true }));
+    document.addEventListener('pointercancel', settleSelectionPointer, sigOpt({ capture: true, passive: true }));
+    window.addEventListener('blur', settleSelectionPointer, sigOpt({ passive: true }));
+    document.addEventListener('keyup', onDocumentKeyUp, sigOpt({ capture: true }));
+    document.addEventListener('selectionchange', onDocumentSelectionChange, sigOpt({ capture: true, passive: true }));
+    window.addEventListener('resize', onWindowResize, sigOpt({ passive: true }));
+    window.addEventListener('scroll', onWindowScroll, sigOpt({ capture: true, passive: true }));
 
     try {
       const media = window.matchMedia('(prefers-color-scheme: dark)');
@@ -2907,7 +3091,7 @@
           applyTheme();
           if (state.view === 'settings') refreshSettingsView();
         }
-      });
+      }, sigOpt());
     } catch (_) {}
   }
 
@@ -3127,6 +3311,23 @@
       saveConfig({ cf: Object.assign({}, state.config.cf, { aiModel: nextModel }) });
       renderAIView();
       toast(L(`已切换 Cloudflare 免费模型：${shortCFModelLabel(nextModel)}`, `Switched to ${shortCFModelLabel(nextModel)}`), { type: 'success' });
+      return;
+    }
+
+    if (target.classList.contains('drop-ttl-select')) {
+      state.cfRuntime.dropTtl = Number(target.value ?? 86400);
+      refreshSettingsView();
+      return;
+    }
+
+    if (target.classList.contains('tools-drop-file-input') || target.classList.contains('drop-page-file-input')) {
+      const files = Array.from(target.files || []);
+      target.value = '';
+      (async () => {
+        for (const file of files) {
+          await uploadFileToCFDrop(file);
+        }
+      })();
       return;
     }
 
@@ -3393,6 +3594,12 @@
       }
     }
 
+    if (event.key === 'Escape' && state.imgTranslate?.active) {
+      event.preventDefault();
+      closeImgTransPopover();
+      return;
+    }
+
     if (event.key !== 'Escape') return;
 
     if (ui.typeSheet.classList.contains('open')) {
@@ -3509,6 +3716,7 @@
     applyOrbPosition();
     if (state.panelOpen) positionPanel();
     if (state.mini.open) positionMini();
+    if (state.imgTranslate?.active && typeof positionImgTransPopover === 'function') positionImgTransPopover();
     hideSelectionPill();
   }
 

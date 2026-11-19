@@ -467,6 +467,7 @@
 
   const mockCloud = {
     r2Objects: [],
+    drops: [],
     syncSlots: new Map(),
     shares: new Map(),
     reminders: [],
@@ -582,6 +583,52 @@
         const delKey = url.searchParams.get('key') || '';
         mockCloud.r2Objects = mockCloud.r2Objects.filter((x) => x.key !== delKey);
         return responseOptions(options, 200, { ok: true, deleted: delKey });
+      }
+      if (path === '/api/drop/upload' && method === 'POST') {
+        const dropId = Math.random().toString(36).slice(2, 10);
+        const now = Date.now();
+        let record;
+        if (body && (body.kind === 'text' || typeof body.text === 'string')) {
+          const ttlSec = Math.max(0, Number(body.ttlSeconds ?? 86400) || 0);
+          record = {
+            id: dropId,
+            kind: 'text',
+            name: String(body.title || body.text.split('\n')[0] || '文本快传').slice(0, 80),
+            size: String(body.text || '').length,
+            contentType: 'text/plain; charset=utf-8',
+            createdAt: now,
+            expiresAt: ttlSec > 0 ? now + ttlSec * 1000 : 0,
+            burnAfterRead: Boolean(body.burnAfterRead),
+            pageUrl: `https://cf.demo.local/d/${dropId}`,
+            rawUrl: `https://cf.demo.local/d/${dropId}/raw`
+          };
+        } else {
+          const rawName = decodeURIComponent(options.headers?.['X-NCF-Filename'] || 'file.zip');
+          const ttlSec = Math.max(0, Number(options.headers?.['X-NCF-TTL'] ?? 86400) || 0);
+          const burn = options.headers?.['X-NCF-Burn'] === '1';
+          record = {
+            id: dropId,
+            kind: 'file',
+            name: rawName,
+            size: options.data?.size || options.data?.byteLength || 2048,
+            contentType: options.headers?.['X-NCF-Content-Type'] || 'application/octet-stream',
+            createdAt: now,
+            expiresAt: ttlSec > 0 ? now + ttlSec * 1000 : 0,
+            burnAfterRead: burn,
+            pageUrl: `https://cf.demo.local/d/${dropId}`,
+            rawUrl: `https://cf.demo.local/d/${dropId}/raw`
+          };
+        }
+        mockCloud.drops.unshift(record);
+        return responseOptions(options, 200, { ok: true, item: record });
+      }
+      if (path === '/api/drop/list' && method === 'GET') {
+        return responseOptions(options, 200, { ok: true, items: mockCloud.drops.slice() });
+      }
+      if (path === '/api/drop/item' && method === 'DELETE') {
+        const delId = url.searchParams.get('id') || '';
+        mockCloud.drops = mockCloud.drops.filter((x) => x.id !== delId);
+        return responseOptions(options, 200, { ok: true, deleted: delId });
       }
       if (path === '/api/mail/addresses' && method === 'GET') {
         const list = Array.from(mockCloud.mailboxes.entries()).map(([address, msgs]) => ({
@@ -817,9 +864,35 @@
       }
       const messages = Array.isArray(body.messages) ? body.messages : [];
       const system = String(messages[0]?.content || '');
-      const last = String(messages[messages.length - 1]?.content || '');
+      const rawLastContent = messages[messages.length - 1]?.content;
+      const isVisionReq = Array.isArray(rawLastContent) && rawLastContent.some((p) => p && p.type === 'image_url' && String(p.image_url?.url || '').startsWith('data:image/'));
+      const last = Array.isArray(rawLastContent)
+        ? rawLastContent.map((p) => p?.text || '').join('\n')
+        : String(rawLastContent || '');
       let content;
-      if (/connection test/i.test(system)) {
+      if (isVisionReq) {
+        if (/深度解析这张图片/.test(last)) {
+          content = [
+            '1. **核心结论**：图中红框标注的通知说明 Opus 5.5 已在付费 Pro 与 Ultra 订阅中开放，且当前计划自 2026 年 11 月 18 日起停止第三方模型访问。',
+            '2. **关键细节**：',
+            '- 升级 Pro / Ultra 套餐可继续使用最新 Opus 5.5 模型；',
+            '- 建议提前调整依赖第三方模型的工作流配置。'
+          ].join('\n');
+        } else {
+          const toJapanese = /日本語/.test(last);
+          const toEnglish = /翻译为自然地道的English/.test(last);
+          content = [
+            '[[OCR]]',
+            'One of the funny reasons for the difference in vibes between the influencers and the crowd today on 6.2 Sol/Astra is that we made a lot of changes in the last 3-4 days.',
+            '[[TRANS]]',
+            toJapanese
+              ? '今日の 6.2 Sol/Astra におけるインフルエンサーと一般層の温度差の面白い理由の一つは、過去3〜4日間で多くの変更を加えたことです。'
+              : (toEnglish
+                  ? 'One interesting reason for the difference in reaction on 6.2 Sol/Astra today is the rapid improvements shipped over the past 3-4 days.'
+                  : '今天大家对 6.2 Sol/Astra 反响存在差异的一个有趣原因是：我们在过去 3-4 天内做了大量改动与优化。')
+          ].join('\n');
+        }
+      } else if (/connection test/i.test(system)) {
         content = 'OK';
       } else if (/short tags for the note|简短标签/i.test(system)) {
         content = '写作, 灵感, 产品';
@@ -827,6 +900,8 @@
         content = '真正有用的速记工具应该把记录压缩到几乎无感，同时不打断阅读与思考。';
       } else if (/Rewrite the note|改写得更清晰/i.test(system)) {
         content = '好的速记工具应该足够轻，让记录几乎不打断阅读和思考。';
+      } else if (/\[\[#0\]\]/.test(last)) {
+        content = last.replace(/\[\[#(\d+)\]\]\s*([\s\S]*?)\s*\[\[\/#\1\]\]/g, (_m, idx, txt) => `[[#${idx}]]【译】${txt.trim()}[[/#${idx}]]`);
       } else if (/professional translator/i.test(system)) {
         content = String(last).trim().toLowerCase() === 'hello'
           ? '你好'

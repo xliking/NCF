@@ -4,7 +4,7 @@
 // @namespace    https://github.com/xliking/Notion_Quick_Capture
 // @homepage     https://github.com/xliking/Notion_Quick_Capture
 // @supportURL   https://github.com/xliking/Notion_Quick_Capture/issues
-// @version      1.2.7
+// @version      1.3.5
 // @updateURL    https://nqc.mcxlike.com/notion-quick-capture.user.js
 // @downloadURL  https://nqc.mcxlike.com/notion-quick-capture.user.js
 // @description  NCF（Notion × Cloudflare）一体化网页知识与云端效率工作台：网页划词存入 Notion、临时/永久原位高亮、断点续读书签、零配置 Cloudflare 免费 AI 流式问答与翻译、R2 永久图床管理、CF 临时邮箱接码（含 HTML 转译与开放 API）、全部设置自动云端持久化、Cron 多渠道定时推送与每日日报、阅后即焚短链、Linux.do 整帖归档及 Obsidian/飞书/企微/TG/Anki 联动。
@@ -23,6 +23,7 @@
 // @grant        GM_setValue
 // @grant        GM_deleteValue
 // @grant        GM_addValueChangeListener
+// @grant        GM_removeValueChangeListener
 // @grant        GM_openInTab
 // @grant        GM_info
 // @grant        GM_setClipboard
@@ -55,13 +56,16 @@
   const APP = Object.freeze({
     name: 'NCF',
     shortName: 'NCF',
-    version: '1.2.7',
+    version: '1.3.5',
     defaultUpdateOrigin: 'https://nqc.mcxlike.com',
     notionVersion: '2022-06-28',
     apiBase: 'https://api.notion.com/v1',
     storageKey: 'nqc.config.v1',
     vaultKey: 'ncf.core.credentials.v1',
     perfKey: 'ncf.perf.state.v1',
+    hotBundleKey: 'ncf.hot.bundle.v1',
+    syncReloadKey: 'ncf.sync.reload.v1',
+    highestVerKey: 'ncf.highest.version.v1',
     notionConfigTitle: '⚙️ NCF 系统配置',
     cacheKey: 'nqc.cache.v1',
     draftKey: 'nqc.drafts.v1',
@@ -78,7 +82,7 @@
 
   const CF_FREE_MODELS = Object.freeze([
     ['@cf/meta/llama-3.3-70b-instruct-fp8-fast', 'Llama 3.3 70B Fast（通用问答与中文总结推荐）'],
-    ['@cf/meta/llama-4-scout-17b-16e-instruct', 'Llama 4 Scout 17B（极速划词翻译推荐）'],
+    ['@cf/meta/llama-4-scout-17b-16e-instruct', 'Llama 4 Scout 17B（极速划词与多模态图片翻译推荐）'],
     ['@cf/qwen/qwen3-30b-a3b-fp8', 'Qwen 3 30B FP8（千问中文增强）'],
     ['@cf/qwen/qwen2.5-coder-32b-instruct', 'Qwen 2.5 Coder 32B（代码专精）'],
     ['@cf/mistralai/mistral-small-3.1-24b-instruct', 'Mistral Small 3.1 24B（长上下文）']
@@ -208,6 +212,9 @@
 
   const DEMO = Boolean(window.__NQC_DEMO__);
   const HOST_ID = APP.hostId;
+  const lifecycleController = typeof AbortController === 'function' ? new AbortController() : null;
+  const lifecycleSignal = lifecycleController?.signal;
+  const sigOpt = (opts = {}) => (lifecycleSignal ? Object.assign({}, opts, { signal: lifecycleSignal }) : opts);
 
   function L(zh, en) {
     return state.config?.language === 'en' ? en : zh;
@@ -850,7 +857,9 @@
     share: '<circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="m8.3 13.3 7.4 4.4M15.7 6.3l-7.4 4.4"/>',
     highlight: '<path d="m14.5 4.5 5 5-9.5 9.5H5v-5l9.5-9.5Z"/><path d="M4 21h16"/>',
     bolt: '<path d="M13 2.5 4.5 13.5h6.5l-1 8 9.5-11h-6.5l1-8Z"/>',
-    pin: '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 1 1 0 0 0 1-1V4a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v1a1 1 0 0 0 1 1 1 1 0 0 1 1 1v3.76Z"/>'
+    pin: '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 1 1 0 0 0 1-1V4a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v1a1 1 0 0 0 1 1 1 1 0 0 1 1 1v3.76Z"/>',
+    qrcode: '<rect x="3.5" y="3.5" width="7" height="7" rx="1.2"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.2"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.2"/><path d="M6.5 6.5h1M16.5 6.5h1M6.5 16.5h1M13.5 13.5h3v3h-3zM18.5 13.5v2M14 19.5h6.5v-3"/>',
+    airdrop: '<path d="M12 3v11M8 8l4-5 4 5"/><path d="M4.5 14.5v4a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-4"/>'
   };
 
   function icon(name, size = 18, className = '') {
@@ -1878,6 +1887,7 @@
   }
 
   let suppressStorageSync = false;
+  let lastSelfSavedConfigRaw = '';
 
   function saveConfig(patch, options = {}) {
     // Merge against latest stored config first so concurrent edits in other
@@ -1891,6 +1901,7 @@
       stampedPatch.configUpdatedAt = Date.now();
     }
     state.config = normalizeConfigObject(Object.assign({}, base, state.config, stampedPatch));
+    lastSelfSavedConfigRaw = JSON.stringify(state.config);
     suppressStorageSync = true;
     try {
       storage.set(APP.storageKey, state.config);
@@ -2024,6 +2035,10 @@
     if (!parsed) return;
 
     if (key === APP.storageKey) {
+      const incomingRaw = typeof rawNewValue === 'string' ? rawNewValue : JSON.stringify(parsed);
+      if (lastSelfSavedConfigRaw && incomingRaw === lastSelfSavedConfigRaw) {
+        return;
+      }
       const prevDb = state.config.databaseId;
       const prevToken = state.config.token;
       const prevLang = state.config.language;
@@ -2074,24 +2089,60 @@
       state.pageStore = parsed;
       if (typeof restorePageHighlights === 'function') restorePageHighlights();
       if (typeof refreshPageContextBanners === 'function') refreshPageContextBanners();
+      return;
+    }
+
+    if (key === APP.hotBundleKey && parsed && typeof parsed === 'object') {
+      if (typeof handleRemoteHotBundleEvent === 'function') handleRemoteHotBundleEvent(parsed);
+      return;
+    }
+
+    if (key === APP.syncReloadKey && parsed && typeof parsed === 'object') {
+      if (typeof handleRemoteSyncReloadEvent === 'function') handleRemoteSyncReloadEvent(parsed);
+      return;
+    }
+
+    if (key === APP.highestVerKey && typeof parsed === 'string') {
+      if (typeof handleRemoteHighestVersionEvent === 'function') handleRemoteHighestVersionEvent(parsed);
+    }
+  }
+
+  const gmSyncListenerIds = [];
+
+  function teardownStorageSync() {
+    if (typeof GM_removeValueChangeListener === 'function') {
+      while (gmSyncListenerIds.length) {
+        const id = gmSyncListenerIds.pop();
+        try { GM_removeValueChangeListener(id); } catch (_) {}
+      }
     }
   }
 
   function setupStorageSync() {
-    const keys = [APP.storageKey, APP.metaKey, APP.queueKey, APP.cacheKey, APP.highlightsKey];
+    const keys = [
+      APP.storageKey,
+      APP.metaKey,
+      APP.queueKey,
+      APP.cacheKey,
+      APP.highlightsKey,
+      APP.hotBundleKey,
+      APP.syncReloadKey,
+      APP.highestVerKey
+    ];
     if (typeof GM_addValueChangeListener === 'function') {
       for (const key of keys) {
         try {
-          GM_addValueChangeListener(key, (_name, _oldVal, newVal, remote) => {
-            if (remote !== false) handleExternalStorageChange(key, newVal);
+          const listenerId = GM_addValueChangeListener(key, (_name, _oldVal, newVal, remote) => {
+            if (!suppressStorageSync && remote !== false) handleExternalStorageChange(key, newVal);
           });
+          if (listenerId != null) gmSyncListenerIds.push(listenerId);
         } catch (_) {}
       }
     }
     window.addEventListener('storage', (event) => {
       if (!event.key || !event.key.startsWith('nqc:')) return;
       handleExternalStorageChange(event.key.slice(4), event.newValue);
-    });
+    }, sigOpt({ passive: true }));
   }
 
   function metaFor(recordId) {
@@ -3036,6 +3087,12 @@
       lastR2Key: '',
       lastR2Url: '',
       lastR2Markdown: '',
+      dropItems: [],
+      dropLoaded: false,
+      dropBusy: false,
+      lastDrop: null,
+      dropTtl: 86400,
+      dropBurn: false,
       mailMessages: [],
       mailCounts: {},
       mailAddrsLoaded: false,
@@ -3083,6 +3140,35 @@
     connecting: false,
     panelOpen: false,
     panelDragging: false,
+    immersiveTranslate: {
+      active: false,
+      busy: false,
+      target: 'zh-CHS',
+      total: 0,
+      done: 0,
+      runId: 0
+    },
+    imgTranslate: {
+      active: false,
+      busy: false,
+      mode: 'translate',
+      stage: '',
+      seq: 0,
+      target: 'auto',
+      translatedLang: '',
+      ocrText: '',
+      translatedText: '',
+      analysisText: '',
+      showOcr: false,
+      error: '',
+      missingConfig: false,
+      file: null,
+      dataUrl: '',
+      imgEl: null,
+      rect: null,
+      pos: null,
+      savingNotion: false
+    },
     tab: 'capture',
     view: 'main',
     settingsPage: '',
@@ -5312,6 +5398,7 @@
     .bookmark-resume-banner[hidden],
     .memory-drawer[hidden],
     .img-grab-pill[hidden],
+    .img-trans-popover[hidden],
     .hl-popover[hidden] {
       display: none !important;
     }
@@ -5721,6 +5808,359 @@
 
     .img-grab-pill button:hover {
       background: rgba(255, 255, 255, 0.16);
+    }
+
+    .img-grab-pill .pill-sep {
+      width: 1px;
+      height: 12px;
+      background: rgba(255, 255, 255, 0.18);
+      flex-shrink: 0;
+    }
+
+    .img-trans-popover {
+      position: fixed;
+      z-index: 96;
+      width: 364px;
+      max-width: calc(100vw - 20px);
+      border-radius: 15px;
+      background: var(--paper);
+      border: 1px solid var(--line-strong);
+      pointer-events: auto;
+      box-shadow: var(--shadow-panel);
+      color: var(--ink);
+      overflow: hidden;
+      font-size: 12.5px;
+    }
+
+    .img-trans-head {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--line);
+      background: var(--surface);
+      cursor: grab;
+      user-select: none;
+    }
+
+    .img-trans-head:active {
+      cursor: grabbing;
+    }
+
+    .img-trans-modes {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 2px;
+      border-radius: 8px;
+      background: var(--hover);
+    }
+
+    .img-trans-mode {
+      height: 22px;
+      padding: 0 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 660;
+      color: var(--ink-2);
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      white-space: nowrap;
+    }
+
+    .img-trans-mode:hover {
+      color: var(--ink);
+    }
+
+    .img-trans-mode.active {
+      background: var(--card);
+      color: var(--ink);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.09);
+    }
+
+    .img-trans-mode.active svg {
+      color: var(--accent);
+    }
+
+    .img-vision-bar {
+      position: relative;
+      height: 2.5px;
+      width: 100%;
+      background: var(--accent-soft);
+      overflow: hidden;
+    }
+
+    .img-vision-bar-fill {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 42%;
+      border-radius: 99px;
+      background: linear-gradient(90deg, transparent, var(--accent), transparent);
+      animation: nqcVisionSlide 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    }
+
+    @keyframes nqcVisionSlide {
+      0% { left: -45%; }
+      100% { left: 105%; }
+    }
+
+    @keyframes nqcVisionSpin {
+      to { transform: rotate(360deg); }
+    }
+
+    @keyframes nqcVisionShimmer {
+      0% { background-position: 200% 0; }
+      100% { background-position: -200% 0; }
+    }
+
+    .img-vision-loading {
+      padding: 8px 2px 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .img-vision-loading-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .img-vision-ring {
+      position: relative;
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      border: 2.2px solid var(--accent-soft);
+      border-top-color: var(--accent);
+      border-right-color: var(--accent);
+      animation: nqcVisionSpin 0.72s linear infinite;
+      flex-shrink: 0;
+    }
+
+    .img-vision-stage-title {
+      font-size: 12.5px;
+      font-weight: 650;
+      color: var(--ink);
+      line-height: 1.35;
+    }
+
+    .img-vision-stage-sub {
+      font-size: 10.8px;
+      color: var(--ink-3);
+      margin-top: 2px;
+      line-height: 1.35;
+    }
+
+    .img-vision-skels {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .img-vision-skel {
+      height: 9px;
+      border-radius: 5px;
+      background: linear-gradient(90deg, var(--hover) 20%, var(--accent-soft) 50%, var(--hover) 80%);
+      background-size: 220% 100%;
+      animation: nqcVisionShimmer 1.35s ease-in-out infinite;
+    }
+
+    .img-vision-error {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 10px 11px;
+      border-radius: 10px;
+      background: rgba(212, 76, 71, 0.08);
+      border: 1px solid rgba(212, 76, 71, 0.24);
+      color: var(--ink);
+      font-size: 11.8px;
+      line-height: 1.55;
+    }
+
+    .img-vision-error > svg {
+      color: var(--red);
+      flex-shrink: 0;
+      margin-top: 2px;
+    }
+
+    .img-trans-md {
+      color: var(--ink);
+      font-size: 12.6px;
+      line-height: 1.65;
+      white-space: pre-wrap;
+      word-break: break-word;
+      user-select: text;
+    }
+
+    .img-trans-md strong {
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .img-trans-md code {
+      padding: 1px 5px;
+      border-radius: 5px;
+      background: var(--hover);
+      font-family: var(--mono);
+      font-size: 11.5px;
+    }
+
+    .img-trans-kicker {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11.5px;
+      font-weight: 680;
+      color: var(--ink);
+      white-space: nowrap;
+    }
+
+    .img-trans-kicker svg {
+      color: var(--accent);
+    }
+
+    .img-trans-langs {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      margin-left: auto;
+      padding: 2px;
+      border-radius: 7px;
+      background: var(--hover);
+    }
+
+    .img-trans-lang {
+      height: 20px;
+      padding: 0 6px;
+      border-radius: 5px;
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--ink-2);
+    }
+
+    .img-trans-lang:hover {
+      color: var(--ink);
+    }
+
+    .img-trans-lang.active {
+      background: var(--card);
+      color: var(--ink);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+
+    .img-trans-close {
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--ink-3);
+      flex-shrink: 0;
+    }
+
+    .img-trans-close:hover {
+      background: var(--hover);
+      color: var(--ink);
+    }
+
+    .img-trans-body {
+      padding: 11px 13px;
+      max-height: 280px;
+      overflow-y: auto;
+      line-height: 1.62;
+    }
+
+    .img-trans-text {
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: var(--ink);
+      font-size: 12.8px;
+      user-select: text;
+    }
+
+    .img-trans-ocr-wrap {
+      margin-top: 9px;
+      padding-top: 8px;
+      border-top: 1px dashed var(--line);
+    }
+
+    .img-trans-ocr-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-3);
+      padding: 2px 0;
+    }
+
+    .img-trans-ocr-toggle:hover {
+      color: var(--ink);
+    }
+
+    .img-trans-ocr-box {
+      margin-top: 6px;
+      padding: 8px 9px;
+      border-radius: 9px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      font-size: 11.5px;
+      line-height: 1.5;
+      color: var(--ink-2);
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 120px;
+      overflow-y: auto;
+      user-select: text;
+    }
+
+    .img-trans-foot {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      padding: 7px 10px;
+      border-top: 1px solid var(--line);
+      background: var(--surface);
+      flex-wrap: wrap;
+    }
+
+    .img-trans-btn {
+      height: 25px;
+      padding: 0 8px;
+      border-radius: 7px;
+      border: 1px solid var(--line);
+      background: var(--card);
+      color: var(--ink);
+      font-size: 11px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .img-trans-btn:hover:not(:disabled) {
+      background: var(--hover);
+      border-color: var(--line-strong);
+    }
+
+    .img-trans-btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+
+    .img-trans-btn.primary:hover:not(:disabled) {
+      filter: brightness(0.95);
+    }
+
+    .img-trans-btn:disabled {
+      opacity: 0.55;
+      cursor: default;
     }
 
     .hl-popover {
@@ -10351,6 +10791,102 @@
       border-color: rgba(221, 104, 72, 0.4);
       color: var(--ink);
     }
+
+    /* Immersive Bilingual Translation Floating Pill */
+    .imm-float-bar {
+      position: fixed;
+      left: 18px;
+      bottom: 18px;
+      z-index: 2147483644;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 8px 6px 12px;
+      border-radius: 999px;
+      background: var(--panel-solid);
+      color: var(--ink);
+      border: 1px solid var(--line-strong);
+      box-shadow: 0 12px 32px -10px rgba(20, 16, 12, 0.28);
+      font-size: 12px;
+      font-weight: 600;
+      pointer-events: auto;
+    }
+
+    .imm-float-bar[hidden] {
+      display: none !important;
+    }
+
+    .imm-stop-btn {
+      height: 24px;
+      padding: 0 9px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent-strong);
+      font-size: 11px;
+      font-weight: 650;
+      transition: filter 120ms ease;
+    }
+
+    .imm-stop-btn:hover {
+      filter: brightness(0.95);
+    }
+
+    /* R2 Cross-Device Airdrop QR Card */
+    .drop-qr-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      padding: 14px 12px;
+      border-radius: 14px;
+      background: var(--card);
+      border: 1px solid var(--line);
+      text-align: center;
+    }
+
+    .drop-qr-svg {
+      width: 164px;
+      height: 164px;
+      padding: 8px;
+      border-radius: 12px;
+      background: #ffffff;
+      border: 1px solid rgba(0, 0, 0, 0.08);
+      display: grid;
+      place-items: center;
+    }
+
+    .drop-qr-svg svg {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    .drop-item-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .drop-item-row .row-main {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .drop-item-actions {
+      margin-left: auto;
+      display: inline-flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 5px;
+      flex: none;
+    }
+
+    .drop-item-row:last-child {
+      border-bottom: none;
+    }
   `;
 
   // ---------------------------------------------------------------------------
@@ -10595,7 +11131,6 @@
   function setLanguage(language) {
     const next = language === 'en' ? 'en' : 'zh';
     if (state.config.language === next) {
-      renderSettings();
       return;
     }
     saveConfig({ language: next });
@@ -11056,7 +11591,9 @@
       <div class="lightbox-overlay" aria-hidden="true" role="dialog" aria-modal="true" aria-label="图片预览"></div>
 
       <div class="img-grab-pill" hidden></div>
+      <div class="img-trans-popover" hidden></div>
       <div class="hl-popover" hidden></div>
+      <div class="imm-float-bar" data-imm-bar hidden></div>
 
       <div class="toasts" aria-live="polite" aria-atomic="false"></div>
     `;
@@ -11130,7 +11667,9 @@
       reminderLabel: root.querySelector('[data-reminder-label]'),
       miniHlPicker: root.querySelector('[data-mini-hl-picker]'),
       imgGrabPill: root.querySelector('.img-grab-pill'),
+      imgTransPopover: root.querySelector('.img-trans-popover'),
       hlPopover: root.querySelector('.hl-popover'),
+      immBar: root.querySelector('[data-imm-bar]'),
       blockOptions: root.querySelector('.block-options'),
       codeLanguage: root.querySelector('.code-language'),
       codeLanguageWrap: root.querySelector('[data-code-language]'),
@@ -12880,14 +13419,17 @@
     const tags = Array.isArray(options.tags) ? options.tags : parseTags(options.tags || '');
     const favorite = Boolean(options.favorite);
 
-    const blocks = Array.isArray(options.prebuiltBlocks) && options.prebuiltBlocks.length
+    const baseBlocks = Array.isArray(options.prebuiltBlocks) && options.prebuiltBlocks.length
       ? options.prebuiltBlocks
       : hasFile
-        ? [buildBlock('image', content, { fileUploadId, hasUploadedFileName: !content })]
+        ? [buildBlock('image', String(options.imageCaption ?? content).slice(0, 200), { fileUploadId, hasUploadedFileName: !content })]
         : buildBlocks(type.id, contentForRecord, {
             language: options.language || state.composer.language || 'plain text',
             checked: Boolean(options.checked)
           });
+    const blocks = Array.isArray(options.extraBlocks) && options.extraBlocks.length
+      ? baseBlocks.concat(options.extraBlocks)
+      : baseBlocks;
 
     const { properties } = propertyPayload(state.schema, type, contentForRecord, source, {
       language: options.language || state.composer.language || 'plain text',
@@ -14712,6 +15254,9 @@
           <button class="btn-secondary" data-action="ai-translate" ${!ready || busy ? 'disabled' : ''}>
             ${busy ? '<span class="spinner"></span> 翻译中' : `${icon('refresh', 13)} ${result ? '重新翻译' : ai.translation.error ? '重试翻译' : '开始翻译'}`}
           </button>
+          <button class="btn-secondary" type="button" data-action="toggle-immersive-translate" ${!ready ? 'disabled' : ''} title="${L('将当前网页正文按段落原位插入双语对照译文（自动跳过代码块）', 'Translate entire webpage paragraph-by-paragraph in place')}">
+            ${icon('globe', 13)} ${state.immersiveTranslate?.active ? L('恢复原文', 'Restore original') : L('整页双语对照', 'Bilingual page')}
+          </button>
           <div class="flex-spacer"></div>
           <button class="btn-primary accent" data-action="ai-save-translation" ${result ? '' : 'disabled'}>
             ${icon('database', 13)} 存为速记
@@ -14756,6 +15301,7 @@
           <div class="ai-empty-title">${hasContext ? L('关于这段内容，想知道什么？', 'What would you like to know?') : L('问点什么', 'Ask anything')}</div>
           <div class="ai-empty-copy">${hasContext ? L('已带上选中的文字作为上下文，可以直接提问或追问。', 'Selected text is attached as context. Ask a question or follow up.') : L('选中网页文字后再打开，会自动带上上下文。', 'Select text before opening to include it as context.')}</div>
           <div class="ai-prompts">
+            ${!hasContext ? `<button class="ai-prompt" style="border-color:rgba(221,104,72,0.45);background:var(--accent-soft);color:var(--accent-strong);font-weight:650" data-action="ai-summarize-page">${icon('sparkle', 12)} ${L('✨ 总结当前网页', '✨ Summarize this page')}</button>` : ''}
             ${prompts.map((item) => `<button class="ai-prompt" data-action="ai-prompt" data-prompt="${escapeAttr(L(item.prompt, item.promptEn))}">${L(item.label, item.labelEn)}</button>`).join('')}
           </div>
         </div>
@@ -14781,7 +15327,8 @@
           ${cites}
           <div class="ai-msg-actions">
             <button class="ai-mini-btn" data-action="ai-copy-message" data-index="${index}">${icon('copy', 11)} 复制</button>
-            <button class="ai-mini-btn" data-action="ai-save-message" data-index="${index}">${icon('database', 11)} 存为速记</button>
+            <button class="ai-mini-btn" style="color:var(--accent-strong);font-weight:620" data-action="ai-direct-save-message" data-index="${index}">${icon('bolt', 11)} 直存 Notion</button>
+            <button class="ai-mini-btn" data-action="ai-save-message" data-index="${index}">${icon('database', 11)} 编辑后存</button>
           </div>
         </div>
       `;
@@ -14822,10 +15369,13 @@
         ${inner}
       </div>
       <div class="ai-rag-row" style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">
-        <button class="ai-rag-chip${useNotesOn ? ' on' : ''}" type="button" data-action="toggle-ask-notes" aria-pressed="${useNotesOn}" title="${L('开启后提问时会自动检索你的 Notion 速记库作为参考上下文', 'Retrieve relevant notes from your Notion database when answering')}">
-          ${icon('database', 11)}
-          <span>${L('结合我的速记库', 'Ask my notes')}${useNotesOn ? ' · ON' : ''}</span>
-        </button>
+        <div style="display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap">
+          <button class="ai-rag-chip${useNotesOn ? ' on' : ''}" type="button" data-action="toggle-ask-notes" aria-pressed="${useNotesOn}" title="${L('开启后提问时会自动检索你的 Notion 速记库作为参考上下文', 'Retrieve relevant notes from your Notion database when answering')}">
+            ${icon('database', 11)}
+            <span>${L('结合我的速记库', 'Ask my notes')}${useNotesOn ? ' · ON' : ''}</span>
+          </button>
+          ${ready ? `<button class="ai-rag-chip" type="button" data-action="ai-summarize-page" title="${L('自动提取当前网页正文并生成结构化精读总结', 'Extract & summarize current webpage')}">${icon('page', 11)}<span>${L('总结本页', 'Summarize page')}</span></button>` : ''}
+        </div>
         ${effCfg._viaCFWorker ? `
           <select class="ai-cf-quick-model" title="${L('切换 Cloudflare 免费 AI 模型', 'Switch Cloudflare free AI model')}" aria-label="Cloudflare 免费模型">
             ${CF_FREE_MODELS.map(([mId, mLabel]) => `<option value="${escapeAttr(mId)}" ${mId === effCfg.model ? 'selected' : ''}>☁️ ${escapeHTML(mLabel.split('（')[0].trim())}</option>`).join('')}
@@ -14897,9 +15447,12 @@
     }, 40);
   }
 
-  function renderAISettings() {
+  function renderAISettings(options = {}) {
     if (!ui.subview) return;
     const ai = state.ai;
+    const prevTop = (!options.resetScroll && state.view === 'ai' && ai.view === 'settings')
+      ? (ui.subview.querySelector('.subview-body')?.scrollTop || 0)
+      : 0;
     ai.view = 'settings';
     const count = (aiConfigReady('translate') ? 1 : 0) + (aiConfigReady('general') ? 1 : 0);
     const cards = ['translate', 'general'].map((kind) => {
@@ -14940,6 +15493,15 @@
         ${cards}
       </div>
     `;
+    if (prevTop > 0) {
+      const nextBody = ui.subview.querySelector('.subview-body');
+      if (nextBody) {
+        nextBody.scrollTop = prevTop;
+        requestAnimationFrame(() => {
+          if (nextBody.isConnected && nextBody.scrollTop === 0) nextBody.scrollTop = prevTop;
+        });
+      }
+    }
   }
 
   function renderAIModelForm(options = {}) {
@@ -15459,15 +16021,20 @@
   function aiQuestionMessages(retrievedNotes = []) {
     const history = state.ai.messages.slice(-20).map((message) => ({
       role: message.role,
-      content: message.content
+      content: message.fullPrompt || message.content
     }));
     return [{ role: 'system', content: aiSystemPrompt(retrievedNotes) }, ...history];
   }
 
-  async function toggleDesktopNotifications() {
+  async function toggleDesktopNotifications(btnEl) {
     if (state.config.desktopNotifications) {
       saveConfig({ desktopNotifications: false });
-      renderSettings();
+      if (btnEl && btnEl.classList?.contains('switch')) {
+        btnEl.classList.remove('on');
+        btnEl.setAttribute('aria-checked', 'false');
+      } else {
+        refreshSettingsView();
+      }
       return;
     }
     if (!('Notification' in window)) {
@@ -15487,7 +16054,12 @@
       return;
     }
     saveConfig({ desktopNotifications: true });
-    renderSettings();
+    if (btnEl && btnEl.classList?.contains('switch')) {
+      btnEl.classList.add('on');
+      btnEl.setAttribute('aria-checked', 'true');
+    } else {
+      refreshSettingsView();
+    }
     toast(L('桌面通知已开启', 'Desktop notifications enabled'), { type: 'success' });
   }
 
@@ -15647,6 +16219,63 @@
       activeAskInput.style.height = '';
     }
     await aiRunAnswer({ clearInput: true });
+  }
+
+  async function summarizeCurrentPage() {
+    if (!aiConfigReady('general')) {
+      openAISettings('chat');
+      toast(L('请先连接 Cloudflare Worker 或配置 AI 模型', 'Configure AI or CF Worker first'), { type: 'error' });
+      return;
+    }
+    const extracted = typeof extractReadablePageContent === 'function'
+      ? extractReadablePageContent(11500)
+      : { title: document.title || location.hostname, url: location.href, text: String(document.body?.innerText || '').trim().slice(0, 10000) };
+    if (!extracted.text || extracted.text.length < 20) {
+      toast(L('当前页面可提取的正文内容过少', 'Not enough readable content on this page'), { type: 'error' });
+      return;
+    }
+    openAIWorkspace('ask', { text: extracted.text });
+    state.ai.context = {
+      text: extracted.text,
+      title: extracted.title || document.title || location.hostname,
+      url: extracted.url || location.href
+    };
+    const prompt = L(
+      `请精读并总结当前网页《${state.ai.context.title}》的核心内容，输出清晰的 Markdown 结构：\n1. **🎯 一句话核心结论**\n2. **📌 关键要点提炼**（3~6 条高密度要点，保留关键数据、命令或专有名词）\n3. **💡 核心价值 / 行动建议**`,
+      `Summarize the webpage "${state.ai.context.title}" in structured Markdown:\n1. **🎯 One-sentence takeaway**\n2. **📌 Key takeaways** (3–6 concise bullets preserving key facts/commands)\n3. **💡 Actionable insights**`
+    );
+    state.ai.messages = [{ role: 'user', content: L(`📄 总结当前网页：${state.ai.context.title}`, `📄 Summarize page: ${state.ai.context.title}`), fullPrompt: prompt }];
+    await aiRunAnswer({ clearInput: true, overrideUserPrompt: prompt });
+  }
+
+  async function directSaveAIMessageToNotion(index) {
+    const msg = state.ai?.messages?.[Number(index)];
+    const content = String(msg?.content || '').trim();
+    if (!content) return;
+    if (!state.config.databaseId || !state.config.token) {
+      toast(L('请先连接 Notion 速记库', 'Connect Notion first'), { type: 'error' });
+      return;
+    }
+    const src = state.ai.context?.url
+      ? { title: state.ai.context.title || document.title || location.hostname, url: state.ai.context.url }
+      : currentPageSource();
+    const loading = toast(L('正在存入 Notion 速记库…', 'Saving to Notion…'), { timeout: 15000 });
+    try {
+      await ensureReady({ refresh: false });
+      const rec = await createRecord('paragraph', content, src, { tags: ['AI总结'] });
+      removeToast(loading);
+      toast(L('已一键存入 Notion 速记库！', 'Saved to Notion!'), {
+        type: 'success',
+        actionLabel: L('查看', 'View'),
+        onAction: () => {
+          openPanel('records');
+          if (rec) openEdit(rec);
+        }
+      });
+    } catch (err) {
+      removeToast(loading);
+      toast(err.message || L('存入 Notion 失败', 'Failed to save to Notion'), { type: 'error' });
+    }
   }
 
   function saveAIToNotion(value) {
@@ -15873,10 +16502,33 @@
     ui.subview.setAttribute('aria-hidden', 'false');
   }
 
+  let lastSettingsRenderKey = '';
+
+  function restoreSubviewScrollTop(savedTop) {
+    if (!(savedTop > 0) || !ui.subview) return;
+    const nextBody = ui.subview.querySelector('.subview-body');
+    if (!nextBody) return;
+    nextBody.scrollTop = savedTop;
+    requestAnimationFrame(() => {
+      if (nextBody.isConnected && Math.abs(nextBody.scrollTop - savedTop) > 2) {
+        nextBody.scrollTop = savedTop;
+      }
+    });
+  }
+
+  function updateSwitchInPlace(btn, isOn) {
+    if (!btn || !btn.classList?.contains('switch')) return false;
+    const active = Boolean(isOn);
+    btn.classList.toggle('on', active);
+    btn.setAttribute('aria-checked', String(active));
+    return true;
+  }
+
   function closeSubView() {
     state.shortcutCapture = '';
     state.settingsPage = '';
     state.settingsNavStack = [];
+    lastSettingsRenderKey = '';
     if (!ui.subview || !ui.subview.classList.contains('open')) return;
     ui.subview.classList.remove('open');
     ui.subview.setAttribute('aria-hidden', 'true');
@@ -15900,28 +16552,33 @@
     } else if (state.settingsPage !== nextPage && state.settingsNavStack[state.settingsNavStack.length - 1] !== state.settingsPage) {
       state.settingsNavStack.push(state.settingsPage);
     }
+    if (state.settingsPage !== nextPage) {
+      lastSettingsRenderKey = '';
+    }
     state.settingsPage = nextPage;
   }
 
   function popSettingsPageNav() {
     state.cfRuntime.docsFromPage = '';
+    lastSettingsRenderKey = '';
     const stack = Array.isArray(state.settingsNavStack) ? state.settingsNavStack : [];
     const prev = stack.length ? stack.pop() : '__SETTINGS_ROOT__';
     if (prev === '__MAIN__') {
       closeSubView();
     } else if (!prev || prev === '__SETTINGS_ROOT__') {
       state.settingsPage = '';
-      renderSettings();
+      renderSettings({ resetScroll: true });
     } else {
       state.settingsPage = prev;
-      renderSettingsCurrent();
+      renderSettingsCurrent({ resetScroll: true });
     }
   }
 
   function openSettings() {
     state.settingsPage = '';
     state.settingsNavStack = [];
-    renderSettings();
+    lastSettingsRenderKey = '';
+    renderSettings({ resetScroll: true });
     openSubView('settings');
     closeMini();
   }
@@ -16250,12 +16907,17 @@
     `;
   }
 
-  function renderSettingsCurrent() {
+  function renderSettingsCurrent(options = {}) {
+    const targetKey = state.settingsPage || '__ROOT__';
+    const shouldKeep = !options.resetScroll && state.view === 'settings' && lastSettingsRenderKey === targetKey;
+    const savedTop = shouldKeep ? (ui.subview?.querySelector('.subview-body')?.scrollTop || 0) : 0;
+
     if (state.settingsPage === 'blocklist') renderBlocklistSettings();
     else if (state.settingsPage === 'templates') renderTemplateSettings();
     else if (state.settingsPage === 'targets') renderSaveTargetSettings();
     else if (state.settingsPage === 'cf-core') renderCFCoreSettings();
     else if (state.settingsPage === 'cf-r2-gallery') renderCFR2GallerySettings();
+    else if (state.settingsPage === 'cf-drop') renderCFDropSettings();
     else if (state.settingsPage === 'cf-mail') renderCFMailSettings();
     else if (state.settingsPage === 'cf-mail-docs') renderCFMailDocsSettings();
     else if (state.settingsPage === 'cf-mail-inbox') renderCFMailInboxSettings();
@@ -16264,19 +16926,25 @@
     else if (state.settingsPage === 'cf-cron') renderCFCronSettings();
     else if (state.settingsPage === 'cf-sync') renderCFSyncSettings();
     else if (state.settingsPage === 'forwarders') renderForwardersSettings();
-    else renderSettings();
+    else renderSettings(options);
+
+    lastSettingsRenderKey = targetKey;
+    if (shouldKeep && savedTop > 0) {
+      restoreSubviewScrollTop(savedTop);
+    }
   }
 
   function refreshSettingsView() {
     const body = ui.subview?.querySelector('.subview-body');
     const top = body?.scrollTop || 0;
     renderSettingsCurrent();
-    const next = ui.subview?.querySelector('.subview-body');
-    if (next) next.scrollTop = top;
+    restoreSubviewScrollTop(top);
   }
 
-  function renderSettings() {
+  function renderSettings(options = {}) {
     if (!ui.subview) return;
+    const shouldKeep = !options.resetScroll && state.view === 'settings' && !state.settingsPage && lastSettingsRenderKey === '__ROOT__';
+    const savedTop = shouldKeep ? (ui.subview.querySelector('.subview-body')?.scrollTop || 0) : 0;
     const config = state.config;
     const connected = Boolean(config.databaseId);
     const blockedDomains = Array.isArray(config.blockedDomains) ? config.blockedDomains : [];
@@ -16649,6 +17317,10 @@
         ` : ''}
       </div>
     `;
+    lastSettingsRenderKey = '__ROOT__';
+    if (shouldKeep && savedTop > 0) {
+      restoreSubviewScrollTop(savedTop);
+    }
   }
 
   function editMediaGalleryInnerHTML(edit) {
@@ -17455,6 +18127,18 @@
       case 'ai-prompt':
         aiSendQuestion(element.dataset.prompt);
         break;
+      case 'ai-summarize-page':
+        summarizeCurrentPage();
+        break;
+      case 'ai-direct-save-message':
+        directSaveAIMessageToNotion(element.dataset.index);
+        break;
+      case 'toggle-immersive-translate':
+        toggleImmersivePageTranslation();
+        break;
+      case 'stop-immersive-translate':
+        stopImmersivePageTranslation({ silent: false });
+        break;
       case 'ai-retry':
         aiRunAnswer();
         break;
@@ -17586,16 +18270,20 @@
         ui.subview?.querySelector('.config-import-file')?.click();
         break;
       case 'toggle-desktop-notifications':
-        toggleDesktopNotifications();
+        toggleDesktopNotifications(element);
         break;
-      case 'toggle-streaming':
-        saveConfig({ streaming: state.config.streaming === false });
-        renderSettingsKeepScroll();
+      case 'toggle-streaming': {
+        const nextStream = state.config.streaming === false;
+        saveConfig({ streaming: nextStream });
+        if (!updateSwitchInPlace(element, nextStream)) renderSettingsKeepScroll();
         break;
-      case 'toggle-rich-selection':
-        saveConfig({ richSelection: state.config.richSelection === false });
-        renderSettingsKeepScroll();
+      }
+      case 'toggle-rich-selection': {
+        const nextRich = state.config.richSelection === false;
+        saveConfig({ richSelection: nextRich });
+        if (!updateSwitchInPlace(element, nextRich)) renderSettingsKeepScroll();
         break;
+      }
       case 'flush-queue':
         flushQueue().catch((error) => toast(error.message || L('发送失败', 'Send failed'), { type: 'error' }));
         break;
@@ -17750,19 +18438,25 @@
       case 'lightbox-open-original':
         openExternal(element.dataset.url);
         break;
-      case 'toggle-selection-popup':
-        saveConfig({ selectionPopup: !state.config.selectionPopup });
-        renderSettings();
+      case 'toggle-selection-popup': {
+        const nextPopup = !state.config.selectionPopup;
+        saveConfig({ selectionPopup: nextPopup });
+        if (!updateSwitchInPlace(element, nextPopup)) renderSettingsKeepScroll();
         break;
-      case 'toggle-auto-hide':
-        saveConfig({ autoHidePanel: !state.config.autoHidePanel });
-        renderSettings();
+      }
+      case 'toggle-auto-hide': {
+        const nextHide = !state.config.autoHidePanel;
+        saveConfig({ autoHidePanel: nextHide });
+        if (!updateSwitchInPlace(element, nextHide)) renderSettingsKeepScroll();
         break;
-      case 'toggle-orb':
-        saveConfig({ showOrb: !state.config.showOrb });
+      }
+      case 'toggle-orb': {
+        const nextOrb = !state.config.showOrb;
+        saveConfig({ showOrb: nextOrb });
         updateOrbVisibility();
-        renderSettings();
+        if (!updateSwitchInPlace(element, nextOrb)) renderSettingsKeepScroll();
         break;
+      }
       case 'refresh-records':
         refreshRecords({ silent: false });
         break;
@@ -17871,7 +18565,7 @@
         const workerToken = String(ui.subview?.querySelector('.cf-worker-token')?.value ?? state.config.cf?.workerToken ?? '').trim();
         const r2PublicBase = String(ui.subview?.querySelector('.cf-r2-base')?.value ?? state.config.cf?.r2PublicBase ?? '').trim();
         saveConfig({ cf: Object.assign({}, state.config.cf, { r2Enabled: nextR2, workerUrl, workerToken, r2PublicBase }) });
-        refreshSettingsView();
+        if (!updateSwitchInPlace(element, nextR2)) refreshSettingsView();
         break;
       }
       case 'save-cf-core': {
@@ -17921,7 +18615,7 @@
       case 'toggle-cf-auto-sync': {
         const nextAuto = state.config.cf?.autoCloudSync === false;
         saveConfig({ cf: Object.assign({}, state.config.cf, { autoCloudSync: nextAuto }) }, { fromCloudSync: true });
-        refreshSettingsView();
+        if (!updateSwitchInPlace(element, nextAuto)) refreshSettingsView();
         if (nextAuto && cfWorkerReady()) {
           pushAutoCloudSettingsNow({ silent: false });
         } else {
@@ -18035,6 +18729,8 @@
         checkScriptVersion({ silent: false });
         break;
       case 'version-install-update':
+        triggerUnifiedMultiTabUpgrade(element.dataset.url || '');
+        break;
       case 'version-open-code':
         if (element.dataset.url) openExternal(element.dataset.url);
         break;
@@ -18051,7 +18747,7 @@
         const nextPoll = state.config.cf?.mailAutoPoll === false;
         saveConfig({ cf: Object.assign({}, state.config.cf, { mailAutoPoll: nextPoll }) });
         startTempMailAutoPoll();
-        refreshSettingsView();
+        if (!updateSwitchInPlace(element, nextPoll)) refreshSettingsView();
         break;
       }
       case 'open-reminder-dialog':
@@ -18155,20 +18851,26 @@
         state.memoryDrawerOpen = !state.memoryDrawerOpen;
         refreshPageContextBanners();
         break;
-      case 'toggle-memory-wakeup':
-        saveConfig({ memoryWakeup: state.config.memoryWakeup === false });
-        refreshSettingsView();
+      case 'toggle-memory-wakeup': {
+        const nextWakeup = state.config.memoryWakeup === false;
+        saveConfig({ memoryWakeup: nextWakeup });
+        if (!updateSwitchInPlace(element, nextWakeup)) refreshSettingsView();
         break;
-      case 'toggle-image-grab':
-        saveConfig({ imageHoverGrab: state.config.imageHoverGrab === false });
-        if (state.config.imageHoverGrab === false) hideImgGrabPill();
-        refreshSettingsView();
+      }
+      case 'toggle-image-grab': {
+        const nextGrab = state.config.imageHoverGrab === false;
+        saveConfig({ imageHoverGrab: nextGrab });
+        if (!nextGrab) hideImgGrabPill();
+        if (!updateSwitchInPlace(element, nextGrab)) refreshSettingsView();
         break;
-      case 'toggle-web-highlight':
-        saveConfig({ webHighlight: state.config.webHighlight === false });
-        if (state.config.webHighlight !== false) restorePageHighlights();
-        refreshSettingsView();
+      }
+      case 'toggle-web-highlight': {
+        const nextHl = state.config.webHighlight === false;
+        saveConfig({ webHighlight: nextHl });
+        if (nextHl) restorePageHighlights();
+        if (!updateSwitchInPlace(element, nextHl)) refreshSettingsView();
         break;
+      }
       case 'set-mini-hl': {
         const col = element.dataset.color || 'yellow';
         if (col === 'off') {
@@ -18236,6 +18938,79 @@
         if (targetImg) grabWebImage(targetImg, 'r2');
         break;
       }
+      case 'grab-img-translate': {
+        const targetImg = hoveredPageImg || ui.imgGrabPill?._targetImg;
+        if (targetImg) translateWebImage(targetImg);
+        break;
+      }
+      case 'grab-img-analyze': {
+        const targetImg = hoveredPageImg || ui.imgGrabPill?._targetImg;
+        if (targetImg) analyzeWebImage(targetImg);
+        break;
+      }
+      case 'img-trans-mode': {
+        const nextMode = element.dataset.mode === 'analyze' ? 'analyze' : 'translate';
+        if (nextMode !== state.imgTranslate.mode && !state.imgTranslate.busy) {
+          runWebImageVision(state.imgTranslate.imgEl, {
+            mode: nextMode,
+            reuseImage: Boolean(state.imgTranslate.dataUrl && state.imgTranslate.file)
+          });
+        }
+        break;
+      }
+      case 'close-img-trans':
+        closeImgTransPopover();
+        break;
+      case 'img-trans-target': {
+        const nextLang = element.dataset.target || 'auto';
+        if (nextLang !== state.imgTranslate.target && !state.imgTranslate.busy) {
+          translateWebImage(state.imgTranslate.imgEl, { target: nextLang, reuseImage: true, forceRefresh: true });
+        }
+        break;
+      }
+      case 'toggle-img-trans-ocr':
+        state.imgTranslate.showOcr = !state.imgTranslate.showOcr;
+        renderImgTransPopover();
+        break;
+      case 'copy-img-trans': {
+        const outText = state.imgTranslate.mode === 'analyze'
+          ? state.imgTranslate.analysisText
+          : state.imgTranslate.translatedText;
+        if (outText) {
+          copyText(outText);
+          toast(state.imgTranslate.mode === 'analyze' ? L('图片解析总结已复制', 'Image analysis copied') : L('图片译文已复制', 'Image translation copied'), { type: 'success' });
+        }
+        break;
+      }
+      case 'copy-img-trans-ocr':
+        if (state.imgTranslate.ocrText) {
+          copyText(state.imgTranslate.ocrText);
+          toast(L('图片识别原文已复制', 'OCR source text copied'), { type: 'success' });
+        }
+        break;
+      case 'save-img-trans-notion':
+        saveTranslatedImageToNotion();
+        break;
+      case 'ask-img-trans-ai':
+        askAIAboutTranslatedImage();
+        break;
+      case 'retry-img-trans':
+        runWebImageVision(state.imgTranslate.imgEl, {
+          mode: state.imgTranslate.mode,
+          target: state.imgTranslate.target,
+          reuseImage: Boolean(state.imgTranslate.dataUrl && state.imgTranslate.file),
+          forceRefresh: true
+        });
+        break;
+      case 'img-trans-open-cf':
+        closeImgTransPopover();
+        if (!state.panelOpen) openPanel('tools', { allowDisconnected: true });
+        openCFSettingsPage('cf-core');
+        break;
+      case 'img-trans-open-settings':
+        closeImgTransPopover();
+        openAISettings('chat');
+        break;
       case 'toggle-fwd-switch': {
         const k = element.dataset.key;
         if (!k) break;
@@ -18423,6 +19198,36 @@
       case 'tools-pick-r2-file':
         ui.toolsPane?.querySelector('.tools-r2-file-input')?.click();
         break;
+      case 'tools-pick-drop-file':
+        ui.toolsPane?.querySelector('.tools-drop-file-input')?.click();
+        break;
+      case 'drop-pick-file':
+        ui.subview?.querySelector('.drop-page-file-input')?.click();
+        break;
+      case 'drop-send-text-dialog':
+        openDropTextDialog();
+        break;
+      case 'drop-refresh-list':
+        loadCFDropItems({ silent: false });
+        break;
+      case 'drop-toggle-burn':
+        state.cfRuntime.dropBurn = !state.cfRuntime.dropBurn;
+        refreshSettingsView();
+        break;
+      case 'drop-show-qr': {
+        const dropIt = (state.cfRuntime.dropItems || []).find((x) => x.id === element.dataset.id);
+        if (dropIt) openDropQrDialog(dropIt);
+        break;
+      }
+      case 'drop-copy-url':
+        if (element.dataset.url) {
+          copyText(element.dataset.url);
+          toast(L('空投下载短链已复制！', 'Airdrop link copied!'), { type: 'success' });
+        }
+        break;
+      case 'drop-delete-item':
+        confirmDeleteCFDropItem(element.dataset.id || '');
+        break;
       case 'r2-pick-upload':
         ui.subview?.querySelector('.r2-gallery-file-input')?.click();
         break;
@@ -18609,9 +19414,17 @@
 
       const themeChoice = target.closest('[data-theme-choice]');
       if (themeChoice) {
-        saveConfig({ theme: themeChoice.dataset.themeChoice });
+        const chosenTheme = themeChoice.dataset.themeChoice;
+        saveConfig({ theme: chosenTheme });
         applyTheme();
-        renderSettings();
+        const segGroup = themeChoice.closest('.segmented');
+        if (segGroup) {
+          segGroup.querySelectorAll('[data-theme-choice]').forEach((btn) => {
+            btn.classList.toggle('active', btn.dataset.themeChoice === chosenTheme);
+          });
+        } else {
+          renderSettingsKeepScroll();
+        }
         return;
       }
     });
@@ -18745,22 +19558,22 @@
     ui.root.addEventListener('change', onChange);
     ui.root.addEventListener('keydown', onRootKeyDown);
 
-    document.addEventListener('keydown', onGlobalKeyDown, true);
-    window.addEventListener('online', () => flushQueue().catch(() => {}));
+    document.addEventListener('keydown', onGlobalKeyDown, sigOpt({ capture: true }));
+    window.addEventListener('online', () => flushQueue().catch(() => {}), sigOpt());
     const flushDrafts = () => {
       saveDraftNow('composer');
       if (state.edit) saveDraftNow('edit');
     };
-    window.addEventListener('pagehide', flushDrafts);
-    window.addEventListener('beforeunload', flushDrafts);
-    document.addEventListener('pointerdown', onDocumentPointerDown, { capture: true, passive: true });
-    document.addEventListener('pointerup', onDocumentPointerUp, { capture: true, passive: true });
-    document.addEventListener('pointercancel', settleSelectionPointer, { capture: true, passive: true });
-    window.addEventListener('blur', settleSelectionPointer, { passive: true });
-    document.addEventListener('keyup', onDocumentKeyUp, true);
-    document.addEventListener('selectionchange', onDocumentSelectionChange, { capture: true, passive: true });
-    window.addEventListener('resize', onWindowResize, { passive: true });
-    window.addEventListener('scroll', onWindowScroll, { capture: true, passive: true });
+    window.addEventListener('pagehide', flushDrafts, sigOpt());
+    window.addEventListener('beforeunload', flushDrafts, sigOpt());
+    document.addEventListener('pointerdown', onDocumentPointerDown, sigOpt({ capture: true, passive: true }));
+    document.addEventListener('pointerup', onDocumentPointerUp, sigOpt({ capture: true, passive: true }));
+    document.addEventListener('pointercancel', settleSelectionPointer, sigOpt({ capture: true, passive: true }));
+    window.addEventListener('blur', settleSelectionPointer, sigOpt({ passive: true }));
+    document.addEventListener('keyup', onDocumentKeyUp, sigOpt({ capture: true }));
+    document.addEventListener('selectionchange', onDocumentSelectionChange, sigOpt({ capture: true, passive: true }));
+    window.addEventListener('resize', onWindowResize, sigOpt({ passive: true }));
+    window.addEventListener('scroll', onWindowScroll, sigOpt({ capture: true, passive: true }));
 
     try {
       const media = window.matchMedia('(prefers-color-scheme: dark)');
@@ -18769,7 +19582,7 @@
           applyTheme();
           if (state.view === 'settings') refreshSettingsView();
         }
-      });
+      }, sigOpt());
     } catch (_) {}
   }
 
@@ -18989,6 +19802,23 @@
       saveConfig({ cf: Object.assign({}, state.config.cf, { aiModel: nextModel }) });
       renderAIView();
       toast(L(`已切换 Cloudflare 免费模型：${shortCFModelLabel(nextModel)}`, `Switched to ${shortCFModelLabel(nextModel)}`), { type: 'success' });
+      return;
+    }
+
+    if (target.classList.contains('drop-ttl-select')) {
+      state.cfRuntime.dropTtl = Number(target.value ?? 86400);
+      refreshSettingsView();
+      return;
+    }
+
+    if (target.classList.contains('tools-drop-file-input') || target.classList.contains('drop-page-file-input')) {
+      const files = Array.from(target.files || []);
+      target.value = '';
+      (async () => {
+        for (const file of files) {
+          await uploadFileToCFDrop(file);
+        }
+      })();
       return;
     }
 
@@ -19255,6 +20085,12 @@
       }
     }
 
+    if (event.key === 'Escape' && state.imgTranslate?.active) {
+      event.preventDefault();
+      closeImgTransPopover();
+      return;
+    }
+
     if (event.key !== 'Escape') return;
 
     if (ui.typeSheet.classList.contains('open')) {
@@ -19371,6 +20207,7 @@
     applyOrbPosition();
     if (state.panelOpen) positionPanel();
     if (state.mini.open) positionMini();
+    if (state.imgTranslate?.active && typeof positionImgTransPopover === 'function') positionImgTransPopover();
     hideSelectionPill();
   }
 
@@ -20292,6 +21129,8 @@
         return;
       }
     }
+    const prevHasUpdate = Boolean(state.versionInfo.hasUpdate);
+    const prevRemoteVer = state.versionInfo.remoteVersion || '';
     state.versionInfo.checking = true;
     state.versionInfo.error = '';
     if (state.view === 'settings' && state.settingsPage === 'cf-version') refreshSettingsView();
@@ -20340,9 +21179,241 @@
       }
     } finally {
       state.versionInfo.checking = false;
-      if (state.view === 'settings' && (state.settingsPage === 'cf-version' || state.settingsPage === '')) {
+      const versionMetaChanged = Boolean(state.versionInfo.hasUpdate) !== prevHasUpdate || (state.versionInfo.remoteVersion || '') !== prevRemoteVer;
+      if (state.view === 'settings' && (state.settingsPage === 'cf-version' || (state.settingsPage === '' && versionMetaChanged))) {
         refreshSettingsView();
       }
+    }
+  }
+
+  let awaitingTmReturn = null;
+  let pendingUpgradeReloadVersion = '';
+  let hotSwapInProgress = false;
+
+  function parseUserscriptVersionHeader(code) {
+    const m = /\/\/\s*@version\s+([^\s]+)/.exec(String(code || ''));
+    return m ? m[1].trim().replace(/^v/i, '') : '';
+  }
+
+  function isPageSafeToAutoReload() {
+    try {
+      const rootEl = document.body || document;
+      const mediaEls = rootEl.querySelectorAll?.('video, audio') || [];
+      for (const m of mediaEls) {
+        if (!m.paused && !m.ended && Number(m.currentTime) > 0) return false;
+      }
+      const active = document.activeElement;
+      if (active && active !== document.body && !active.closest?.(`#${HOST_ID}`)) {
+        const tag = String(active.tagName || '').toUpperCase();
+        if (active.isContentEditable || tag === 'TEXTAREA' || tag === 'INPUT') return false;
+      }
+      const editables = rootEl.querySelectorAll?.('textarea, [contenteditable="true"]') || [];
+      for (const el of editables) {
+        if (el.closest?.(`#${HOST_ID}`)) continue;
+        const val = String(el.tagName === 'TEXTAREA' ? el.value : el.textContent || '').trim();
+        const defVal = String(el.tagName === 'TEXTAREA' ? el.defaultValue : '').trim();
+        if (val && val !== defVal) return false;
+      }
+    } catch (_) {}
+    return true;
+  }
+
+  function executeSafePageReload(targetVersion, reopenPanel = false) {
+    try {
+      saveDraftNow('composer');
+      if (state.edit) saveDraftNow('edit');
+      if (reopenPanel && typeof sessionStorage !== 'undefined') {
+        sessionStorage.setItem('nqc:reopen_after_update', JSON.stringify({
+          version: targetVersion || '',
+          tab: state.tab || 'capture',
+          view: state.view || 'main',
+          settingsPage: state.settingsPage || '',
+          at: Date.now()
+        }));
+      }
+    } catch (_) {}
+    location.reload();
+  }
+
+  function scheduleOrRunSafeReload(targetVersion, options = {}) {
+    const ver = String(targetVersion || '').trim().replace(/^v/i, '');
+    if (!ver || compareSemver(ver, APP.version) <= 0) return;
+    if (document.visibilityState === 'hidden') {
+      pendingUpgradeReloadVersion = ver;
+      return;
+    }
+    pendingUpgradeReloadVersion = '';
+    if (isPageSafeToAutoReload()) {
+      executeSafePageReload(ver, Boolean(options.reopenPanel || state.panelOpen));
+    } else {
+      toast(L(`⚡ NCF 已升级至 v${ver}（本页有正在编辑的输入内容，未强制刷新）`, `⚡ NCF updated to v${ver} (unsaved input protected)`), {
+        type: 'info',
+        timeout: 15000,
+        actionLabel: L('立即刷新同步', 'Reload now'),
+        onAction: () => executeSafePageReload(ver, Boolean(state.panelOpen))
+      });
+    }
+  }
+
+  function tryHotSwapWithCode(code, targetVersion, options = {}) {
+    if (hotSwapInProgress) return { ok: false };
+    const cleanVer = String(targetVersion || parseUserscriptVersionHeader(code) || '').trim().replace(/^v/i, '');
+    if (!cleanVer || compareSemver(cleanVer, APP.version) <= 0) return { ok: false, alreadyLatest: true };
+    if (!code || !code.includes('// ==UserScript==') || !code.includes('https://github.com/xliking/Notion_Quick_Capture')) {
+      return { ok: false };
+    }
+
+    let runner;
+    try {
+      runner = new Function(
+        'GM_xmlhttpRequest',
+        'GM_getValue',
+        'GM_setValue',
+        'GM_deleteValue',
+        'GM_addValueChangeListener',
+        'GM_removeValueChangeListener',
+        'GM_openInTab',
+        'GM_info',
+        'GM_setClipboard',
+        'GM_registerMenuCommand',
+        code
+      );
+    } catch (cspErr) {
+      // Strict host CSP forbids `new Function`; existing instance remains untouched!
+      return { ok: false, cspBlocked: true, error: cspErr };
+    }
+
+    hotSwapInProgress = true;
+    try {
+      if (typeof unmountCurrentInstance === 'function') {
+        unmountCurrentInstance(true, {
+          upgradedTo: cleanVer,
+          silentToast: Boolean(options.silent)
+        });
+      }
+      runner(
+        typeof GM_xmlhttpRequest !== 'undefined' ? GM_xmlhttpRequest : undefined,
+        typeof GM_getValue !== 'undefined' ? GM_getValue : undefined,
+        typeof GM_setValue !== 'undefined' ? GM_setValue : undefined,
+        typeof GM_deleteValue !== 'undefined' ? GM_deleteValue : undefined,
+        typeof GM_addValueChangeListener !== 'undefined' ? GM_addValueChangeListener : undefined,
+        typeof GM_removeValueChangeListener !== 'undefined' ? GM_removeValueChangeListener : undefined,
+        typeof GM_openInTab !== 'undefined' ? GM_openInTab : undefined,
+        typeof GM_info !== 'undefined' ? GM_info : undefined,
+        typeof GM_setClipboard !== 'undefined' ? GM_setClipboard : undefined,
+        typeof GM_registerMenuCommand !== 'undefined' ? GM_registerMenuCommand : undefined
+      );
+      return { ok: true, version: cleanVer };
+    } catch (err) {
+      hotSwapInProgress = false;
+      console.error('[NCF] Hot-swap failed:', err);
+      return { ok: false, error: err };
+    }
+  }
+
+  async function triggerUnifiedMultiTabUpgrade(installUrl) {
+    const origin = resolveUpdateOrigin();
+    const finalInstallUrl = installUrl || state.versionInfo?.installUrl || `${origin}/notion-quick-capture.user.js`;
+    const rawUrl = state.versionInfo?.rawUrl || `${origin}/script/raw.txt`;
+    const loadingToast = toast(L('正在拉取新版代码并同步升级所有已打开页面…', 'Upgrading & syncing all open tabs…'), { timeout: 15000 });
+
+    let code = '';
+    let targetVer = String(state.versionInfo?.remoteVersion || '').trim().replace(/^v/i, '');
+    try {
+      code = await fetchPublicUrlText(`${rawUrl}?t=${Date.now()}`, 20000);
+      const parsedVer = parseUserscriptVersionHeader(code);
+      if (parsedVer) targetVer = parsedVer;
+    } catch (_) {}
+    removeToast(loadingToast);
+
+    // 1. Open Tampermonkey `.user.js` install tab so Tampermonkey persists the new version permanently for future tabs!
+    openExternal(finalInstallUrl);
+
+    // 2. Broadcast hot bundle to ALL open tabs across all domains via GM_setValue -> instant zero-reload hot-swap everywhere!
+    if (code && targetVer && compareSemver(targetVer, APP.version) > 0) {
+      patchPerfState({ versionCache: null });
+      storage.set(APP.hotBundleKey, {
+        version: targetVer,
+        origin,
+        code,
+        updatedAt: Date.now()
+      });
+
+      const swapRes = tryHotSwapWithCode(code, targetVer, { silent: false });
+      if (swapRes.ok) {
+        // Current tab already upgraded in-place without reloading!
+        return;
+      }
+    }
+
+    // 3. Fallback when current tab has strict CSP (e.g. Cloudflare / GitHub): auto-reload cleanly as soon as user returns from Tampermonkey tab!
+    if (targetVer && compareSemver(targetVer, APP.version) > 0) {
+      awaitingTmReturn = { targetVersion: targetVer, openedAt: Date.now() };
+      toast(L(`已打开 Tampermonkey 更新页；点完「更新」切回本页后，当前页与其他已打开页面将自动同步为 v${targetVer}！`, `Click Update in Tampermonkey; all open tabs will sync to v${targetVer} automatically!`), {
+        type: 'success',
+        timeout: 9000
+      });
+    }
+  }
+
+  function handleRemoteHotBundleEvent(bundle) {
+    if (!bundle || typeof bundle !== 'object') return;
+    const targetVer = String(bundle.version || '').trim().replace(/^v/i, '');
+    const code = String(bundle.code || '');
+    if (!targetVer || compareSemver(targetVer, APP.version) <= 0) return;
+    const expectedOrigin = resolveUpdateOrigin();
+    if (bundle.origin && expectedOrigin && normalizeWorkerBase(bundle.origin) !== normalizeWorkerBase(expectedOrigin)) return;
+
+    const swapRes = tryHotSwapWithCode(code, targetVer, { silent: !state.panelOpen });
+    if (!swapRes.ok && swapRes.cspBlocked) {
+      // Strict-CSP tab: queue safe reload so switching to this tab upgrades it automatically
+      scheduleOrRunSafeReload(targetVer, { reopenPanel: state.panelOpen });
+    }
+  }
+
+  function handleRemoteSyncReloadEvent(payload) {
+    const targetVer = String(payload?.targetVersion || '').trim().replace(/^v/i, '');
+    if (!targetVer || compareSemver(targetVer, APP.version) <= 0) return;
+    scheduleOrRunSafeReload(targetVer, { reopenPanel: state.panelOpen });
+  }
+
+  async function handleRemoteHighestVersionEvent(newVer) {
+    const targetVer = String(newVer || '').trim().replace(/^v/i, '');
+    if (!targetVer || compareSemver(targetVer, APP.version) <= 0) return;
+    // Another tab just booted with a newer Tampermonkey version! Try hot-swap from cached bundle or cloud first:
+    const cachedBundle = storage.get(APP.hotBundleKey, null);
+    if (cachedBundle?.code && String(cachedBundle.version || '').replace(/^v/i, '') === targetVer) {
+      const res = tryHotSwapWithCode(cachedBundle.code, targetVer, { silent: !state.panelOpen });
+      if (res.ok) return;
+    } else {
+      try {
+        const origin = resolveUpdateOrigin();
+        const code = await fetchPublicUrlText(`${origin}/script/raw.txt?t=${Date.now()}`, 15000);
+        const parsedVer = parseUserscriptVersionHeader(code);
+        if (parsedVer && compareSemver(parsedVer, APP.version) > 0) {
+          const res = tryHotSwapWithCode(code, parsedVer, { silent: !state.panelOpen });
+          if (res.ok) return;
+        }
+      } catch (_) {}
+    }
+    scheduleOrRunSafeReload(targetVer, { reopenPanel: state.panelOpen });
+  }
+
+  function onUpgradeWindowFocusReturn() {
+    if (document.visibilityState === 'hidden') return;
+    if (awaitingTmReturn && Date.now() - awaitingTmReturn.openedAt >= 900) {
+      const targetVer = awaitingTmReturn.targetVersion;
+      awaitingTmReturn = null;
+      storage.set(APP.syncReloadKey, { targetVersion: targetVer, at: Date.now() });
+      if (compareSemver(targetVer, APP.version) > 0) {
+        scheduleOrRunSafeReload(targetVer, { reopenPanel: true });
+        return;
+      }
+    }
+    if (pendingUpgradeReloadVersion && compareSemver(pendingUpgradeReloadVersion, APP.version) > 0) {
+      const targetVer = pendingUpgradeReloadVersion;
+      pendingUpgradeReloadVersion = '';
+      scheduleOrRunSafeReload(targetVer, { reopenPanel: state.panelOpen });
     }
   }
 
@@ -21473,6 +22544,8 @@
       refreshCFRemindersList();
     } else if (page === 'cf-r2-gallery' && cfWorkerReady()) {
       loadR2GalleryItems({ silent: Boolean(state.cfRuntime.r2Loaded) });
+    } else if (page === 'cf-drop' && cfWorkerReady()) {
+      loadCFDropItems({ silent: Boolean(state.cfRuntime.dropLoaded) });
     } else if (page === 'cf-mail' && cfWorkerReady()) {
       markTempMailActiveWindow();
       syncTempMailAddresses({ silent: true });
@@ -21904,7 +22977,7 @@
           </div>
           <div style="display:flex;gap:7px;flex-wrap:wrap;margin-top:2px">
             <button type="button" class="btn-primary accent" data-action="version-install-update" data-url="${escapeAttr(installUrl)}">
-              ${icon('bolt', 13)} 一键触发 Tampermonkey 更新
+              ${icon('bolt', 13)} 一键升级并同步全部页面
             </button>
             <button type="button" class="btn-secondary" data-action="version-open-code" data-url="${escapeAttr(codeUrl)}">
               ${icon('external', 12)} 浏览器直接查看新版代码
@@ -21912,6 +22985,9 @@
             <button type="button" class="btn-secondary" data-action="version-copy-code">
               ${icon('copy', 12)} 一键复制云端最新源码
             </button>
+          </div>
+          <div style="font-size:11px;color:var(--ink-3);line-height:1.5;margin-top:2px">
+            ✨ 已支持<strong>全标签页自动热同步</strong>：任意一个页面点击升级，所有已打开页面自动免刷新热替换为新版（开启严苛安全策略的站点会在切回该页时自动无感同步，正在编辑的输入框受保护不丢失）。
           </div>
         </div>
 
@@ -22124,6 +23200,505 @@
   }
 
   // ---------------------------------------------------------------------------
+  // [#Drop] Pure Offline ISO-18004 SVG QR Code Encoder + R2 Cross-Device Airdrop
+  // ---------------------------------------------------------------------------
+
+  const QR_VER_TABLE = [
+    null,
+    [21, 19, 7, [], 1],
+    [25, 34, 10, [6, 18], 1],
+    [29, 55, 15, [6, 22], 1],
+    [33, 80, 20, [6, 26], 1],
+    [37, 108, 26, [6, 30], 1],
+    [41, 136, 18, [6, 34], 2],
+    [45, 156, 20, [6, 22, 38], 2],
+    [49, 194, 24, [6, 24, 42], 2]
+  ];
+
+  function encodeQrSvg(text, pixelSize = 156) {
+    const bytes = Array.from(new TextEncoder().encode(String(text || '')));
+    let ver = 1;
+    while (ver <= 8 && bytes.length + 2 > QR_VER_TABLE[ver][1]) ver += 1;
+    if (ver > 8) return '';
+    const [dim, totalDataCw, ecPerBlock, alignCenters, numBlocks] = QR_VER_TABLE[ver];
+
+    // 1. Bitstream: Byte mode (0100) + 8-bit length + UTF-8 bytes + terminator + pad 0xEC/0x11
+    const bits = [];
+    const pushBits = (val, len) => {
+      for (let i = len - 1; i >= 0; i -= 1) bits.push((val >>> i) & 1);
+    };
+    pushBits(0b0100, 4);
+    pushBits(bytes.length, 8);
+    for (const b of bytes) pushBits(b, 8);
+    const maxBits = totalDataCw * 8;
+    pushBits(0, Math.min(4, maxBits - bits.length));
+    while (bits.length % 8 !== 0) bits.push(0);
+    const dataCw = [];
+    for (let i = 0; i < bits.length; i += 8) {
+      let b = 0;
+      for (let j = 0; j < 8; j += 1) b = (b << 1) | bits[i + j];
+      dataCw.push(b);
+    }
+    let padToggle = true;
+    while (dataCw.length < totalDataCw) {
+      dataCw.push(padToggle ? 0xec : 0x11);
+      padToggle = !padToggle;
+    }
+
+    // 2. GF(256) & Reed-Solomon Error Correction + Interleaving
+    const EXP = new Uint8Array(512);
+    const LOG = new Uint8Array(256);
+    let gVal = 1;
+    for (let i = 0; i < 255; i += 1) {
+      EXP[i] = gVal;
+      LOG[gVal] = i;
+      gVal = (gVal << 1) ^ (gVal & 0x80 ? 0x11d : 0);
+    }
+    for (let i = 255; i < 512; i += 1) EXP[i] = EXP[i - 255];
+    const gfMul = (a, b) => (a && b ? EXP[LOG[a] + LOG[b]] : 0);
+    let gen = [1];
+    for (let i = 0; i < ecPerBlock; i += 1) {
+      const next = new Array(gen.length + 1).fill(0);
+      for (let j = 0; j < gen.length; j += 1) {
+        next[j] ^= gen[j];
+        next[j + 1] ^= gfMul(gen[j], EXP[i]);
+      }
+      gen = next;
+    }
+    const blockLen = Math.floor(totalDataCw / numBlocks);
+    const dataBlocks = [];
+    const ecBlocks = [];
+    for (let b = 0; b < numBlocks; b += 1) {
+      const slice = dataCw.slice(b * blockLen, (b + 1) * blockLen);
+      dataBlocks.push(slice);
+      const rem = new Uint8Array(ecPerBlock);
+      for (const byte of slice) {
+        const factor = byte ^ rem[0];
+        rem.copyWithin(0, 1);
+        rem[ecPerBlock - 1] = 0;
+        for (let j = 0; j < ecPerBlock; j += 1) rem[j] ^= gfMul(gen[j + 1], factor);
+      }
+      ecBlocks.push(Array.from(rem));
+    }
+    const finalCw = [];
+    for (let i = 0; i < blockLen; i += 1) {
+      for (let b = 0; b < numBlocks; b += 1) finalCw.push(dataBlocks[b][i]);
+    }
+    for (let i = 0; i < ecPerBlock; i += 1) {
+      for (let b = 0; b < numBlocks; b += 1) finalCw.push(ecBlocks[b][i]);
+    }
+
+    // 3. Matrix Construction (0 = light, 1 = dark; isFunc tracks non-data modules)
+    const mat = Array.from({ length: dim }, () => new Uint8Array(dim));
+    const isFunc = Array.from({ length: dim }, () => new Uint8Array(dim));
+    const setFn = (r, c, dark) => {
+      if (r < 0 || c < 0 || r >= dim || c >= dim) return;
+      mat[r][c] = dark ? 1 : 0;
+      isFunc[r][c] = 1;
+    };
+    const drawFinder = (r0, c0) => {
+      for (let dr = -1; dr <= 7; dr += 1) {
+        for (let dc = -1; dc <= 7; dc += 1) {
+          const inOuter = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
+          const onRing = dr === 0 || dr === 6 || dc === 0 || dc === 6;
+          const inCore = dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4;
+          setFn(r0 + dr, c0 + dc, inOuter && (onRing || inCore));
+        }
+      }
+    };
+    drawFinder(0, 0);
+    drawFinder(0, dim - 7);
+    drawFinder(dim - 7, 0);
+    for (let i = 8; i < dim - 8; i += 1) {
+      setFn(6, i, i % 2 === 0);
+      setFn(i, 6, i % 2 === 0);
+    }
+    for (const rC of alignCenters) {
+      for (const cC of alignCenters) {
+        if ((rC <= 8 && cC <= 8) || (rC <= 8 && cC >= dim - 9) || (rC >= dim - 9 && cC <= 8)) continue;
+        for (let dr = -2; dr <= 2; dr += 1) {
+          for (let dc = -2; dc <= 2; dc += 1) {
+            setFn(rC + dr, cC + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1);
+          }
+        }
+      }
+    }
+    // Reserve format areas + dark module
+    for (let i = 0; i <= 8; i += 1) {
+      if (!isFunc[8][i]) setFn(8, i, false);
+      if (!isFunc[i][8]) setFn(i, 8, false);
+      if (i < 8) {
+        setFn(8, dim - 1 - i, false);
+        setFn(dim - 1 - i, 8, false);
+      }
+    }
+    setFn(dim - 8, 8, true);
+    if (ver >= 7) {
+      let vRem = ver << 12;
+      for (let i = 17; i >= 12; i -= 1) if ((vRem >>> i) & 1) vRem ^= 0x1f25 << (i - 12);
+      const vBits = (ver << 12) | vRem;
+      for (let i = 0; i < 18; i += 1) {
+        const bit = ((vBits >>> i) & 1) === 1;
+        const a = dim - 11 + (i % 3);
+        const b = Math.floor(i / 3);
+        setFn(a, b, bit);
+        setFn(b, a, bit);
+      }
+    }
+
+    // 4. Zigzag Data Placement + Mask 0 ((r + c) % 2 === 0) + Format Bits (L, Mask 0 = 0x77c4)
+    let bitIdx = 0;
+    const totalBits = finalCw.length * 8;
+    let upward = true;
+    for (let right = dim - 1; right >= 1; right -= 2) {
+      if (right === 6) right = 5;
+      for (let v = 0; v < dim; v += 1) {
+        const r = upward ? dim - 1 - v : v;
+        for (let j = 0; j < 2; j += 1) {
+          const c = right - j;
+          if (!isFunc[r][c]) {
+            let dark = 0;
+            if (bitIdx < totalBits) {
+              dark = (finalCw[bitIdx >>> 3] >>> (7 - (bitIdx & 7))) & 1;
+              bitIdx += 1;
+            }
+            if ((r + c) % 2 === 0) dark ^= 1;
+            mat[r][c] = dark;
+          }
+        }
+      }
+      upward = !upward;
+    }
+    const fmt = 0x77c4;
+    for (let i = 0; i <= 5; i += 1) mat[8][i] = (fmt >>> (14 - i)) & 1;
+    mat[8][7] = (fmt >>> 8) & 1;
+    mat[8][8] = (fmt >>> 7) & 1;
+    mat[7][8] = (fmt >>> 6) & 1;
+    for (let i = 9; i < 15; i += 1) mat[14 - i][8] = (fmt >>> (14 - i)) & 1;
+    for (let i = 0; i < 8; i += 1) mat[8][dim - 1 - i] = (fmt >>> i) & 1;
+    for (let i = 8; i < 15; i += 1) mat[dim - 15 + i][8] = (fmt >>> i) & 1;
+
+    // 5. Render crisp single-<path> SVG
+    let d = '';
+    for (let r = 0; r < dim; r += 1) {
+      for (let c = 0; c < dim; c += 1) {
+        if (mat[r][c]) d += `M${c + 2},${r + 2}h1v1h-1z`;
+      }
+    }
+    const vb = dim + 4;
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${vb} ${vb}" width="${pixelSize}" height="${pixelSize}" shape-rendering="crispEdges"><rect width="${vb}" height="${vb}" fill="#fff"/><path d="${d}" fill="#141312"/></svg>`;
+  }
+
+  function formatDropRemaining(item) {
+    if (!item) return '';
+    if (item.burnAfterRead) return L('🔥 1 次后即焚', '🔥 Burn after 1 download');
+    if (!item.expiresAt) return L('永久保留', 'Permanent');
+    const rem = Math.max(0, item.expiresAt - Date.now());
+    if (rem <= 0) return L('已过期', 'Expired');
+    if (rem >= 86400000) return L(`${Math.ceil(rem / 86400000)} 天后清理`, `${Math.ceil(rem / 86400000)}d left`);
+    if (rem >= 3600000) return L(`${Math.ceil(rem / 3600000)} 小时后清理`, `${Math.ceil(rem / 3600000)}h left`);
+    return L(`${Math.max(1, Math.ceil(rem / 60000))} 分钟后清理`, `${Math.max(1, Math.ceil(rem / 60000))}m left`);
+  }
+
+  let dropListSeq = 0;
+
+  async function loadCFDropItems(options = {}) {
+    if (!cfWorkerReady()) return;
+    const seq = ++dropListSeq;
+    if (!options.silent) {
+      state.cfRuntime.dropBusy = true;
+      if (state.view === 'settings' && state.settingsPage === 'cf-drop') refreshSettingsView();
+    }
+    try {
+      const res = await cfWorkerRequest('GET', '/api/drop/list');
+      if (seq !== dropListSeq) return;
+      const list = Array.isArray(res.items) ? res.items : [];
+      state.cfRuntime.dropItems = list;
+      state.cfRuntime.dropLoaded = true;
+      if (state.cfRuntime.lastDrop && !list.some((x) => x.id === state.cfRuntime.lastDrop.id)) {
+        state.cfRuntime.lastDrop = list[0] || null;
+      } else if (!state.cfRuntime.lastDrop && list[0]) {
+        state.cfRuntime.lastDrop = list[0];
+      }
+    } catch (err) {
+      if (!options.silent) toast(err.message || L('加载空投箱失败', 'Failed to load Airdrop list'), { type: 'error' });
+    } finally {
+      state.cfRuntime.dropBusy = false;
+      if (state.view === 'settings' && state.settingsPage === 'cf-drop') refreshSettingsView();
+      if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+    }
+  }
+
+  async function uploadFileToCFDrop(file, options = {}) {
+    if (!file) return null;
+    if (!cfWorkerReady()) {
+      toast(L('请先连接 Cloudflare Worker', 'Connect Cloudflare Worker first'), { type: 'error' });
+      return null;
+    }
+    const ttlSeconds = Number(options.ttlSeconds ?? state.cfRuntime.dropTtl ?? 86400);
+    const burnAfterRead = Boolean(options.burnAfterRead ?? state.cfRuntime.dropBurn);
+    const loading = toast(L(`正在上传空投文件「${file.name}」…`, `Uploading "${file.name}"…`), { timeout: 60000 });
+    state.cfRuntime.dropBusy = true;
+    try {
+      const contentType = file.type || 'application/octet-stream';
+      const bytes = typeof file.arrayBuffer === 'function' ? await file.arrayBuffer() : file;
+      const bodyBlob = typeof Blob !== 'undefined' && !(bytes instanceof Blob) ? new Blob([bytes], { type: contentType }) : bytes;
+      const res = await cfWorkerRequest('POST', '/api/drop/upload', bodyBlob, {
+        timeout: 120000,
+        headers: {
+          'Content-Type': contentType,
+          'X-NCF-Content-Type': contentType,
+          'X-NCF-Filename': encodeURIComponent(file.name || 'file.bin'),
+          'X-NCF-TTL': String(ttlSeconds),
+          'X-NCF-Burn': burnAfterRead ? '1' : '0'
+        }
+      });
+      if (!res?.item) throw new Error(L('空投上传失败', 'Drop upload failed'));
+      state.cfRuntime.lastDrop = res.item;
+      state.cfRuntime.dropItems = [res.item, ...(state.cfRuntime.dropItems || []).filter((x) => x.id !== res.item.id)];
+      state.cfRuntime.dropLoaded = true;
+      await copyText(res.item.pageUrl);
+      removeToast(loading);
+      if (state.view === 'settings' && state.settingsPage === 'cf-drop') refreshSettingsView();
+      if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+      openDropQrDialog(res.item);
+      toast(L('已生成跨端空投链接并复制！手机扫码即可下载', 'Airdrop ready & copied! Scan QR on phone'), { type: 'success' });
+      return res.item;
+    } catch (err) {
+      removeToast(loading);
+      toast(err.message || L('空投上传失败', 'Airdrop upload failed'), { type: 'error' });
+      return null;
+    } finally {
+      state.cfRuntime.dropBusy = false;
+    }
+  }
+
+  async function uploadTextToCFDrop(text, title = '', options = {}) {
+    const clean = String(text || '').trim();
+    if (!clean) {
+      toast(L('请输入要投递的文本内容', 'Enter text to drop'), { type: 'error' });
+      return null;
+    }
+    if (!cfWorkerReady()) {
+      toast(L('请先连接 Cloudflare Worker', 'Connect Cloudflare Worker first'), { type: 'error' });
+      return null;
+    }
+    const ttlSeconds = Number(options.ttlSeconds ?? state.cfRuntime.dropTtl ?? 86400);
+    const burnAfterRead = Boolean(options.burnAfterRead ?? state.cfRuntime.dropBurn);
+    state.cfRuntime.dropBusy = true;
+    try {
+      const res = await cfWorkerRequest('POST', '/api/drop/upload', {
+        kind: 'text',
+        title: String(title || '').trim(),
+        text: clean,
+        ttlSeconds,
+        burnAfterRead
+      });
+      if (!res?.item) throw new Error(L('投递失败', 'Drop failed'));
+      state.cfRuntime.lastDrop = res.item;
+      state.cfRuntime.dropItems = [res.item, ...(state.cfRuntime.dropItems || []).filter((x) => x.id !== res.item.id)];
+      state.cfRuntime.dropLoaded = true;
+      await copyText(res.item.pageUrl);
+      if (state.view === 'settings' && state.settingsPage === 'cf-drop') refreshSettingsView();
+      if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+      openDropQrDialog(res.item);
+      toast(L('文本快传已生成并复制链接！手机扫码即可一键复制', 'Text drop ready! Scan QR on phone'), { type: 'success' });
+      return res.item;
+    } catch (err) {
+      toast(err.message || L('文本快传失败', 'Text drop failed'), { type: 'error' });
+      return null;
+    } finally {
+      state.cfRuntime.dropBusy = false;
+    }
+  }
+
+  function openDropQrDialog(item) {
+    if (!item?.pageUrl) return;
+    const qrSvg = encodeQrSvg(item.pageUrl, 152);
+    showDialog({
+      type: 'custom-html',
+      title: L('📱 手机扫码接收空投', '📱 Scan QR on Mobile'),
+      confirmLabel: L('复制下载链接', 'Copy Link'),
+      cancelLabel: L('完成', 'Done'),
+      html: `
+        <div class="drop-qr-wrap">
+          ${qrSvg ? `<div class="drop-qr-svg">${qrSvg}</div>` : ''}
+          <div style="font-size:13px;font-weight:650;color:var(--ink);word-break:break-all" data-i18n-skip>${escapeHTML(item.name || '空投文件')}</div>
+          <div style="font-size:11.5px;color:var(--ink-3)">${formatFileSize(item.size || 0)} · ${escapeHTML(formatDropRemaining(item))}</div>
+          <div class="share-result-box" style="width:100%;margin-top:2px">
+            <span class="share-result-url" data-i18n-skip>${escapeHTML(item.pageUrl)}</span>
+          </div>
+          <div style="font-size:11px;color:var(--ink-3)">手机相机 / 微信扫一扫直接下载或一键复制文本（离线本地生成二维码，不经过任何第三方服务器）</div>
+        </div>
+      `,
+      onConfirm() {
+        copyText(item.pageUrl);
+        toast(L('空投短链已复制', 'Airdrop link copied'), { type: 'success' });
+      }
+    });
+  }
+
+  function openDropTextDialog() {
+    if (!cfWorkerReady()) {
+      toast(L('请先连接 Cloudflare Worker', 'Connect CF Worker first'), { type: 'error' });
+      return;
+    }
+    const sel = String(state.selection?.text || '').trim();
+    showDialog({
+      type: 'custom-html',
+      keepOpenOnConfirm: true,
+      title: L('📋 跨端投递文本 / 代码 / 链接', '📋 Cross-Device Text Drop'),
+      confirmLabel: L('生成二维码与短链', 'Create QR & Link'),
+      html: `
+        <div class="settings-form-field" style="margin-bottom:8px">
+          <label>${L('标题备注（可选）', 'Title (optional)')}</label>
+          <input class="drop-text-title blocklist-input" type="text" maxlength="80" placeholder="${L('例如：Wi-Fi 密码 / 终端命令 / 临时密钥…', 'e.g. Wi-Fi password / CLI snippet…')}" />
+        </div>
+        <div class="settings-form-field" style="margin-bottom:8px">
+          <label>${L('要传到手机或另一台设备的内容', 'Text content')}</label>
+          <textarea class="drop-text-body blocklist-input" rows="4" style="height:auto;padding:8px 10px;line-height:1.5" placeholder="${L('粘贴任意文本、长链接、代码或配置…', 'Paste text, URL, or code…')}">${escapeHTML(sel)}</textarea>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <select class="drop-modal-ttl r2-sort-select">
+            <option value="3600">1 小时后自动销毁</option>
+            <option value="86400" selected>24 小时后自动销毁</option>
+            <option value="604800">7 天后自动销毁</option>
+            <option value="0">永久保留</option>
+          </select>
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer">
+            <input type="checkbox" class="drop-modal-burn" ${state.cfRuntime.dropBurn ? 'checked' : ''} />
+            <span>🔥 查看 1 次后即焚</span>
+          </label>
+        </div>
+      `,
+      async onConfirm() {
+        const title = String(ui.dialogCard?.querySelector('.drop-text-title')?.value || '').trim();
+        const body = String(ui.dialogCard?.querySelector('.drop-text-body')?.value || '').trim();
+        const ttlSeconds = Number(ui.dialogCard?.querySelector('.drop-modal-ttl')?.value ?? 86400);
+        const burnAfterRead = Boolean(ui.dialogCard?.querySelector('.drop-modal-burn')?.checked);
+        if (!body) {
+          toast(L('请输入文本内容', 'Enter text first'), { type: 'error' });
+          return;
+        }
+        closeDialog();
+        await uploadTextToCFDrop(body, title, { ttlSeconds, burnAfterRead });
+      }
+    });
+  }
+
+  function confirmDeleteCFDropItem(dropId) {
+    if (!dropId || !cfWorkerReady()) return;
+    const item = (state.cfRuntime.dropItems || []).find((x) => x.id === dropId);
+    const label = item?.name || dropId;
+    showDialog({
+      type: 'confirm',
+      icon: 'trash',
+      title: L('从 Cloudflare R2 彻底物理删除？', 'Permanently delete from CF R2?'),
+      copy: L(
+        `确定删除空投「${label}」吗？确认后将直接从你的 Cloudflare R2 存储桶与 KV 中彻底物理删除原文件，释放云端空间，下载链接与二维码立即失效。`,
+        `Permanently delete "${label}" from your Cloudflare R2 bucket and KV? Its download link and QR code will immediately 404.`
+      ),
+      confirmLabel: L('确认真实删除', 'Delete permanently'),
+      danger: true,
+      async onConfirm() {
+        await deleteCFDropItem(dropId);
+      }
+    });
+  }
+
+  async function deleteCFDropItem(dropId) {
+    if (!dropId || !cfWorkerReady()) return;
+    dropListSeq += 1;
+    try {
+      await cfWorkerRequest('DELETE', `/api/drop/item?id=${encodeURIComponent(dropId)}`);
+      state.cfRuntime.dropItems = (state.cfRuntime.dropItems || []).filter((x) => x.id !== dropId);
+      if (state.cfRuntime.lastDrop?.id === dropId) {
+        state.cfRuntime.lastDrop = state.cfRuntime.dropItems[0] || null;
+      }
+      if (state.view === 'settings' && state.settingsPage === 'cf-drop') refreshSettingsView();
+      if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+      toast(L('已从 Cloudflare R2 存储桶与 KV 彻底物理删除！', 'Permanently deleted from Cloudflare R2 & KV!'), { type: 'success' });
+    } catch (err) {
+      toast(err.message || L('删除失败', 'Delete failed'), { type: 'error' });
+    }
+  }
+
+  function renderCFDropSettings() {
+    const items = state.cfRuntime.dropItems || [];
+    const ttl = Number(state.cfRuntime.dropTtl ?? 86400);
+    const burn = Boolean(state.cfRuntime.dropBurn);
+    const latest = state.cfRuntime.lastDrop && items.some((x) => x.id === state.cfRuntime.lastDrop.id)
+      ? state.cfRuntime.lastDrop
+      : (items[0] || null);
+    const qrSvg = latest?.pageUrl ? encodeQrSvg(latest.pageUrl, 136) : '';
+
+    ui.subview.innerHTML = `
+      ${settingsPageHead(L('R2 跨端文件空投箱', 'R2 Cross-Device Airdrop'))}
+      <div class="subview-body">
+        <div class="settings-card" style="margin-bottom:12px">
+          <div class="tool-card-body">
+            <div style="font-size:11.5px;color:var(--ink-2);line-height:1.55">
+              支持任意格式文件（PDF / 压缩包 / 安装包 / 图片）与长文本跨电脑 ↔ 手机互传。到期后由 Cloudflare Cron 自动从 R2 存储桶物理清理，不留垃圾占空间。
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <select class="drop-ttl-select r2-sort-select" aria-label="自动清理时间">
+                <option value="3600" ${ttl === 3600 ? 'selected' : ''}>有效期：1 小时自动清理</option>
+                <option value="86400" ${ttl === 86400 ? 'selected' : ''}>有效期：24 小时自动清理</option>
+                <option value="604800" ${ttl === 604800 ? 'selected' : ''}>有效期：7 天自动清理</option>
+                <option value="0" ${ttl === 0 ? 'selected' : ''}>有效期：永久保留</option>
+              </select>
+              <button type="button" class="tool-btn${burn ? ' primary' : ''}" data-action="drop-toggle-burn">
+                🔥 1次即焚：${burn ? '已开启' : '关闭'}
+              </button>
+            </div>
+            <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
+              <input type="file" class="drop-page-file-input" multiple hidden />
+              <button type="button" class="tool-btn primary" data-action="drop-pick-file">${icon('upload', 12)} 选择文件生成二维码</button>
+              <button type="button" class="tool-btn" data-action="drop-send-text-dialog">${icon('copy', 12)} 投递文本 / 代码</button>
+              <button type="button" class="tool-btn" style="margin-left:auto;padding:0 9px" data-action="drop-refresh-list" title="刷新">${icon('refresh', 12)}</button>
+            </div>
+          </div>
+        </div>
+
+        ${latest ? `
+          <div class="drop-qr-wrap" style="margin-bottom:12px">
+            <div style="font-size:11px;font-weight:650;color:var(--accent-strong)">最新空投 · 手机相机扫一扫即刻下载</div>
+            ${qrSvg ? `<div class="drop-qr-svg" style="width:148px;height:148px">${qrSvg}</div>` : ''}
+            <div style="font-size:12.5px;font-weight:650;word-break:break-all" data-i18n-skip>${escapeHTML(latest.name)}</div>
+            <div style="font-size:11px;color:var(--ink-3)">${formatFileSize(latest.size || 0)} · ${escapeHTML(formatDropRemaining(latest))}</div>
+            <div style="display:flex;gap:7px">
+              <button type="button" class="tool-btn primary" data-action="drop-copy-url" data-url="${escapeAttr(latest.pageUrl)}">${icon('copy', 11)} 复制短链</button>
+              <button type="button" class="tool-btn" data-action="open-record-url" data-url="${escapeAttr(latest.pageUrl)}">${icon('external', 11)} 打开接收页</button>
+            </div>
+          </div>
+        ` : ''}
+
+        <div class="settings-subhead">当前生效中的空投 (${items.length})</div>
+        <div class="settings-card">
+          ${items.length ? items.map((it) => `
+            <div class="settings-row drop-item-row">
+              <span class="row-icon">${icon(it.kind === 'text' ? 'page' : 'airdrop', 14)}</span>
+              <div class="row-main">
+                <div class="row-title" data-i18n-skip title="${escapeAttr(it.name)}">${escapeHTML(it.name)}</div>
+                <div class="row-sub">${formatFileSize(it.size || 0)} · ${escapeHTML(formatDropRemaining(it))}</div>
+              </div>
+              <div class="drop-item-actions">
+                <button type="button" class="r2-mini-btn primary" data-action="drop-show-qr" data-id="${escapeAttr(it.id)}" title="显示二维码">${icon('qrcode', 11)} 码</button>
+                <button type="button" class="r2-mini-btn" data-action="drop-copy-url" data-url="${escapeAttr(it.pageUrl)}">复制</button>
+                <button type="button" class="r2-mini-btn danger" data-action="drop-delete-item" data-id="${escapeAttr(it.id)}" title="从 R2 物理删除">${icon('trash', 10)}</button>
+              </div>
+            </div>
+          `).join('') : `
+            <div class="settings-row">
+              <div class="row-sub">当前没有暂存的空投文件。点击上方「选择文件生成二维码」即可跨电脑与手机极速互传。</div>
+            </div>
+          `}
+        </div>
+      </div>
+    `;
+  }
+
+  // ---------------------------------------------------------------------------
   // Main Panel "工具" (Tools) Workbench Tab
   // ---------------------------------------------------------------------------
 
@@ -22252,10 +23827,14 @@
 
   function renderToolsPane() {
     if (!ui.toolsPane) return;
+    const prevToolsTop = ui.toolsPane.scrollTop || 0;
     const cf = state.config.cf || CF_DEFAULTS;
     const ready = cfWorkerReady();
     if (ready && !state.cfRuntime.r2Loaded && !state.cfRuntime.r2Busy) {
       loadR2GalleryItems({ silent: true });
+    }
+    if (ready && !state.cfRuntime.dropLoaded && !state.cfRuntime.dropBusy) {
+      loadCFDropItems({ silent: true });
     }
     if (ready && !state.cfRuntime.mailAddrsLoaded && !state.cfRuntime.mailBusy) {
       syncTempMailAddresses({ silent: true });
@@ -22263,6 +23842,8 @@
     const addr = cf.mailActiveAddress || '';
     const latestMail = (state.cfRuntime.mailMessages || [])[0] || null;
     const r2Count = (state.cfRuntime.r2Items || []).length;
+    const dropCount = (state.cfRuntime.dropItems || []).length;
+    const immActive = Boolean(state.immersiveTranslate?.active);
     const pageEntry = typeof currentPageStoreEntry === 'function' ? currentPageStoreEntry() : null;
     const pageHighlights = Array.isArray(pageEntry?.highlights) ? pageEntry.highlights : [];
     const bm = pageEntry?.bookmark || null;
@@ -22342,7 +23923,7 @@
       <div class="settings-card" style="margin-bottom:12px">
         <div class="tool-card-body">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-            <div style="font-size:11.5px;color:var(--ink-2)">独立存储在你的 Cloudflare R2 图床（与 Notion 记录分开管理，支持本页直接 ⌘/Ctrl+V 粘贴上传）</div>
+            <div style="font-size:11.5px;color:var(--ink-2)">独立存储在你的 Cloudflare R2 图床（支持本页 ⌘/Ctrl+V 粘贴上传）</div>
           </div>
           <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
             <button type="button" class="tool-btn primary" data-action="open-cf-page" data-page="cf-r2-gallery">${icon('image', 12)} 图床管理${state.cfRuntime.r2Loaded ? ` (${r2Count})` : ''}</button>
@@ -22355,6 +23936,30 @@
               <button type="button" class="tool-btn" style="height:24px;padding:0 8px;font-size:10.5px" data-action="copy-last-r2-md">${icon('copy', 10)} 复制</button>
             </div>
           ` : ''}
+        </div>
+      </div>
+
+      <div class="settings-subhead">R2 跨端文件空投箱（电脑 ↔ 手机扫码快传）</div>
+      <div class="settings-card" style="margin-bottom:12px">
+        <div class="tool-card-body">
+          <div style="font-size:11.5px;color:var(--ink-2)">传任意文件或文本秒生离线二维码</div>
+          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
+            <input type="file" class="tools-drop-file-input" multiple hidden />
+            <button type="button" class="tool-btn primary" data-action="tools-pick-drop-file">${icon('airdrop', 12)} 传文件生二维码</button>
+            <button type="button" class="tool-btn" data-action="drop-send-text-dialog">${icon('copy', 12)} 投递文本</button>
+            <button type="button" class="tool-btn" data-action="open-cf-page" data-page="cf-drop">${icon('qrcode', 12)} 空投箱${state.cfRuntime.dropLoaded ? ` (${dropCount})` : ''}</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-subhead">AI 网页精读与沉浸双语对照</div>
+      <div class="settings-card" style="margin-bottom:12px">
+        <div class="tool-card-body">
+          <div style="font-size:11.5px;color:var(--ink-2)">一键提炼当前长文核心要点存入 Notion</div>
+          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
+            <button type="button" class="tool-btn primary" data-action="ai-summarize-page">${icon('sparkle', 12)} AI 总结当前网页</button>
+            <button type="button" class="tool-btn${immActive ? ' primary' : ''}" data-action="toggle-immersive-translate">${icon('globe', 12)} ${immActive ? '关闭双语对照（恢复原文）' : '整页双语对照翻译'}</button>
+          </div>
         </div>
       </div>
 
@@ -22416,6 +24021,12 @@
         </div>
       </div>
     `;
+    if (prevToolsTop > 0) {
+      ui.toolsPane.scrollTop = prevToolsTop;
+      requestAnimationFrame(() => {
+        if (ui.toolsPane?.isConnected && ui.toolsPane.scrollTop === 0) ui.toolsPane.scrollTop = prevToolsTop;
+      });
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -22925,30 +24536,36 @@
     });
   }
 
-  async function grabWebImage(imgEl, targetMode = 'notion') {
+  async function resolveWebImageFile(imgEl) {
     const candidates = resolveBestWebImageUrls(imgEl);
-    if (!candidates.length) return;
+    if (!candidates.length) throw new Error(L('未找到有效的图片地址', 'No valid image source found'));
     const altHint = String(imgEl?.getAttribute?.('alt') || imgEl?.getAttribute?.('title') || document.title || '').trim().slice(0, 80);
+    let file = null;
+    let lastErr = null;
+    for (const candidateUrl of candidates) {
+      try {
+        file = await fetchWebImageAsFile(candidateUrl, altHint);
+        if (file) break;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (!file) {
+      try {
+        file = await rasterizeImgElementToFile(imgEl, altHint);
+      } catch (_) {}
+    }
+    if (!file) throw lastErr || new Error(L('抓取图片失败', 'Failed to grab image'));
+    return file;
+  }
+
+  async function grabWebImage(imgEl, targetMode = 'notion') {
+    if (!imgEl) return;
     imgGrabSuppressUntil = Date.now() + 650;
     hideImgGrabPill();
     const loadingToast = toast(L('正在抓取图片…', 'Grabbing image…'), { timeout: 25000 });
     try {
-      let file = null;
-      let lastErr = null;
-      for (const candidateUrl of candidates) {
-        try {
-          file = await fetchWebImageAsFile(candidateUrl, altHint);
-          if (file) break;
-        } catch (err) {
-          lastErr = err;
-        }
-      }
-      if (!file) {
-        try {
-          file = await rasterizeImgElementToFile(imgEl, altHint);
-        } catch (_) {}
-      }
-      if (!file) throw lastErr || new Error(L('转存图片失败', 'Failed to grab image'));
+      const file = await resolveWebImageFile(imgEl);
 
       if (targetMode === 'r2') {
         const uploaded = await uploadFileToCFR2(file);
@@ -22991,6 +24608,500 @@
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Multimodal Web Image OCR + AI Translation (`grab-img-translate`)
+  // ---------------------------------------------------------------------------
+
+  async function fileToVisionDataUrl(file, maxSide = 1560) {
+    const mime = /^image\/(png|jpeg|jpg|webp|gif)$/i.test(file.type || '') ? file.type : 'image/jpeg';
+    if (typeof createImageBitmap === 'function' && typeof document.createElement === 'function') {
+      try {
+        const bmp = await createImageBitmap(file);
+        const w = bmp.width || 0;
+        const h = bmp.height || 0;
+        if (w > 0 && h > 0 && (w > maxSide || h > maxSide || file.size > 680 * 1024 || !/^image\/(png|jpeg)$/i.test(mime))) {
+          const scale = Math.min(1, maxSide / Math.max(w, h));
+          const cw = Math.max(1, Math.round(w * scale));
+          const ch = Math.max(1, Math.round(h * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = cw;
+          canvas.height = ch;
+          const ctx = canvas.getContext?.('2d');
+          if (ctx) {
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, cw, ch);
+            ctx.drawImage(bmp, 0, 0, cw, ch);
+            bmp.close?.();
+            const out = canvas.toDataURL('image/jpeg', 0.88);
+            if (typeof out === 'string' && out.startsWith('data:image/')) return out;
+          }
+        }
+        bmp.close?.();
+      } catch (_) {}
+    }
+    const buf = await file.arrayBuffer();
+    return `data:${mime};base64,${bytesToBase64(new Uint8Array(buf))}`;
+  }
+
+  function normalizeVisionModelId(modelId) {
+    const id = String(modelId || '').trim();
+    if (!id.startsWith('@cf/')) return id;
+    if (/llama-4-scout|llama-3\.2.*vision|mistral-small-3\.1|llava/i.test(id)) return id;
+    return '@cf/meta/llama-4-scout-17b-16e-instruct';
+  }
+
+  function visionModelConfigs() {
+    const list = [];
+    const customGeneral = rawAiConfigOf('general');
+    const customTranslate = rawAiConfigOf('translate');
+    if (translationModelReady(customTranslate)) {
+      list.push(Object.assign({}, customTranslate, {
+        model: normalizeVisionModelId(customTranslate.model),
+        temperature: 0.15
+      }));
+    } else if (translationModelReady(customGeneral)) {
+      list.push(Object.assign({}, customGeneral, {
+        model: normalizeVisionModelId(customGeneral.model),
+        temperature: 0.15
+      }));
+    }
+    if (typeof cfWorkerReady === 'function' && cfWorkerReady()) {
+      const cf = state.config.cf || CF_DEFAULTS;
+      const workerBase = normalizeWorkerBase(cf.workerUrl);
+      const workerToken = String(cf.workerToken || '').trim();
+      if (workerBase && workerToken) {
+        list.push({
+          baseUrl: `${workerBase}/api/ai/v1`,
+          apiKey: workerToken,
+          model: '@cf/meta/llama-4-scout-17b-16e-instruct',
+          temperature: 0.15,
+          _viaCFWorker: true
+        });
+      }
+    }
+    return list;
+  }
+
+  function parseVisionTranslateOutput(raw) {
+    const text = String(raw || '').replace(/^```[a-z]*\s*/i, '').replace(/\s*```$/i, '').trim();
+    if (!text || /\[\[EMPTY\]\]/i.test(text)) {
+      return { empty: true, ocrText: '', translatedText: '' };
+    }
+    const tagged = text.match(/\[\[OCR\]\]\s*([\s\S]*?)\s*\[\[TRANS\]\]\s*([\s\S]*)$/i);
+    if (tagged) {
+      return {
+        empty: false,
+        ocrText: tagged[1].trim(),
+        translatedText: tagged[2].trim()
+      };
+    }
+    const transOnly = text.match(/\[\[TRANS\]\]\s*([\s\S]*)$/i);
+    if (transOnly) {
+      return { empty: false, ocrText: '', translatedText: transOnly[1].trim() };
+    }
+    const cleaned = text.replace(/^(以下是图片中文字的[^：\n]*译文[：:]\s*)/i, '').trim();
+    return { empty: !cleaned, ocrText: '', translatedText: cleaned };
+  }
+
+  function positionImgTransPopover() {
+    if (!ui.imgTransPopover || ui.imgTransPopover.hidden) return;
+    const it = state.imgTranslate;
+    const cardW = 364;
+    const cardH = ui.imgTransPopover.offsetHeight > 40 ? ui.imgTransPopover.offsetHeight : 230;
+    if (it.pos && Number.isFinite(it.pos.left) && Number.isFinite(it.pos.top)) {
+      const left = clamp(it.pos.left, 8, Math.max(8, window.innerWidth - cardW - 8));
+      const top = clamp(it.pos.top, 8, Math.max(8, window.innerHeight - Math.min(cardH, 160) - 8));
+      ui.imgTransPopover.style.left = `${Math.round(left)}px`;
+      ui.imgTransPopover.style.top = `${Math.round(top)}px`;
+      return;
+    }
+    const rect = it.rect || { top: 80, right: window.innerWidth - 40, left: 40, bottom: 320 };
+    const rightSpace = window.innerWidth - rect.right;
+    const preferredLeft = rightSpace >= cardW + 20
+      ? rect.right + 10
+      : Math.min(window.innerWidth - cardW - 10, rect.right - cardW - 8);
+    const left = clamp(preferredLeft, 10, Math.max(10, window.innerWidth - cardW - 10));
+    const top = clamp(Math.max(10, rect.top + 8), 10, Math.max(10, window.innerHeight - Math.min(cardH, 260) - 12));
+    ui.imgTransPopover.style.left = `${Math.round(left)}px`;
+    ui.imgTransPopover.style.top = `${Math.round(top)}px`;
+  }
+
+  function renderImgTransPopover() {
+    if (!ui.imgTransPopover) return;
+    const it = state.imgTranslate;
+    if (!it.active) {
+      ui.imgTransPopover.hidden = true;
+      ui.imgTransPopover.innerHTML = '';
+      return;
+    }
+    const isAnalyze = it.mode === 'analyze';
+    const langChoices = [
+      ['auto', L('自动', 'Auto')],
+      ['zh', '中文'],
+      ['en', 'EN'],
+      ['ja', '日本語']
+    ];
+    let bodyHtml = '';
+    if (it.busy) {
+      const stageTitle = it.stage === 'fetch'
+        ? L('正在读取高清原图…', 'Fetching original image…')
+        : (isAnalyze
+            ? L('AI 正在看图解析与提炼总结…', 'AI is analyzing & summarizing image…')
+            : L('AI 正在识别图片文字并翻译…', 'AI is extracting & translating text…'));
+      const stageSub = isAnalyze
+        ? L('正在识别画面重点、红框标注与核心信息，请稍候…', 'Identifying highlights, annotations & key takeaways…')
+        : L('多模态视觉模型正在提取排版与文字，请稍候…', 'Multimodal vision OCR & translation in progress…');
+      bodyHtml = `
+        <div class="img-vision-loading" role="status" aria-live="polite">
+          <div class="img-vision-loading-row">
+            <span class="img-vision-ring" aria-hidden="true"></span>
+            <div>
+              <div class="img-vision-stage-title">${stageTitle}</div>
+              <div class="img-vision-stage-sub">${stageSub}</div>
+            </div>
+          </div>
+          <div class="img-vision-skels" aria-hidden="true">
+            <div class="img-vision-skel" style="width:94%"></div>
+            <div class="img-vision-skel" style="width:81%"></div>
+            <div class="img-vision-skel" style="width:62%"></div>
+          </div>
+        </div>
+      `;
+    } else if (it.missingConfig) {
+      bodyHtml = `
+        <div class="img-vision-error">
+          ${icon('sparkle', 15)}
+          <div>
+            <div>${L('尚未配置多模态视觉模型。连接 Cloudflare Worker 即可免费启用图片翻译与看图解析总结（Llama 4 Scout 视觉模型），或在 AI 设置中填写支持视觉的 OpenAI 兼容模型。', 'Connect Cloudflare Worker for zero-config free Vision OCR, translation & image analysis, or configure a vision model in AI Settings.')}</div>
+            <div style="display:flex;gap:6px;margin-top:9px;flex-wrap:wrap">
+              <button class="img-trans-btn primary" data-action="img-trans-open-cf" type="button">${L('连接 CF 免费 AI', 'Connect CF Free AI')}</button>
+              <button class="img-trans-btn" data-action="img-trans-open-settings" type="button">${L('AI 设置', 'AI Settings')}</button>
+            </div>
+          </div>
+        </div>
+      `;
+    } else if (it.error) {
+      bodyHtml = `
+        <div class="img-vision-error">
+          ${icon('warning', 15)}
+          <div>
+            <div>${escapeHTML(it.error)}</div>
+            <div style="display:flex;gap:6px;margin-top:9px;flex-wrap:wrap">
+              <button class="img-trans-btn primary" data-action="retry-img-trans" type="button">${L('重试', 'Retry')}</button>
+              <button class="img-trans-btn" data-action="img-trans-open-settings" type="button">${L('AI 设置', 'AI Settings')}</button>
+            </div>
+          </div>
+        </div>
+      `;
+    } else if (isAnalyze) {
+      bodyHtml = `<div class="img-trans-md" data-i18n-skip>${renderAIText(it.analysisText)}</div>`;
+    } else {
+      bodyHtml = `
+        <div class="img-trans-text" data-i18n-skip>${escapeHTML(it.translatedText)}</div>
+        ${it.ocrText ? `
+          <div class="img-trans-ocr-wrap">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+              <button type="button" class="img-trans-ocr-toggle" data-action="toggle-img-trans-ocr">
+                ${icon(it.showOcr ? 'chevronDown' : 'chevronRight', 11)}
+                <span>${it.showOcr ? L('收起识别原文', 'Hide OCR text') : L('查看识别原文', 'Show OCR source')}</span>
+              </button>
+              ${it.showOcr ? `<button type="button" class="img-trans-ocr-toggle" data-action="copy-img-trans-ocr">${icon('copy', 10)} <span>${L('复制原文', 'Copy OCR')}</span></button>` : ''}
+            </div>
+            ${it.showOcr ? `<div class="img-trans-ocr-box" data-i18n-skip>${escapeHTML(it.ocrText)}</div>` : ''}
+          </div>
+        ` : ''}
+      `;
+    }
+
+    const activeOutput = isAnalyze ? it.analysisText : it.translatedText;
+    const showFoot = Boolean(!it.busy && !it.error && !it.missingConfig && activeOutput);
+    ui.imgTransPopover.innerHTML = `
+      <div class="img-trans-head" title="${L('按住标题栏可自由拖动位置', 'Drag header to move')}">
+        <div class="img-trans-modes" role="tablist" aria-label="${L('图片 AI 模式', 'Image AI mode')}">
+          <button type="button" role="tab" aria-selected="${!isAnalyze}" class="img-trans-mode${!isAnalyze ? ' active' : ''}" data-action="img-trans-mode" data-mode="translate" ${it.busy ? 'disabled' : ''}>
+            ${icon('translate', 12)} <span>${L('翻译', 'Translate')}</span>
+          </button>
+          <button type="button" role="tab" aria-selected="${isAnalyze}" class="img-trans-mode${isAnalyze ? ' active' : ''}" data-action="img-trans-mode" data-mode="analyze" ${it.busy ? 'disabled' : ''}>
+            ${icon('sparkle', 12)} <span>${L('解析总结', 'Analyze')}</span>
+          </button>
+        </div>
+        ${!isAnalyze ? `
+          <div class="img-trans-langs" role="group" aria-label="${L('目标语言', 'Target language')}">
+            ${langChoices.map(([code, label]) => `<button type="button" class="img-trans-lang${it.target === code ? ' active' : ''}" data-action="img-trans-target" data-target="${code}" ${it.busy ? 'disabled' : ''}>${label}</button>`).join('')}
+          </div>
+        ` : '<span style="margin-left:auto"></span>'}
+        <button type="button" class="img-trans-close" data-action="close-img-trans" title="${L('关闭 (Esc)', 'Close (Esc)')}" aria-label="${L('关闭', 'Close')}">${icon('close', 13)}</button>
+      </div>
+      ${it.busy ? `<div class="img-vision-bar" role="progressbar" aria-label="${L('正在处理', 'Loading')}"><span class="img-vision-bar-fill"></span></div>` : ''}
+      <div class="img-trans-body">${bodyHtml}</div>
+      ${showFoot ? `
+        <div class="img-trans-foot">
+          <button type="button" class="img-trans-btn" data-action="copy-img-trans">${icon('copy', 11)} <span>${isAnalyze ? L('复制总结', 'Copy') : L('复制译文', 'Copy')}</span></button>
+          <button type="button" class="img-trans-btn primary" data-action="save-img-trans-notion" ${it.savingNotion ? 'disabled' : ''}>
+            ${it.savingNotion ? `<span class="spinner" style="width:11px;height:11px;border-width:1.6px"></span>` : icon('logo', 11)}
+            <span>${it.savingNotion ? L('保存中…', 'Saving…') : L('图文存 Notion', 'Save to Notion')}</span>
+          </button>
+          <button type="button" class="img-trans-btn" data-action="retry-img-trans" title="${L('重新生成', 'Regenerate')}">${icon('refresh', 11)}</button>
+          <button type="button" class="img-trans-btn" data-action="ask-img-trans-ai" style="margin-left:auto">${icon('sparkle', 11)} <span>${L('问 AI', 'Ask AI')}</span></button>
+        </div>
+      ` : ''}
+    `;
+    ui.imgTransPopover.hidden = false;
+    positionImgTransPopover();
+  }
+
+  function closeImgTransPopover() {
+    const it = state.imgTranslate;
+    it.seq += 1;
+    it.active = false;
+    it.busy = false;
+    it.stage = '';
+    it.savingNotion = false;
+    renderImgTransPopover();
+  }
+
+  async function runWebImageVision(imgEl, options = {}) {
+    const it = state.imgTranslate;
+    const nextMode = options.mode === 'analyze' ? 'analyze' : 'translate';
+    const nextTarget = options.target || it.target || 'auto';
+    const sameImg = Boolean(imgEl && it.imgEl === imgEl && it.dataUrl && it.file);
+    const reuseLoaded = Boolean((options.reuseImage || sameImg) && it.dataUrl && it.file);
+    const targetImg = imgEl || it.imgEl;
+    if (!targetImg && !reuseLoaded) return;
+
+    // Instant cache hit when switching tabs on the exact same already-processed image (unless forceRefresh)
+    if (reuseLoaded && !options.forceRefresh) {
+      if (nextMode === 'analyze' && it.analysisText) {
+        it.active = true;
+        it.busy = false;
+        it.mode = 'analyze';
+        it.error = '';
+        it.missingConfig = false;
+        imgGrabSuppressUntil = Date.now() + 650;
+        hideImgGrabPill();
+        renderImgTransPopover();
+        return;
+      }
+      if (nextMode === 'translate' && it.translatedText && it.translatedLang === nextTarget) {
+        it.active = true;
+        it.busy = false;
+        it.mode = 'translate';
+        it.error = '';
+        it.missingConfig = false;
+        imgGrabSuppressUntil = Date.now() + 650;
+        hideImgGrabPill();
+        renderImgTransPopover();
+        return;
+      }
+    }
+
+    const seq = ++it.seq;
+    it.active = true;
+    it.busy = true;
+    it.mode = nextMode;
+    it.target = nextTarget;
+    it.stage = reuseLoaded ? 'ai' : 'fetch';
+    it.error = '';
+    it.missingConfig = false;
+
+    if (!reuseLoaded) {
+      it.imgEl = targetImg;
+      it.rect = targetImg.getBoundingClientRect();
+      it.pos = null;
+      it.file = null;
+      it.dataUrl = '';
+      it.ocrText = '';
+      it.translatedText = '';
+      it.translatedLang = '';
+      it.analysisText = '';
+      it.showOcr = false;
+    }
+    imgGrabSuppressUntil = Date.now() + 650;
+    hideImgGrabPill();
+
+    const candidates = visionModelConfigs();
+    if (!candidates.length) {
+      it.busy = false;
+      it.stage = '';
+      it.missingConfig = true;
+      renderImgTransPopover();
+      return;
+    }
+
+    // Render loading animation immediately before any async fetch/encode work!
+    renderImgTransPopover();
+    await new Promise((r) => setTimeout(r, 0));
+    if (seq !== it.seq || !it.active) return;
+
+    try {
+      if (!reuseLoaded) {
+        const file = await resolveWebImageFile(targetImg);
+        if (seq !== it.seq || !it.active) return;
+        const dataUrl = await fileToVisionDataUrl(file);
+        if (seq !== it.seq || !it.active) return;
+        it.file = file;
+        it.dataUrl = dataUrl;
+        it.stage = 'ai';
+        renderImgTransPopover();
+      }
+
+      let visionPrompt = '';
+      if (nextMode === 'analyze') {
+        visionPrompt = [
+          '请仔细观察并深度解析这张图片，使用清晰简洁的简体中文输出结构化总结（可使用 **加粗** 与 `- ` 要点列表，不要输出无关寒暄）：',
+          '1. **核心结论**：一句话精准概括这张图片表达的核心内容、公告意图或问题结论（若图中有红框、箭头、高亮区域、弹窗提示或报错日志，请优先重点解读被标记区域；若包含英文/外文关键信息，请直接给出准确的中文含义）。',
+          '2. **关键细节**：用 2～5 条精炼要点提炼图中的重要细节、数值/日期变化、功能对比或后续应对建议。'
+        ].join('\n');
+      } else {
+        const targetInstruction = nextTarget === 'auto'
+          ? '自动判断图片语言：若图片包含英文或其他外语（包括中英混排界面中的英文提示框、红框标注的英文段落或外文推文），请将外文准确翻译为自然流畅的简体中文（原有中文保持通顺）；仅当整张图片完全是纯中文且无外文段落时，才将其翻译为地道的 English。'
+          : `请将图片中的所有文字准确翻译为自然地道的${AI_LANGUAGE_NAMES[nextTarget] || '简体中文'}。`;
+
+        visionPrompt = [
+          '请完整识别这张图片中的所有正文与提示框文字（忽略无关的浏览器按钮水印），并完成翻译（若图中有红框或箭头重点标注的文字，请务必完整准确翻译）。',
+          targetInstruction,
+          '如果图片中完全没有任何可识别的文字，只输出 [[EMPTY]]。',
+          '否则请严格按照以下标记格式输出，不要添加任何开场白、说明或多余解释：',
+          '[[OCR]]',
+          '（识别出的原始文字，保留原有段落换行）',
+          '[[TRANS]]',
+          '（对应的译文，保留原有段落换行）'
+        ].join('\n');
+      }
+
+      const messages = [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: visionPrompt },
+            { type: 'image_url', image_url: { url: it.dataUrl } }
+          ]
+        }
+      ];
+
+      let rawOutput = '';
+      let lastModelErr = null;
+      for (const modelCfg of candidates) {
+        try {
+          rawOutput = await aiRequestWithConfig(modelCfg, messages, { maxTokens: 1600, timeout: 45000 });
+          if (rawOutput) break;
+        } catch (err) {
+          lastModelErr = err;
+        }
+      }
+      if (seq !== it.seq || !it.active) return;
+      if (!rawOutput) {
+        throw lastModelErr || new Error(nextMode === 'analyze' ? L('图片解析总结失败，请稍后重试', 'Image analysis failed') : L('图片识别翻译失败，请稍后重试', 'Image OCR & translation failed'));
+      }
+
+      if (nextMode === 'analyze') {
+        it.analysisText = String(rawOutput || '').replace(/^```[a-z]*\s*/i, '').replace(/\s*```$/i, '').trim();
+      } else {
+        const parsed = parseVisionTranslateOutput(rawOutput);
+        if (parsed.empty) {
+          it.error = L('未在该图片中检测到可识别的文字内容，可点击上方「解析总结」进行画面解读', 'No text detected — switch to Analyze tab to summarize visual content');
+        } else {
+          it.ocrText = parsed.ocrText;
+          it.translatedText = parsed.translatedText;
+          it.translatedLang = nextTarget;
+        }
+      }
+    } catch (err) {
+      if (seq !== it.seq || !it.active) return;
+      it.error = err?.message || (nextMode === 'analyze' ? L('图片解析失败，请稍后重试', 'Failed to analyze image') : L('图片翻译失败，请稍后重试', 'Failed to translate image'));
+    } finally {
+      if (seq === it.seq && it.active) {
+        it.busy = false;
+        it.stage = '';
+        renderImgTransPopover();
+      }
+    }
+  }
+
+  function translateWebImage(imgEl, options = {}) {
+    return runWebImageVision(imgEl, Object.assign({}, options, { mode: 'translate' }));
+  }
+
+  function analyzeWebImage(imgEl, options = {}) {
+    return runWebImageVision(imgEl, Object.assign({}, options, { mode: 'analyze' }));
+  }
+
+  async function saveTranslatedImageToNotion() {
+    const it = state.imgTranslate;
+    const isAnalyze = it.mode === 'analyze';
+    const mainBody = isAnalyze ? it.analysisText : it.translatedText;
+    if (!mainBody || it.savingNotion) return;
+
+    const mdParts = [];
+    if (isAnalyze) {
+      mdParts.push(`### ✨ 图片解析总结\n\n${it.analysisText}`);
+      if (it.translatedText) mdParts.push(`### 🌐 图片译文\n\n${it.translatedText}`);
+    } else {
+      mdParts.push(`### 🌐 图片译文\n\n${it.translatedText}`);
+      if (it.ocrText) mdParts.push(`### 🔎 识别原文\n\n${it.ocrText}`);
+    }
+    const combinedMd = mdParts.join('\n\n');
+    const cleanFirstLine = mainBody.replace(/\*\*/g, '').replace(/^【[^】]+】\s*/, '').split('\n').find((l) => l.trim()) || '';
+    const summaryTitle = truncate(cleanFirstLine || document.title || (isAnalyze ? '图片解析总结' : '图片翻译摘录'), 72);
+    const noteTag = isAnalyze ? '图片解析' : '图片翻译';
+
+    if (!state.config.databaseId || !state.config.token) {
+      openPanel('capture', { allowDisconnected: true });
+      state.composer.text = combinedMd;
+      if (it.file) attachComposerImage(it.file, { announce: false });
+      renderComposer();
+      toast(L('已填入速记面板，连接 Notion 后即可保存', 'Loaded into composer — connect Notion to save'));
+      return;
+    }
+
+    it.savingNotion = true;
+    renderImgTransPopover();
+    try {
+      const extraBlocks = buildBlocks('paragraph', combinedMd);
+      const rec = await createRecord(
+        it.file ? 'image' : 'paragraph',
+        mainBody,
+        currentPageSource(),
+        {
+          file: it.file || null,
+          imageCaption: truncate(mainBody.replace(/\*\*/g, '').replace(/\s+/g, ' '), 140),
+          extraBlocks: it.file ? extraBlocks : undefined,
+          customTitle: `${isAnalyze ? '✨' : '🖼️'} ${summaryTitle}`,
+          tags: [noteTag]
+        }
+      );
+      toast(isAnalyze ? L('图片与解析总结已一并存入 Notion！', 'Image & analysis saved to Notion!') : L('图片与译文已一并存入 Notion！', 'Image & translation saved to Notion!'), {
+        type: 'success',
+        actionLabel: L('查看记录', 'View'),
+        onAction: () => {
+          openPanel('records');
+          openEdit(rec);
+        }
+      });
+    } catch (err) {
+      toast(err?.message || L('存入 Notion 失败', 'Failed to save to Notion'), { type: 'error' });
+    } finally {
+      it.savingNotion = false;
+      if (it.active) renderImgTransPopover();
+    }
+  }
+
+  function askAIAboutTranslatedImage() {
+    const it = state.imgTranslate;
+    if (!it.translatedText && !it.ocrText && !it.analysisText) return;
+    const ctxBody = [
+      it.analysisText ? `【图片解析总结】\n${it.analysisText}` : '',
+      it.ocrText ? `【图片原文】\n${it.ocrText}` : '',
+      it.translatedText ? `【图片译文】\n${it.translatedText}` : ''
+    ].filter(Boolean).join('\n\n');
+    closeImgTransPopover();
+    openAIWorkspace('ask', {
+      text: ctxBody,
+      title: `图片解读 · ${document.title || location.hostname}`,
+      url: location.href
+    });
+  }
+
   function showImgGrabPill(imgEl) {
     if (!ui.imgGrabPill || !imgEl || Date.now() < imgGrabSuppressUntil) return;
     const rect = imgEl.getBoundingClientRect();
@@ -23004,10 +25115,13 @@
     ui.imgGrabPill.innerHTML = `
       <button type="button" data-action="grab-img-notion" title="${L('直接存入 Notion 速记库（出现在「记录」中）', 'Save directly into Notion database')}">${icon('logo', 11)} <span>存 Notion</span></button>
       ${hasR2 ? `<button type="button" data-action="grab-img-r2" title="${L('仅存入 CF R2 图床并复制外链（出现在「图床管理」中）', 'Upload to CF R2 image host only')}">${icon('cloud', 11)} <span>存入图床</span></button>` : ''}
+      <span class="pill-sep" aria-hidden="true"></span>
+      <button type="button" data-action="grab-img-translate" title="${L('AI 识别图片中的文字并翻译（支持推文截图 / 英文弹窗）', 'OCR & translate text inside this image')}">${icon('translate', 11)} <span>翻译</span></button>
+      <button type="button" data-action="grab-img-analyze" title="${L('AI 深度看图解析并提炼核心结论与要点（优先解读红框 / 箭头标注）', 'Analyze image & summarize key points')}">${icon('sparkle', 11)} <span>解析总结</span></button>
     `;
     ui.imgGrabPill.hidden = false;
     const pillBox = ui.imgGrabPill.getBoundingClientRect();
-    const pillW = pillBox.width > 0 && pillBox.width < 320 ? pillBox.width : (hasR2 ? 182 : 94);
+    const pillW = pillBox.width > 0 && pillBox.width < 355 ? pillBox.width : (hasR2 ? 298 : 210);
     const pillH = pillBox.height > 0 && pillBox.height < 80 ? pillBox.height : 30;
     const maxTop = Math.min(window.innerHeight - pillH - 8, rect.bottom - pillH - 8);
     if (maxTop < 8) {
@@ -23877,7 +25991,7 @@
       if (target.closest(`#${HOST_ID}`)) return;
       clearTimeout(imgPillHideTimer);
       showImgGrabPill(target);
-    }, { passive: true });
+    }, sigOpt({ passive: true }));
 
     document.addEventListener('pointerout', (event) => {
       const target = event.target;
@@ -23886,7 +26000,7 @@
           if (!isImgPillHovered && !ui.imgGrabPill?.matches?.(':hover')) hideImgGrabPill();
         }, 280);
       }
-    }, { passive: true });
+    }, sigOpt({ passive: true }));
 
     if (ui.imgGrabPill) {
       ui.imgGrabPill.addEventListener('pointerenter', () => {
@@ -23897,6 +26011,39 @@
         isImgPillHovered = false;
         imgPillHideTimer = setTimeout(hideImgGrabPill, 200);
       });
+    }
+
+    if (ui.imgTransPopover) {
+      let dragState = null;
+      ui.imgTransPopover.addEventListener('pointerdown', (event) => {
+        if (event.button && event.button !== 0) return;
+        const t = event.target instanceof Element ? event.target : null;
+        if (!t || !t.closest('.img-trans-head') || t.closest('button')) return;
+        const box = ui.imgTransPopover.getBoundingClientRect();
+        dragState = {
+          pointerId: event.pointerId,
+          startX: event.clientX,
+          startY: event.clientY,
+          origLeft: parseFloat(ui.imgTransPopover.style.left) || box.left || 40,
+          origTop: parseFloat(ui.imgTransPopover.style.top) || box.top || 80
+        };
+        try { ui.imgTransPopover.setPointerCapture?.(event.pointerId); } catch (_) {}
+      });
+      ui.imgTransPopover.addEventListener('pointermove', (event) => {
+        if (!dragState || event.pointerId !== dragState.pointerId) return;
+        state.imgTranslate.pos = {
+          left: dragState.origLeft + (event.clientX - dragState.startX),
+          top: dragState.origTop + (event.clientY - dragState.startY)
+        };
+        positionImgTransPopover();
+      });
+      const endImgTransDrag = (event) => {
+        if (!dragState || (event?.pointerId != null && event.pointerId !== dragState.pointerId)) return;
+        try { ui.imgTransPopover.releasePointerCapture?.(dragState.pointerId); } catch (_) {}
+        dragState = null;
+      };
+      ui.imgTransPopover.addEventListener('pointerup', endImgTransDrag);
+      ui.imgTransPopover.addEventListener('pointercancel', endImgTransDrag);
     }
 
     document.addEventListener('click', (event) => {
@@ -23948,7 +26095,7 @@
       if (ui.hlPopover && !ui.hlPopover.hidden) {
         ui.hlPopover.hidden = true;
       }
-    }, true);
+    }, sigOpt({ capture: true }));
 
     // Re-apply permanent highlights when async SPA/table content renders — ONLY attach observer on pages that actually have saved highlights!
     syncHostHighlightObserver();
@@ -23956,8 +26103,8 @@
       syncHostHighlightObserver();
       if (currentPageStoreEntry()?.highlights?.length) scheduleRestoreHighlights(300);
     };
-    window.addEventListener('hashchange', onSpaRouteChange, { passive: true });
-    window.addEventListener('popstate', onSpaRouteChange, { passive: true });
+    window.addEventListener('hashchange', onSpaRouteChange, sigOpt({ passive: true }));
+    window.addEventListener('popstate', onSpaRouteChange, sigOpt({ passive: true }));
   }
 
   let hostDomObserver = null;
@@ -24001,12 +26148,481 @@
     }
   }
 
+  // ===========================================================================
+  // [Feature #1] Smart Webpage Main Content Extractor (for AI Page Summary)
+  // ===========================================================================
+
+  function extractReadablePageContent(maxChars = 11500) {
+    const title = String(document.title || location.hostname || '网页正文').trim();
+    const url = location.href;
+    if (!document.body) return { title, url, text: '' };
+
+    const prioritySelectors = [
+      'article[id^="post_1"] .cooked',
+      '.topic-post .cooked',
+      '#js_content',
+      'article.markdown-body',
+      '.markdown-body',
+      'article',
+      'main',
+      '[role="main"]',
+      '.post-content',
+      '.article-content',
+      '.entry-content',
+      '#content'
+    ];
+    let root = null;
+    for (const sel of prioritySelectors) {
+      const candidate = document.querySelector?.(sel);
+      const candidateText = String(candidate?.innerText || candidate?.textContent || '').trim();
+      if (candidate && candidateText.length >= 120) {
+        root = candidate;
+        break;
+      }
+    }
+    if (!root) root = document.body;
+
+    const skipSel = `#${HOST_ID}, script, style, noscript, svg, nav, footer, aside, form, [hidden], [aria-hidden="true"], [data-nqc-imm]`;
+    const blockNodes = root.querySelectorAll?.('h1, h2, h3, h4, p, li, blockquote, pre') || [];
+    const lines = [];
+    const seen = new Set();
+
+    for (const el of blockNodes) {
+      if (el.closest?.(skipSel)) continue;
+      const tag = String(el.tagName || '').toUpperCase();
+      if (tag !== 'PRE' && el.querySelector?.('p, ul, ol, pre, blockquote')) continue;
+      const raw = String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (raw.length < 3 || seen.has(raw)) continue;
+      seen.add(raw);
+      if (tag === 'H1') lines.push(`# ${raw}`);
+      else if (tag === 'H2') lines.push(`## ${raw}`);
+      else if (tag === 'H3' || tag === 'H4') lines.push(`### ${raw}`);
+      else if (tag === 'LI') lines.push(`- ${raw}`);
+      else if (tag === 'BLOCKQUOTE') lines.push(`> ${raw}`);
+      else if (tag === 'PRE') lines.push(`\`\`\`\n${String(el.textContent || '').trim().slice(0, 900)}\n\`\`\``);
+      else lines.push(raw);
+      if (lines.join('\n\n').length >= maxChars) break;
+    }
+
+    let finalBody = lines.join('\n\n').trim();
+    if (finalBody.length < 60) {
+      finalBody = String(root.innerText || root.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
+    }
+    return {
+      title,
+      url,
+      text: finalBody.slice(0, maxChars)
+    };
+  }
+
+  // ===========================================================================
+  // [Feature #4] Immersive Bilingual Page Translation (Viewport-First + Lazy)
+  // ===========================================================================
+
+  let immObserver = null;
+  let immPendingSet = new Set();
+  let immFlushTimer = 0;
+
+  function ensureHostImmersiveStyle() {
+    if (document.getElementById?.('nqc-imm-style')) return;
+    const style = document.createElement('style');
+    style.id = 'nqc-imm-style';
+    style.textContent = `
+      .nqc-imm-trans {
+        display: block;
+        margin: 6px 0 8px;
+        padding: 5px 10px;
+        border-left: 2.5px solid #dd6848;
+        background: rgba(221, 104, 72, 0.065);
+        border-radius: 0 6px 6px 0;
+        font-size: 0.94em;
+        line-height: 1.62;
+        color: inherit;
+        opacity: 0.92;
+        font-weight: normal;
+        text-align: start;
+      }
+      .nqc-imm-trans.loading {
+        opacity: 0.52;
+        font-size: 0.86em;
+      }
+    `;
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  function renderImmersiveFloatBar() {
+    if (!ui?.immBar) return;
+    const imm = state.immersiveTranslate;
+    if (!imm?.active) {
+      ui.immBar.hidden = true;
+      ui.immBar.innerHTML = '';
+      return;
+    }
+    ui.immBar.hidden = false;
+    const statusText = imm.busy
+      ? L(`双语译文中 ${imm.done}/${imm.total}`, `Translating ${imm.done}/${imm.total}`)
+      : L(`双语对照 ${imm.done}/${imm.total}`, `Bilingual ${imm.done}/${imm.total}`);
+    ui.immBar.innerHTML = `
+      ${imm.busy ? '<span class="spinner"></span>' : icon('globe', 13)}
+      <span>${escapeHTML(statusText)}</span>
+      <button type="button" class="imm-stop-btn" data-action="stop-immersive-translate">${L('恢复原文', 'Restore')}</button>
+    `;
+  }
+
+  function isMostlyTargetLang(text, targetLang) {
+    const clean = String(text || '').replace(/https?:\/\/\S+/g, '').replace(/[0-9\s\p{P}\p{S}]/gu, '');
+    if (!clean) return true;
+    const cjkCount = (clean.match(/[\u3400-\u9fff]/g) || []).length;
+    const cjkRatio = cjkCount / clean.length;
+    if (targetLang === 'zh-CHS' || targetLang === 'zh-CHT') {
+      return cjkRatio > 0.58;
+    }
+    if (targetLang === 'en') {
+      const asciiLetters = (clean.match(/[A-Za-z]/g) || []).length;
+      return asciiLetters / clean.length > 0.78 && cjkCount === 0;
+    }
+    return false;
+  }
+
+  function extractBlockTextPreservingInlineCode(el) {
+    const walk = (node) => {
+      if (!node) return '';
+      if (node.nodeType === 3) return node.nodeValue || '';
+      if (node.nodeType !== 1) return '';
+      if (node.hasAttribute?.('data-nqc-imm')) return '';
+      const tag = String(node.tagName || '').toUpperCase();
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'SVG') return '';
+      if (tag === 'BR') return '\n';
+      if (tag === 'CODE' || tag === 'KBD' || tag === 'SAMP') {
+        const codeTxt = String(node.textContent || '').trim();
+        return codeTxt ? `\`${codeTxt}\`` : '';
+      }
+      let out = '';
+      for (const child of (node.childNodes || [])) out += walk(child);
+      return out;
+    };
+    return walk(el).replace(/[ \t]+/g, ' ').trim();
+  }
+
+  function collectImmersiveTranslatableBlocks(targetLang) {
+    if (!document.body) return [];
+    const root = document.querySelector?.('article, main, [role="main"], .markdown-body, #content') || document.body;
+    const skipSel = `#${HOST_ID}, pre, code, kbd, samp, script, style, noscript, svg, math, .katex, .MathJax, .highlight, .hljs, nav, footer, form, textarea, input, select, button, [contenteditable="true"], [data-nqc-imm]`;
+    const candidates = Array.from(root.querySelectorAll?.('p, li, h1, h2, h3, h4, h5, blockquote, figcaption, dd') || []);
+    const result = [];
+    for (const el of candidates) {
+      if (el.closest?.(skipSel)) continue;
+      if (el.querySelector?.('p, ul, ol, pre, table, blockquote')) continue;
+      if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) continue;
+      if (el.querySelector?.(':scope > .nqc-imm-trans') || el.nextElementSibling?.classList?.contains('nqc-imm-trans')) continue;
+      const text = extractBlockTextPreservingInlineCode(el);
+      if (text.length < 4 || /^https?:\/\/\S+$/i.test(text)) continue;
+      if (isMostlyTargetLang(text, targetLang)) continue;
+      result.push({ el, text: text.slice(0, 1400) });
+      if (result.length >= 260) break;
+    }
+    return result;
+  }
+
+  async function translateImmersiveBatch(batchItems, targetLang) {
+    const config = aiConfigOf('translate');
+    const engine = translationEngineOf(config);
+    const targetName = AI_LANGUAGE_NAMES[targetLang] || '简体中文';
+
+    if (engine === 'youdao') {
+      const joined = batchItems.map((it) => it.text.replace(/\n+/g, ' ')).join('\n');
+      const res = await youdaoTranslateWithConfig(config, joined, { target: targetLang });
+      const lines = String(res || '').split('\n');
+      return batchItems.map((_, idx) => (lines[idx] || lines[0] || '').trim());
+    }
+
+    const promptBody = batchItems.map((it, idx) => `[[#${idx}]]\n${it.text}\n[[/#${idx}]]`).join('\n\n');
+    const sys = `You are a professional bilingual webpage translator. Translate EVERY numbered segment [[#N]]...[[/#N]] accurately and naturally into ${targetName}. Keep technical terms and backticked inline \`code\` intact. Return ONLY the translated segments wrapped in the EXACT SAME [[#N]]...[[/#N]] markers, with no extra commentary.`;
+    const rawReply = await aiRequestWithConfig(config, [
+      { role: 'system', content: sys },
+      { role: 'user', content: promptBody }
+    ], { maxTokens: 2000, timeout: 35000 });
+
+    const out = new Array(batchItems.length).fill('');
+    const re = /\[\[#(\d+)\]\]\s*([\s\S]*?)\s*\[\[\/#\1\]\]/g;
+    let m;
+    let matchedCount = 0;
+    while ((m = re.exec(String(rawReply || '')))) {
+      const idx = Number(m[1]);
+      if (idx >= 0 && idx < out.length) {
+        out[idx] = m[2].trim();
+        matchedCount += 1;
+      }
+    }
+    if (matchedCount === 0 && batchItems.length === 1) {
+      out[0] = String(rawReply || '').trim();
+    }
+    return out;
+  }
+
+  async function processImmersiveQueue(runId, targetLang) {
+    if (state.immersiveTranslate.runId !== runId || !state.immersiveTranslate.active) return;
+    const pending = Array.from(immPendingSet);
+    immPendingSet.clear();
+    if (!pending.length) return;
+
+    state.immersiveTranslate.busy = true;
+    renderImmersiveFloatBar();
+    const BATCH_SIZE = 6;
+
+    for (let i = 0; i < pending.length; i += BATCH_SIZE) {
+      if (state.immersiveTranslate.runId !== runId || !state.immersiveTranslate.active) return;
+      const chunk = pending.slice(i, i + BATCH_SIZE).filter((item) => item && !item.translated);
+      if (!chunk.length) continue;
+
+      for (const item of chunk) {
+        if (!item.node) {
+          const span = document.createElement('span');
+          span.className = 'nqc-imm-trans loading';
+          span.setAttribute('data-nqc-imm', '1');
+          span.textContent = L('译文中…', 'Translating…');
+          item.el.appendChild(span);
+          item.node = span;
+        }
+      }
+
+      try {
+        const translations = await translateImmersiveBatch(chunk, targetLang);
+        if (state.immersiveTranslate.runId !== runId || !state.immersiveTranslate.active) return;
+        chunk.forEach((item, idx) => {
+          const trans = String(translations[idx] || '').trim();
+          if (trans && item.node) {
+            item.node.classList.remove('loading');
+            item.node.textContent = trans;
+            item.translated = true;
+            state.immersiveTranslate.done += 1;
+          } else if (item.node) {
+            item.node.remove?.();
+            item.node = null;
+          }
+        });
+      } catch (err) {
+        chunk.forEach((item) => {
+          item.node?.remove?.();
+          item.node = null;
+        });
+        if (i === 0) {
+          toast(err.message || L('沉浸式翻译请求失败', 'Immersive translation failed'), { type: 'error' });
+        }
+        break;
+      }
+      renderImmersiveFloatBar();
+    }
+
+    if (state.immersiveTranslate.runId === runId) {
+      state.immersiveTranslate.busy = false;
+      renderImmersiveFloatBar();
+      if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+    }
+  }
+
+  function stopImmersivePageTranslation(options = {}) {
+    clearTimeout(immFlushTimer);
+    immPendingSet.clear();
+    if (immObserver) {
+      immObserver.disconnect();
+      immObserver = null;
+    }
+    state.immersiveTranslate.runId += 1;
+    state.immersiveTranslate.active = false;
+    state.immersiveTranslate.busy = false;
+    state.immersiveTranslate.total = 0;
+    state.immersiveTranslate.done = 0;
+    if (options.removeDom !== false && document.body) {
+      document.body.querySelectorAll?.('[data-nqc-imm="1"]').forEach((el) => {
+        if (typeof el.remove === 'function') el.remove();
+        else el.parentNode?.removeChild?.(el);
+      });
+    }
+    renderImmersiveFloatBar();
+    if (state.tab === 'tools' && state.view === 'main' && typeof renderToolsPane === 'function') renderToolsPane();
+    if (state.view === 'ai' && state.ai.mode === 'translate') renderAIView();
+    if (!options.silent) {
+      toast(L('已移除双语译文，恢复网页原貌', 'Original webpage restored'), { type: 'success' });
+    }
+  }
+
+  async function startImmersivePageTranslation(customTarget) {
+    if (!aiConfigReady('translate')) {
+      openAISettings('chat');
+      toast(L('请先连接 Cloudflare Worker 或配置翻译引擎', 'Connect CF Worker or configure translation first'), { type: 'error' });
+      return;
+    }
+    stopImmersivePageTranslation({ silent: true });
+    const cfgTarget = aiConfigOf('translate').target;
+    const sample = String(document.body?.innerText || document.body?.textContent || '').slice(0, 1200);
+    const defaultLang = (!cfgTarget || cfgTarget === 'auto')
+      ? ((sample.match(/[\u3400-\u9fff]/g) || []).length > sample.length * 0.25 ? 'en' : 'zh-CHS')
+      : cfgTarget;
+    const targetLang = customTarget || defaultLang;
+
+    const blocks = collectImmersiveTranslatableBlocks(targetLang);
+    if (!blocks.length) {
+      toast(L('当前页面没有需要翻译的外文段落（或已是目标语言）', 'No paragraphs need translation on this page'), { type: 'info' });
+      return;
+    }
+
+    ensureHostImmersiveStyle();
+    const runId = ++state.immersiveTranslate.runId;
+    Object.assign(state.immersiveTranslate, {
+      active: true,
+      busy: true,
+      target: targetLang,
+      total: blocks.length,
+      done: 0
+    });
+    renderImmersiveFloatBar();
+    if (state.tab === 'tools' && state.view === 'main' && typeof renderToolsPane === 'function') renderToolsPane();
+    if (state.view === 'ai' && state.ai.mode === 'translate') renderAIView();
+
+    const itemMap = new WeakMap();
+    const immediate = [];
+    const lazy = [];
+    const vh = window.innerHeight || 900;
+
+    for (const item of blocks) {
+      itemMap.set(item.el, item);
+      const rect = typeof item.el.getBoundingClientRect === 'function' ? item.el.getBoundingClientRect() : { top: 0, bottom: 100 };
+      if (rect.top < vh + 420 && rect.bottom > -200) {
+        immediate.push(item);
+      } else {
+        lazy.push(item);
+      }
+    }
+
+    for (const it of (immediate.length ? immediate : blocks.slice(0, 12))) {
+      immPendingSet.add(it);
+    }
+
+    if (lazy.length && typeof IntersectionObserver === 'function') {
+      immObserver = new IntersectionObserver((entries) => {
+        if (!state.immersiveTranslate.active || state.immersiveTranslate.runId !== runId) return;
+        let added = false;
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const item = itemMap.get(entry.target);
+          immObserver?.unobserve(entry.target);
+          if (item && !item.translated) {
+            immPendingSet.add(item);
+            added = true;
+          }
+        }
+        if (added) {
+          clearTimeout(immFlushTimer);
+          immFlushTimer = setTimeout(() => processImmersiveQueue(runId, targetLang), 120);
+        }
+      }, { rootMargin: '480px 0px' });
+      for (const it of lazy) immObserver.observe(it.el);
+    }
+
+    await processImmersiveQueue(runId, targetLang);
+  }
+
+  function toggleImmersivePageTranslation() {
+    if (state.immersiveTranslate?.active) {
+      stopImmersivePageTranslation({ silent: false });
+    } else {
+      startImmersivePageTranslation();
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Boot, Menu Commands & Public API
   // ---------------------------------------------------------------------------
 
+  function unmountCurrentInstance(preserveUi = true, extra = {}) {
+    try {
+      if (preserveUi) {
+        window.__NQC_HOTSWAP_STATE__ = {
+          panelOpen: Boolean(state.panelOpen),
+          tab: state.tab || 'capture',
+          view: state.view || 'main',
+          settingsPage: state.settingsPage || '',
+          settingsNavStack: Array.isArray(state.settingsNavStack) ? state.settingsNavStack.slice() : [],
+          upgradedTo: extra.upgradedTo || '',
+          silentToast: Boolean(extra.silentToast)
+        };
+      }
+      saveDraftNow('composer');
+      if (state.edit) saveDraftNow('edit');
+    } catch (_) {}
+    try { lifecycleController?.abort(); } catch (_) {}
+    try { clearInterval(tempMailPollTimer); } catch (_) {}
+    try { clearTimeout(autoCloudPushTimer); } catch (_) {}
+    try { clearTimeout(draftTimer); } catch (_) {}
+    try { if (typeof teardownStorageSync === 'function') teardownStorageSync(); } catch (_) {}
+    try { i18nObserver?.disconnect(); } catch (_) {}
+    try { hostDomObserver?.disconnect(); hostDomObserving = false; } catch (_) {}
+    try { if (typeof stopImmersivePageTranslation === 'function' && state.immersiveTranslate?.active) stopImmersivePageTranslation({ silent: true }); } catch (_) {}
+    try { ui?.host?.remove?.(); } catch (_) {}
+    state.mounted = false;
+    delete window.__NQC_UNMOUNT__;
+    delete window.__NQC_LOADED__;
+    delete window.__NQC_READY__;
+  }
+
+  function restorePostUpgradeUiState() {
+    let snap = window.__NQC_HOTSWAP_STATE__ || null;
+    delete window.__NQC_HOTSWAP_STATE__;
+    if (!snap && typeof sessionStorage !== 'undefined') {
+      try {
+        const raw = sessionStorage.getItem('nqc:reopen_after_update');
+        if (raw) {
+          sessionStorage.removeItem('nqc:reopen_after_update');
+          const parsed = JSON.parse(raw);
+          if (parsed && Date.now() - Number(parsed.at || 0) < 60000) {
+            snap = Object.assign({ panelOpen: true, upgradedTo: APP.version }, parsed);
+          }
+        }
+      } catch (_) {}
+    }
+    if (!snap) return false;
+    if (snap.panelOpen) {
+      openPanel(snap.tab || 'capture', { allowDisconnected: true });
+      if (snap.view === 'settings') {
+        if (snap.settingsPage) {
+          state.settingsNavStack = Array.isArray(snap.settingsNavStack) && snap.settingsNavStack.length
+            ? snap.settingsNavStack
+            : ['__SETTINGS_ROOT__'];
+          openCFSettingsPage(snap.settingsPage);
+        } else {
+          openSettings();
+        }
+      }
+    }
+    if (snap.upgradedTo && !snap.silentToast) {
+      toast(L(`🎉 已自动热升级至 v${APP.version}（无需手动刷新页面）`, `🎉 Live-upgraded to v${APP.version} without page reload!`), {
+        type: 'success',
+        timeout: 4500
+      });
+    }
+    return true;
+  }
+
   function boot() {
     if (state.mounted) return;
+    // Fast-path: if a newer hot-swapped bundle is stored across tabs and Tampermonkey hasn't updated yet, boot directly into the newer bundle!
+    if (!window.__NQC_BOOT_FROM_HOT__) {
+      try {
+        const hotBundle = storage.get(APP.hotBundleKey, null);
+        if (hotBundle?.code && hotBundle?.version && compareSemver(String(hotBundle.version), APP.version) > 0) {
+          window.__NQC_BOOT_FROM_HOT__ = true;
+          const bootedNew = tryHotSwapWithCode(hotBundle.code, hotBundle.version, { silent: true });
+          window.__NQC_BOOT_FROM_HOT__ = false;
+          if (bootedNew?.ok) return;
+        }
+      } catch (_) {
+        window.__NQC_BOOT_FROM_HOT__ = false;
+      }
+    }
+    if (typeof window.__NQC_UNMOUNT__ === 'function') {
+      try { window.__NQC_UNMOUNT__(true); } catch (_) {}
+    }
     try {
       state.config = loadConfig();
       state.cache = loadCache();
@@ -24021,6 +26637,23 @@
       mount();
       bindHostEnhancementEvents();
       setupStorageSync();
+      window.__NQC_UNMOUNT__ = unmountCurrentInstance;
+
+      // Announce highest active version across tabs & clean stale hot bundle if Tampermonkey caught up
+      try {
+        const hotBundle = storage.get(APP.hotBundleKey, null);
+        if (hotBundle?.version && compareSemver(APP.version, String(hotBundle.version)) >= 0) {
+          storage.remove(APP.hotBundleKey);
+        }
+        const prevHighest = String(storage.get(APP.highestVerKey, '') || '');
+        if (!prevHighest || compareSemver(APP.version, prevHighest) > 0) {
+          storage.set(APP.highestVerKey, APP.version);
+        }
+      } catch (_) {}
+
+      window.addEventListener('focus', onUpgradeWindowFocusReturn, sigOpt({ passive: true }));
+      document.addEventListener('visibilitychange', onUpgradeWindowFocusReturn, sigOpt({ passive: true }));
+      restorePostUpgradeUiState();
       setTimeout(() => {
         const entry = currentPageStoreEntry();
         if (entry?.highlights?.length) {
@@ -24082,7 +26715,7 @@
           .catch((err) => {
             toast(err.message || L('自动连接验证失败', 'Auto-connect failed'), { type: 'error' });
           });
-      });
+      }, sigOpt());
       exposeApi();
       registerMenuCommands();
       if (DEMO) demoHooks();
@@ -24135,6 +26768,12 @@
     if (typeof GM_registerMenuCommand !== 'function') return;
     try {
       GM_registerMenuCommand(L('打开 / 关闭速记', 'Open / close capture'), () => togglePanel());
+      GM_registerMenuCommand(L('✨ AI 总结当前网页', '✨ Summarize current page'), () => summarizeCurrentPage());
+      GM_registerMenuCommand(L('🌐 开启 / 关闭整页双语对照翻译', '🌐 Toggle bilingual page translation'), () => toggleImmersivePageTranslation());
+      GM_registerMenuCommand(L('📦 跨端文件空投箱（R2 扫码快传）', '📦 Cross-device R2 Airdrop'), () => {
+        if (!state.panelOpen) openPanel('tools', { allowDisconnected: true });
+        openCFSettingsPage('cf-drop');
+      });
       GM_registerMenuCommand(L('保存选中文字到 Notion', 'Save selection to Notion'), () => menuSaveSelection());
       GM_registerMenuCommand(L('翻译选中文字', 'Translate selection'), () => menuTranslateSelection());
       GM_registerMenuCommand(L('询问 AI', 'Ask AI'), () => menuAskSelection());
@@ -24179,6 +26818,13 @@
       pullAndMergeAutoCloudSettings,
       syncCFConfigToNotion,
       pullCFConfigFromNotion,
+      summarizeCurrentPage,
+      toggleImmersivePageTranslation,
+      startImmersivePageTranslation,
+      stopImmersivePageTranslation,
+      uploadFileToCFDrop,
+      uploadTextToCFDrop,
+      encodeQrSvg,
       showMini(text, rect) {
         const safeRect = rect || {
           left: Math.max(24, window.innerWidth / 2 - 120),
@@ -24223,7 +26869,10 @@
         readPerfState,
         patchPerfState,
         syncHostHighlightObserver,
-        isHostHighlightObserving: () => hostDomObserving
+        isHostHighlightObserving: () => hostDomObserving,
+        tryHotSwapWithCode,
+        isPageSafeToAutoReload,
+        handleRemoteHotBundleEvent
       };
     }
   }

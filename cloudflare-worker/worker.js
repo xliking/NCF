@@ -1553,6 +1553,198 @@ curl -X DELETE "${base}/api/mail/messages?address=nqc-8x2k9p@${dom}&id=msg-17633
 </html>`;
 }
 
+function formatDropSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+async function destroySingleDrop(env, dropId, knownItem = null) {
+  if (!dropId) return { deletedR2Keys: [] };
+  let item = knownItem;
+  let idxList = null;
+  if (env.KV) {
+    if (!item) {
+      try {
+        const raw = await env.KV.get(`drop:item:${dropId}`);
+        if (raw) item = JSON.parse(raw);
+      } catch (_) {}
+    }
+    try {
+      idxList = JSON.parse((await env.KV.get('drop:index')) || '[]');
+      if (!item && Array.isArray(idxList)) {
+        item = idxList.find((x) => x && x.id === dropId) || null;
+      }
+    } catch (_) {
+      idxList = [];
+    }
+  }
+
+  const keysToDelete = new Set();
+  if (item?.r2Key) keysToDelete.add(item.r2Key);
+
+  // Belt-and-suspenders sweep: also check R2 prefix `drops/{dropId}/` so zero orphan files can ever remain in R2!
+  if (env.R2_BUCKET && typeof env.R2_BUCKET.list === 'function') {
+    try {
+      const listed = await env.R2_BUCKET.list({ prefix: `drops/${dropId}/` });
+      for (const obj of (listed?.objects || [])) {
+        if (obj?.key) keysToDelete.add(obj.key);
+      }
+    } catch (_) {}
+  }
+
+  if (env.R2_BUCKET && typeof env.R2_BUCKET.delete === 'function') {
+    for (const r2Key of keysToDelete) {
+      try {
+        await env.R2_BUCKET.delete(r2Key);
+      } catch (_) {}
+    }
+  }
+
+  if (env.KV) {
+    try { await env.KV.delete(`drop:item:${dropId}`); } catch (_) {}
+    try {
+      const baseIdx = Array.isArray(idxList) ? idxList : JSON.parse((await env.KV.get('drop:index')) || '[]');
+      const next = (Array.isArray(baseIdx) ? baseIdx : []).filter((x) => x && x.id !== dropId);
+      await env.KV.put('drop:index', JSON.stringify(next));
+    } catch (_) {}
+  }
+  return { deletedR2Keys: Array.from(keysToDelete) };
+}
+
+async function cleanupExpiredDrops(env) {
+  if (!env.KV) return [];
+  const now = Date.now();
+  let idx = [];
+  try {
+    idx = JSON.parse((await env.KV.get('drop:index')) || '[]');
+  } catch (_) {
+    idx = [];
+  }
+  const active = [];
+  let changed = false;
+  if (Array.isArray(idx)) {
+    for (const entry of idx) {
+      if (!entry || !entry.id) {
+        changed = true;
+        continue;
+      }
+      if (entry.expiresAt && entry.expiresAt > 0 && entry.expiresAt <= now) {
+        changed = true;
+        await destroySingleDrop(env, entry.id, entry);
+      } else {
+        active.push(entry);
+      }
+    }
+  }
+  if (changed) {
+    try { await env.KV.put('drop:index', JSON.stringify(active)); } catch (_) {}
+  }
+  // Also sweep any orphan R2 objects under `drops/` whose customMetadata.expiresAt has passed
+  if (env.R2_BUCKET && typeof env.R2_BUCKET.list === 'function' && typeof env.R2_BUCKET.delete === 'function') {
+    try {
+      const activeIds = new Set(active.map((x) => x.id));
+      const listed = await env.R2_BUCKET.list({ prefix: 'drops/', include: ['customMetadata'] });
+      for (const obj of (listed?.objects || [])) {
+        if (!obj?.key) continue;
+        const exp = Number(obj.customMetadata?.expiresAt || 0);
+        const objDropId = obj.customMetadata?.dropId || obj.key.split('/')[1] || '';
+        if ((exp > 0 && exp <= now) || (objDropId && !activeIds.has(objDropId))) {
+          await env.R2_BUCKET.delete(obj.key);
+        }
+      }
+    } catch (_) {}
+  }
+  return active;
+}
+
+function renderDropPageHTML(drop, options = {}) {
+  const isError = Boolean(options.isError);
+  const title = escapeHTML(drop?.name || '跨端空投箱');
+  const sizeStr = formatDropSize(drop?.size || 0);
+  const remainMs = drop?.expiresAt ? Math.max(0, drop.expiresAt - Date.now()) : 0;
+  const remainLabel = !drop?.expiresAt
+    ? '永久有效（手动删除前保留）'
+    : remainMs > 3600000
+      ? `约 ${Math.ceil(remainMs / 3600000)} 小时后自动物理销毁`
+      : `约 ${Math.max(1, Math.ceil(remainMs / 60000))} 分钟后自动物理销毁`;
+  const burnBadge = drop?.burnAfterRead
+    ? '<span class="badge burn">🔥 下载 / 查看 1 次后立即物理销毁</span>'
+    : `<span class="badge">${escapeHTML(remainLabel)}</span>`;
+
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>${title} · NCF 跨端空投箱</title>
+  <style>
+    :root { --bg: #f8f6f2; --card: #ffffff; --ink: #1f1d1a; --ink2: #6b645c; --line: #e8e2d9; --accent: #dd6848; --accent-soft: #fbece7; }
+    @media (prefers-color-scheme: dark) {
+      :root { --bg: #151413; --card: #201e1c; --ink: #f3efe9; --ink2: #a59d93; --line: #332f2b; --accent: #ef7c5c; --accent-soft: rgba(239,124,92,0.16); }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100dvh; display: grid; place-items: center; padding: 20px; background: var(--bg); color: var(--ink); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    .card { width: 100%; max-width: 520px; background: var(--card); border: 1px solid var(--line); border-radius: 22px; padding: 26px 24px; box-shadow: 0 24px 60px -24px rgba(0,0,0,0.18); }
+    .brand { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 700; color: var(--ink2); letter-spacing: 0.04em; margin-bottom: 14px; }
+    .logo { width: 24px; height: 24px; border-radius: 7px; background: var(--ink); color: var(--bg); display: grid; place-items: center; font-weight: 900; font-size: 10px; }
+    h1 { margin: 0 0 10px; font-size: 20px; line-height: 1.35; word-break: break-all; }
+    .meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12.5px; color: var(--ink2); margin-bottom: 18px; }
+    .badge { padding: 3px 9px; border-radius: 999px; background: var(--bg); border: 1px solid var(--line); font-size: 11.5px; font-weight: 600; }
+    .badge.burn { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+    .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; width: 100%; height: 46px; border-radius: 13px; border: none; background: var(--accent); color: #fff; font-size: 15px; font-weight: 700; text-decoration: none; cursor: pointer; transition: filter .15s; }
+    .btn:hover { filter: brightness(0.95); }
+    .text-box { background: var(--bg); border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13.5px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; max-height: 360px; overflow: auto; margin-bottom: 14px; }
+    .tip { margin-top: 14px; font-size: 12px; color: var(--ink2); text-align: center; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand"><span class="logo">NCF</span><span>NOTION × CLOUDFLARE 跨端空投箱</span></div>
+    ${isError ? `
+      <h1>${escapeHTML(drop?.title || '空投已过期或不存在')}</h1>
+      <p style="color:var(--ink2);font-size:14px;line-height:1.6;margin:8px 0 0">${escapeHTML(drop?.message || '该文件或文本已被下载销毁、已超过有效期自动物理清理，或链接有误。')}</p>
+    ` : drop.kind === 'text' ? `
+      <h1>${title}</h1>
+      <div class="meta"><span>文本快传 · ${sizeStr}</span>${burnBadge}</div>
+      ${options.gateBurn ? `
+        <form method="POST" action="${escapeHTML(options.pagePath || '')}">
+          <button type="submit" class="btn">🔥 查看文本内容（查看后立即物理销毁）</button>
+        </form>
+      ` : `
+        <div class="text-box" id="dropText">${escapeHTML(drop.text || '')}</div>
+        <button type="button" class="btn" id="copyBtn">📋 一键复制全文</button>
+        ${drop.burnedNow ? '<div class="tip">🔥 该条阅后即焚内容已从云端彻底销毁，刷新或关闭页面后将无法再次访问。</div>' : ''}
+        <script>
+          document.getElementById('copyBtn')?.addEventListener('click', async function() {
+            const txt = document.getElementById('dropText')?.textContent || '';
+            try { await navigator.clipboard.writeText(txt); this.textContent = '✓ 已复制到剪贴板！'; }
+            catch (_) {
+              const ta = document.createElement('textarea'); ta.value = txt; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+              this.textContent = '✓ 已复制到剪贴板！';
+            }
+          });
+        </script>
+      `}
+    ` : `
+      <h1>${title}</h1>
+      <div class="meta"><span>文件大小 ${sizeStr}</span>${burnBadge}</div>
+      ${drop.burnAfterRead ? `
+        <form method="POST" action="${escapeHTML(options.rawPath || '')}">
+          <button type="submit" class="btn">⬇ 立即下载文件（下载后自动销毁）</button>
+        </form>
+      ` : `
+        <a class="btn" href="${escapeHTML(options.rawPath || '')}?dl=1" download="${escapeHTML(drop.name || 'download')}">⬇ 立即下载到本机 (${sizeStr})</a>
+      `}
+      <div class="tip">由你私有的 Cloudflare R2 边缘节点高速直传</div>
+    `}
+  </main>
+</body>
+</html>`;
+}
+
 // ============================================================================
 // Worker Entrypoints: fetch, email, scheduled
 // ============================================================================
@@ -1572,6 +1764,9 @@ export default {
       if ((method === 'GET' || method === 'HEAD') && path.startsWith('/r2/')) {
         if (!env.R2_BUCKET) return jsonResponse({ error: 'R2_BUCKET not bound' }, 404);
         const key = decodeURIComponent(path.slice(4));
+        if (key.startsWith('drops/') || key.startsWith('releases/')) {
+          return new Response('Forbidden', { status: 403, headers: CORS_HEADERS });
+        }
         const obj = await env.R2_BUCKET.get(key);
         if (!obj) return new Response('Not Found', { status: 404, headers: CORS_HEADERS });
         const headers = new Headers(CORS_HEADERS);
@@ -1672,6 +1867,93 @@ export default {
           share.burnedNow = true;
         }
         return htmlResponse(renderSharePageHTML(share, {}));
+      }
+
+      // Public Route 2b: Cross-Device File & Text Airdrop (`/d/:id` and `/d/:id/raw`)
+      const dropMatch = path.match(/^\/d\/([A-Za-z0-9_-]{4,32})(\/raw)?$/);
+      if (dropMatch && (method === 'GET' || method === 'POST' || method === 'HEAD')) {
+        const kv = requireKV(env);
+        const dropId = dropMatch[1];
+        const isRaw = Boolean(dropMatch[2]);
+        const rawMeta = await kv.get(`drop:item:${dropId}`);
+        if (!rawMeta) {
+          return isRaw
+            ? new Response('Drop expired or not found', { status: 404, headers: CORS_HEADERS })
+            : htmlResponse(renderDropPageHTML({ title: '空投已过期或不存在', message: '该文件或文本已被下载销毁、超过有效期被自动物理清理，或链接不正确。' }, { isError: true }), 404);
+        }
+        const item = JSON.parse(rawMeta);
+        if (item.expiresAt && item.expiresAt > 0 && item.expiresAt <= Date.now()) {
+          await destroySingleDrop(env, dropId, item);
+          return isRaw
+            ? new Response('Drop expired', { status: 404, headers: CORS_HEADERS })
+            : htmlResponse(renderDropPageHTML({ title: '空投已到期自动销毁', message: '该跨端快传已到达设定的有效期，已从 Cloudflare R2 物理清理。' }, { isError: true }), 404);
+        }
+
+        if (isRaw) {
+          // Anti-crawler protection for burn-after-read files: require POST (or ?confirm=1) so link-preview bots don't burn it
+          if (item.burnAfterRead && method !== 'POST' && url.searchParams.get('confirm') !== '1') {
+            return Response.redirect(`${url.origin}/d/${dropId}`, 302);
+          }
+          const safeFile = String(item.name || 'download').replace(/["\r\n]/g, '_');
+          const disp = `attachment; filename="${safeFile.replace(/[^\x20-\x7E]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(safeFile)}`;
+          if (item.kind === 'text') {
+            const textBytes = new TextEncoder().encode(item.text || '');
+            if (item.burnAfterRead && method !== 'HEAD') {
+              await destroySingleDrop(env, dropId, item);
+            }
+            return new Response(method === 'HEAD' ? null : textBytes, {
+              status: 200,
+              headers: Object.assign({
+                'Content-Type': 'text/plain; charset=utf-8',
+                'Content-Disposition': disp,
+                'Cache-Control': 'no-store'
+              }, CORS_HEADERS)
+            });
+          }
+          if (!env.R2_BUCKET) return new Response('R2_BUCKET not bound', { status: 404, headers: CORS_HEADERS });
+          const obj = await env.R2_BUCKET.get(item.r2Key);
+          if (!obj) {
+            await destroySingleDrop(env, dropId, item);
+            return new Response('File not found in R2', { status: 404, headers: CORS_HEADERS });
+          }
+          if (item.burnAfterRead && method !== 'HEAD') {
+            const buf = await obj.arrayBuffer();
+            await destroySingleDrop(env, dropId, item);
+            return new Response(buf, {
+              status: 200,
+              headers: Object.assign({
+                'Content-Type': item.contentType || 'application/octet-stream',
+                'Content-Disposition': disp,
+                'Content-Length': String(buf.byteLength),
+                'Cache-Control': 'no-store'
+              }, CORS_HEADERS)
+            });
+          }
+          return new Response(method === 'HEAD' ? null : obj.body, {
+            status: 200,
+            headers: Object.assign({
+              'Content-Type': item.contentType || 'application/octet-stream',
+              'Content-Disposition': disp,
+              'Cache-Control': 'private, no-cache'
+            }, CORS_HEADERS)
+          });
+        }
+
+        // HTML Landing Page (`/d/:id`)
+        if (item.kind === 'text') {
+          if (item.burnAfterRead && method === 'GET') {
+            return htmlResponse(renderDropPageHTML(item, { gateBurn: true, pagePath: `/d/${dropId}` }), 200, { 'Cache-Control': 'no-store' });
+          }
+          if (item.burnAfterRead && method === 'POST') {
+            await destroySingleDrop(env, dropId, item);
+            item.burnedNow = true;
+          }
+          return htmlResponse(renderDropPageHTML(item, { gateBurn: false }), 200, { 'Cache-Control': 'no-store' });
+        }
+        return htmlResponse(renderDropPageHTML(item, {
+          pagePath: `/d/${dropId}`,
+          rawPath: `/d/${dropId}/raw`
+        }), 200, { 'Cache-Control': 'no-store' });
       }
 
       // Public Route 3: Version Check & Online Userscript Code Viewer (`/api/version`, `/code`, `/script/raw.txt`, `/notion-quick-capture.user.js`)
@@ -1848,7 +2130,7 @@ export default {
           : { objects: [] };
         const objects = Array.isArray(listed?.objects) ? listed.objects : [];
         const items = objects
-          .filter((obj) => obj && obj.key && !obj.key.startsWith('releases/'))
+          .filter((obj) => obj && obj.key && !obj.key.startsWith('releases/') && !obj.key.startsWith('drops/'))
           .map((obj) => {
             const kvEntry = metaMap[obj.key] || {};
             const baseFile = obj.key.split('/').pop() || obj.key;
@@ -1914,6 +2196,134 @@ export default {
           } catch (_) {}
         }
         return jsonResponse({ ok: true, deleted: key });
+      }
+
+      // [#Drop] Cross-Device R2 File & Text Airdrop (`/api/drop/upload`, `/api/drop/list`, `DELETE /api/drop/item`)
+      if (method === 'POST' && path === '/api/drop/upload') {
+        const kv = requireKV(env);
+        await cleanupExpiredDrops(env);
+        const reqContentType = request.headers.get('Content-Type') || '';
+        const dropId = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
+        const now = Date.now();
+
+        // Mode A: Text / Clipboard Drop (`application/json` with `kind === 'text'`)
+        if (/application\/json/i.test(reqContentType)) {
+          const body = await request.json().catch(() => ({}));
+          if (body.kind === 'text' || typeof body.text === 'string') {
+            const text = String(body.text || '');
+            if (!text.trim()) return jsonResponse({ ok: false, error: '投递文本内容不能为空' }, 400);
+            const ttlSec = Math.max(0, Number(body.ttlSeconds ?? 86400) || 0);
+            const expiresAt = ttlSec > 0 ? now + ttlSec * 1000 : 0;
+            const burnAfterRead = Boolean(body.burnAfterRead);
+            const byteSize = new TextEncoder().encode(text).length;
+            const name = String(body.title || text.trim().split('\n')[0] || '文本快传').trim().slice(0, 80);
+            const record = {
+              id: dropId,
+              kind: 'text',
+              name,
+              text,
+              size: byteSize,
+              contentType: 'text/plain; charset=utf-8',
+              r2Key: '',
+              createdAt: now,
+              expiresAt,
+              burnAfterRead
+            };
+            const kvOpts = ttlSec >= 60 ? { expirationTtl: ttlSec + 120 } : undefined;
+            await kv.put(`drop:item:${dropId}`, JSON.stringify(record), kvOpts);
+            const idxSummary = Object.assign({}, record);
+            delete idxSummary.text;
+            const prevIdx = JSON.parse((await kv.get('drop:index')) || '[]');
+            await kv.put('drop:index', JSON.stringify([idxSummary, ...(Array.isArray(prevIdx) ? prevIdx : [])].slice(0, 150)));
+            return jsonResponse({
+              ok: true,
+              item: Object.assign({}, idxSummary, {
+                pageUrl: `${url.origin}/d/${dropId}`,
+                rawUrl: `${url.origin}/d/${dropId}/raw`
+              })
+            });
+          }
+        }
+
+        // Mode B: Binary File Drop -> stored in R2 (`drops/{dropId}/{filename}`)
+        if (!env.R2_BUCKET) {
+          return jsonResponse({ ok: false, error: 'Worker 尚未绑定 R2_BUCKET 存储桶，无法上传文件（可投递纯文本）' }, 400);
+        }
+        let bytes;
+        let contentType = request.headers.get('X-NCF-Content-Type') || reqContentType || 'application/octet-stream';
+        let filename = decodeURIComponent(request.headers.get('X-NCF-Filename') || 'file.bin');
+        let ttlSec = Math.max(0, Number(request.headers.get('X-NCF-TTL') ?? url.searchParams.get('ttl') ?? 86400) || 0);
+        let burnAfterRead = (request.headers.get('X-NCF-Burn') || url.searchParams.get('burn')) === '1';
+
+        if (/multipart\/form-data/i.test(reqContentType)) {
+          const form = await request.formData();
+          const file = form.get('file');
+          if (!file || typeof file.arrayBuffer !== 'function') {
+            return jsonResponse({ ok: false, error: '缺少上传文件字段 file' }, 400);
+          }
+          bytes = await file.arrayBuffer();
+          contentType = file.type || 'application/octet-stream';
+          filename = file.name || filename;
+          if (form.get('ttl') != null) ttlSec = Math.max(0, Number(form.get('ttl')) || 0);
+          if (form.get('burn') != null) burnAfterRead = String(form.get('burn')) === '1';
+        } else {
+          bytes = await request.arrayBuffer();
+        }
+
+        const cleanName = String(filename || 'file.bin').trim().replace(/[\\/:*?"<>|]/g, '_').slice(0, 140) || 'file.bin';
+        const byteSize = bytes?.byteLength || bytes?.size || 0;
+        if (!byteSize) {
+          return jsonResponse({ ok: false, error: '上传文件内容为空' }, 400);
+        }
+        const r2Key = `drops/${dropId}/${cleanName}`;
+        const expiresAt = ttlSec > 0 ? now + ttlSec * 1000 : 0;
+
+        await env.R2_BUCKET.put(r2Key, bytes, {
+          httpMetadata: { contentType },
+          customMetadata: { originalName: cleanName, dropId, expiresAt: String(expiresAt) }
+        });
+
+        const record = {
+          id: dropId,
+          kind: 'file',
+          name: cleanName,
+          size: byteSize,
+          contentType,
+          r2Key,
+          createdAt: now,
+          expiresAt,
+          burnAfterRead
+        };
+        const kvOpts = ttlSec >= 60 ? { expirationTtl: ttlSec + 300 } : undefined;
+        await kv.put(`drop:item:${dropId}`, JSON.stringify(record), kvOpts);
+        const prevIdx = JSON.parse((await kv.get('drop:index')) || '[]');
+        await kv.put('drop:index', JSON.stringify([record, ...(Array.isArray(prevIdx) ? prevIdx : [])].slice(0, 150)));
+
+        return jsonResponse({
+          ok: true,
+          item: Object.assign({}, record, {
+            pageUrl: `${url.origin}/d/${dropId}`,
+            rawUrl: `${url.origin}/d/${dropId}/raw`
+          })
+        });
+      }
+
+      if (method === 'GET' && path === '/api/drop/list') {
+        requireKV(env);
+        const active = await cleanupExpiredDrops(env);
+        const items = active.map((it) => Object.assign({}, it, {
+          pageUrl: `${url.origin}/d/${it.id}`,
+          rawUrl: `${url.origin}/d/${it.id}/raw`
+        }));
+        return jsonResponse({ ok: true, items });
+      }
+
+      if (method === 'DELETE' && path === '/api/drop/item') {
+        requireKV(env);
+        const dropId = String(url.searchParams.get('id') || '').trim();
+        if (!dropId) return jsonResponse({ ok: false, error: '缺少空投 ID' }, 400);
+        const res = await destroySingleDrop(env, dropId);
+        return jsonResponse({ ok: true, deleted: dropId, deletedR2Keys: res.deletedR2Keys });
       }
 
       // [#Version] Publish / Update Userscript Code (`POST /api/version/publish`)
@@ -2550,6 +2960,13 @@ export default {
       }
     } catch (err) {
       console.error('[NQC Cron] Digest error:', err);
+    }
+
+    // 3. Physically clean up expired R2 Airdrop files (`drops/*`)
+    try {
+      await cleanupExpiredDrops(env);
+    } catch (err) {
+      console.error('[NQC Cron] Drop cleanup error:', err);
     }
   }
 };

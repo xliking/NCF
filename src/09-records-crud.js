@@ -140,14 +140,17 @@
     const tags = Array.isArray(options.tags) ? options.tags : parseTags(options.tags || '');
     const favorite = Boolean(options.favorite);
 
-    const blocks = Array.isArray(options.prebuiltBlocks) && options.prebuiltBlocks.length
+    const baseBlocks = Array.isArray(options.prebuiltBlocks) && options.prebuiltBlocks.length
       ? options.prebuiltBlocks
       : hasFile
-        ? [buildBlock('image', content, { fileUploadId, hasUploadedFileName: !content })]
+        ? [buildBlock('image', String(options.imageCaption ?? content).slice(0, 200), { fileUploadId, hasUploadedFileName: !content })]
         : buildBlocks(type.id, contentForRecord, {
             language: options.language || state.composer.language || 'plain text',
             checked: Boolean(options.checked)
           });
+    const blocks = Array.isArray(options.extraBlocks) && options.extraBlocks.length
+      ? baseBlocks.concat(options.extraBlocks)
+      : baseBlocks;
 
     const { properties } = propertyPayload(state.schema, type, contentForRecord, source, {
       language: options.language || state.composer.language || 'plain text',
