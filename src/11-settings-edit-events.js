@@ -2325,19 +2325,13 @@
         openReminderDialog('edit');
         break;
       case 'pick-reminder-preset': {
-        const ctx = element.dataset.context || 'composer';
-        const { ts, label } = computePresetReminder(element.dataset.preset || '30m');
-        closeDialog();
-        if (!ts) break;
-        if (ctx === 'edit' && state.edit?.record) {
-          scheduleCFReminderForRecord(state.edit.record, ts)
-            .then(() => toast(L(`已设定提醒：${label}`, `Reminder scheduled: ${label}`), { type: 'success' }))
-            .catch((err) => toast(err.message, { type: 'error' }));
-        } else {
-          state.composer.reminderAt = ts;
-          state.composer.reminderLabel = label;
-          renderComposer();
-          toast(L(`将在保存后推送提醒（${label}）`, `Reminder set: ${label}`), { type: 'success' });
+        const { ts } = computePresetReminder(element.dataset.preset || '30m');
+        if (ts && ui.dialogCard) {
+          const dtInput = ui.dialogCard.querySelector('.reminder-custom-dt');
+          if (dtInput) dtInput.value = toLocalDatetimeInputValue(ts);
+          ui.dialogCard.querySelectorAll('[data-action="pick-reminder-preset"]').forEach((btn) => {
+            btn.classList.toggle('active', btn === element);
+          });
         }
         break;
       }

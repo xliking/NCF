@@ -31,6 +31,34 @@ for (const file of files) {
     if (content.includes('`') || content.includes('${')) {
       throw new Error(`[build] CSS file ${file} must not contain backticks or template expressions.`);
     }
+    const noStringsCss = content.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""');
+    let inComment = false;
+    for (let i = 0; i < noStringsCss.length - 1; i += 1) {
+      if (!inComment && noStringsCss[i] === '/' && noStringsCss[i + 1] === '*') {
+        inComment = true;
+        i += 1;
+      } else if (inComment && noStringsCss[i] === '*' && noStringsCss[i + 1] === '/') {
+        inComment = false;
+        i += 1;
+      } else if (!inComment && noStringsCss[i] === '*' && noStringsCss[i + 1] === '/') {
+        throw new Error(`[build] CSS file ${file} has an unmatched closing '*/' near offset ${i}.`);
+      }
+    }
+    if (inComment) {
+      throw new Error(`[build] CSS file ${file} has an unclosed '/*' comment.`);
+    }
+    const strippedCss = noStringsCss.replace(/\/\*[\s\S]*?\*\//g, '');
+    let braceDepth = 0;
+    for (let i = 0; i < strippedCss.length; i += 1) {
+      if (strippedCss[i] === '{') braceDepth += 1;
+      else if (strippedCss[i] === '}') braceDepth -= 1;
+      if (braceDepth < 0) {
+        throw new Error(`[build] CSS file ${file} has an unmatched closing '}' near offset ${i}.`);
+      }
+    }
+    if (braceDepth !== 0) {
+      throw new Error(`[build] CSS file ${file} has ${braceDepth} unclosed '{' block(s).`);
+    }
     const constName = file.startsWith('06a-')
       ? 'CORE_STYLE'
       : file.startsWith('06b-')

@@ -191,7 +191,7 @@
     const badgeLabel = hasUpd
       ? L(`发现新版本 v${vInfo.remoteVersion}`, `New v${vInfo.remoteVersion}`)
       : L('发现新版本', 'Update');
-    return `NCF <span class="brand-en">${L('Notion × CF', 'Notion × CF')}</span> <button class="brand-version-btn" data-action="open-version-manager" type="button" title="${L('版本管理与在线更新', 'Version & Online Update')}"><span class="brand-version">v${APP.version}</span><span class="version-update-badge"${hasUpd ? '' : ' hidden'}>${escapeHTML(badgeLabel)}</span></button>`;
+    return `NCF <button class="brand-version-btn" data-action="open-version-manager" type="button" title="${L('版本管理与在线更新', 'Version & Online Update')}"><span class="brand-version">v${APP.version}</span><span class="version-update-badge"${hasUpd ? '' : ' hidden'}>${escapeHTML(badgeLabel)}</span></button>`;
   }
 
   function refreshVersionBadgeDom() {

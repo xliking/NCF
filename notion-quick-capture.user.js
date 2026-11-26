@@ -4,7 +4,7 @@
 // @namespace    https://github.com/xliking/Notion_Quick_Capture
 // @homepage     https://github.com/xliking/Notion_Quick_Capture
 // @supportURL   https://github.com/xliking/Notion_Quick_Capture/issues
-// @version      1.4.0
+// @version      1.4.1
 // @updateURL    https://nqc.mcxlike.com/notion-quick-capture.user.js
 // @downloadURL  https://nqc.mcxlike.com/notion-quick-capture.user.js
 // @description  NCF（Notion × Cloudflare）一体化网页知识与云端效率工作台：网页划词存入 Notion、网页任意区域框选多模态（图表转表格 / 公式转 LaTeX / Canvas 识别）、临时/永久原位高亮、断点续读书签、零配置 Cloudflare 免费 AI 流式问答与向量 RAG、R2 永久图床管理、CF 临时邮箱全自动接码填表流、全部设置加密云端持久化、Cron 多渠道定时推送与每日日报、阅后即焚短链及 Obsidian/飞书/企微/TG/Anki 联动。
@@ -56,7 +56,7 @@
   const APP = Object.freeze({
     name: 'NCF',
     shortName: 'NCF',
-    version: '1.4.0',
+    version: '1.4.1',
     defaultUpdateOrigin: 'https://nqc.mcxlike.com',
     notionVersion: '2022-06-28',
     apiBase: 'https://api.notion.com/v1',
@@ -4237,6 +4237,14 @@
 
     .spinner {
       display: block;
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      border: 1.7px solid currentColor;
+      border-right-color: transparent;
+      animation: spin 0.72s linear infinite;
+      flex: none;
+    }
 
     .hl-dot {
       width: 13px;
@@ -4695,6 +4703,7 @@
     }
 
 
+    /* ---------------------------------------------------------------------
        Toasts
        --------------------------------------------------------------------- */
 
@@ -11591,7 +11600,7 @@
     const badgeLabel = hasUpd
       ? L(`发现新版本 v${vInfo.remoteVersion}`, `New v${vInfo.remoteVersion}`)
       : L('发现新版本', 'Update');
-    return `NCF <span class="brand-en">${L('Notion × CF', 'Notion × CF')}</span> <button class="brand-version-btn" data-action="open-version-manager" type="button" title="${L('版本管理与在线更新', 'Version & Online Update')}"><span class="brand-version">v${APP.version}</span><span class="version-update-badge"${hasUpd ? '' : ' hidden'}>${escapeHTML(badgeLabel)}</span></button>`;
+    return `NCF <button class="brand-version-btn" data-action="open-version-manager" type="button" title="${L('版本管理与在线更新', 'Version & Online Update')}"><span class="brand-version">v${APP.version}</span><span class="version-update-badge"${hasUpd ? '' : ' hidden'}>${escapeHTML(badgeLabel)}</span></button>`;
   }
 
   function refreshVersionBadgeDom() {
@@ -13839,7 +13848,8 @@
     ui.dialogOverlay.classList.add('open');
     ui.dialogOverlay.setAttribute('aria-hidden', 'false');
     setTimeout(() => {
-      const focusable = ui.dialogCard.querySelector('input, button');
+      const focusable = ui.dialogCard.querySelector('input:not([type="checkbox"]):not([type="datetime-local"]), textarea')
+        || ui.dialogCard.querySelector('.dialog-actions .btn-primary, .dialog-actions button');
       focusable?.focus({ preventScroll: true });
     }, 80);
   }
@@ -13905,6 +13915,7 @@
     }
     if (dialog.type === 'custom-html') {
       ui.dialogCard.innerHTML = `
+        ${dialog.icon ? `<div class="dialog-icon" style="background:var(--accent-soft);color:var(--accent-strong)">${icon(dialog.icon, 18)}</div>` : ''}
         <div class="dialog-title">${escapeHTML(dialog.title || '操作')}</div>
         <div style="margin-top:8px">${dialog.html || ''}</div>
         ${dialog.error ? `<div class="inline-error">${icon('warning', 13)}<div>${escapeHTML(dialog.error)}</div></div>` : ''}
@@ -19772,19 +19783,13 @@
         openReminderDialog('edit');
         break;
       case 'pick-reminder-preset': {
-        const ctx = element.dataset.context || 'composer';
-        const { ts, label } = computePresetReminder(element.dataset.preset || '30m');
-        closeDialog();
-        if (!ts) break;
-        if (ctx === 'edit' && state.edit?.record) {
-          scheduleCFReminderForRecord(state.edit.record, ts)
-            .then(() => toast(L(`已设定提醒：${label}`, `Reminder scheduled: ${label}`), { type: 'success' }))
-            .catch((err) => toast(err.message, { type: 'error' }));
-        } else {
-          state.composer.reminderAt = ts;
-          state.composer.reminderLabel = label;
-          renderComposer();
-          toast(L(`将在保存后推送提醒（${label}）`, `Reminder set: ${label}`), { type: 'success' });
+        const { ts } = computePresetReminder(element.dataset.preset || '30m');
+        if (ts && ui.dialogCard) {
+          const dtInput = ui.dialogCard.querySelector('.reminder-custom-dt');
+          if (dtInput) dtInput.value = toLocalDatetimeInputValue(ts);
+          ui.dialogCard.querySelectorAll('[data-action="pick-reminder-preset"]').forEach((btn) => {
+            btn.classList.toggle('active', btn === element);
+          });
         }
         break;
       }
@@ -23349,9 +23354,10 @@
 
     showDialog({
       type: 'custom-html',
+      icon: 'bell',
       keepOpenOnConfirm: true,
       pushSource: source,
-      title: L('⏰ 定时推送到已开启渠道', 'Schedule Multi-Channel Push'),
+      title: L('定时推送到已开启渠道', 'Schedule Multi-Channel Push'),
       secondaryLabel: L('立即推送', 'Push now'),
       secondaryAction: 'push-send-immediately',
       confirmLabel: L('确认定时推送', 'Schedule push'),
@@ -23402,12 +23408,13 @@
     const defaultLocal = toLocalDatetimeInputValue(Date.now() + 30 * 60 * 1000);
     showDialog({
       type: 'custom-html',
-      title: L('⏰ 保存速记后定时推送', 'Schedule Reminder After Save'),
+      icon: 'bell',
+      title: L('保存速记后定时推送', 'Schedule Reminder After Save'),
       html: `
         <div class="dialog-copy">${L('保存这条速记时，同时按设定时间推送到你已开启的全部渠道（飞书 / 企业微信 / 邮件）。', 'Pushes to all enabled channels at the scheduled time.')}</div>
         <div class="push-preset-grid" style="margin:10px 0">
           <button type="button" class="push-preset-btn" data-action="pick-reminder-preset" data-context="composer" data-preset="15m">15 分钟后</button>
-          <button type="button" class="push-preset-btn" data-action="pick-reminder-preset" data-context="composer" data-preset="30m">30 分钟后</button>
+          <button type="button" class="push-preset-btn active" data-action="pick-reminder-preset" data-context="composer" data-preset="30m">30 分钟后</button>
           <button type="button" class="push-preset-btn" data-action="pick-reminder-preset" data-context="composer" data-preset="1h">1 小时后</button>
           <button type="button" class="push-preset-btn" data-action="pick-reminder-preset" data-context="composer" data-preset="tonight">今晚 21:00</button>
           <button type="button" class="push-preset-btn" data-action="pick-reminder-preset" data-context="composer" data-preset="tomorrow">明早 09:00</button>

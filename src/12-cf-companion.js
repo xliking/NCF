@@ -1966,9 +1966,10 @@
 
     showDialog({
       type: 'custom-html',
+      icon: 'bell',
       keepOpenOnConfirm: true,
       pushSource: source,
-      title: L('⏰ 定时推送到已开启渠道', 'Schedule Multi-Channel Push'),
+      title: L('定时推送到已开启渠道', 'Schedule Multi-Channel Push'),
       secondaryLabel: L('立即推送', 'Push now'),
       secondaryAction: 'push-send-immediately',
       confirmLabel: L('确认定时推送', 'Schedule push'),
@@ -2019,12 +2020,13 @@
     const defaultLocal = toLocalDatetimeInputValue(Date.now() + 30 * 60 * 1000);
     showDialog({
       type: 'custom-html',
-      title: L('⏰ 保存速记后定时推送', 'Schedule Reminder After Save'),
+      icon: 'bell',
+      title: L('保存速记后定时推送', 'Schedule Reminder After Save'),
       html: `
         <div class="dialog-copy">${L('保存这条速记时，同时按设定时间推送到你已开启的全部渠道（飞书 / 企业微信 / 邮件）。', 'Pushes to all enabled channels at the scheduled time.')}</div>
         <div class="push-preset-grid" style="margin:10px 0">
           <button type="button" class="push-preset-btn" data-action="pick-reminder-preset" data-context="composer" data-preset="15m">15 分钟后</button>
-          <button type="button" class="push-preset-btn" data-action="pick-reminder-preset" data-context="composer" data-preset="30m">30 分钟后</button>
+          <button type="button" class="push-preset-btn active" data-action="pick-reminder-preset" data-context="composer" data-preset="30m">30 分钟后</button>
           <button type="button" class="push-preset-btn" data-action="pick-reminder-preset" data-context="composer" data-preset="1h">1 小时后</button>
           <button type="button" class="push-preset-btn" data-action="pick-reminder-preset" data-context="composer" data-preset="tonight">今晚 21:00</button>
           <button type="button" class="push-preset-btn" data-action="pick-reminder-preset" data-context="composer" data-preset="tomorrow">明早 09:00</button>

@@ -1,0 +1,11 @@
+# Local environment & private credential files (NEVER commit to git)
+.env
+.env.*
+!.env.example
+DEPLOY.local.md
+*.local.md
+
+# OS & editor junk
+.DS_Store
+.idea/
+node_modules/

@@ -826,6 +826,14 @@
 
     .spinner {
       display: block;
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      border: 1.7px solid currentColor;
+      border-right-color: transparent;
+      animation: spin 0.72s linear infinite;
+      flex: none;
+    }
 
     .hl-dot {
       width: 13px;
@@ -1284,6 +1292,7 @@
     }
 
 
+    /* ---------------------------------------------------------------------
        Toasts
        --------------------------------------------------------------------- */
 

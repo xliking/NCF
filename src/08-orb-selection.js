@@ -1011,7 +1011,8 @@
     ui.dialogOverlay.classList.add('open');
     ui.dialogOverlay.setAttribute('aria-hidden', 'false');
     setTimeout(() => {
-      const focusable = ui.dialogCard.querySelector('input, button');
+      const focusable = ui.dialogCard.querySelector('input:not([type="checkbox"]):not([type="datetime-local"]), textarea')
+        || ui.dialogCard.querySelector('.dialog-actions .btn-primary, .dialog-actions button');
       focusable?.focus({ preventScroll: true });
     }, 80);
   }
@@ -1077,6 +1078,7 @@
     }
     if (dialog.type === 'custom-html') {
       ui.dialogCard.innerHTML = `
+        ${dialog.icon ? `<div class="dialog-icon" style="background:var(--accent-soft);color:var(--accent-strong)">${icon(dialog.icon, 18)}</div>` : ''}
         <div class="dialog-title">${escapeHTML(dialog.title || '操作')}</div>
         <div style="margin-top:8px">${dialog.html || ''}</div>
         ${dialog.error ? `<div class="inline-error">${icon('warning', 13)}<div>${escapeHTML(dialog.error)}</div></div>` : ''}
