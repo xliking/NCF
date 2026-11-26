@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         NCF · Notion × Cloudflare 云端工作台
 // @name:en      NCF · Notion × Cloudflare Workspace
-// @namespace    https://github.com/xliking/Notion_Quick_Capture
-// @homepage     https://github.com/xliking/Notion_Quick_Capture
-// @supportURL   https://github.com/xliking/Notion_Quick_Capture/issues
+// @namespace    https://github.com/xliking/NCF
+// @homepage     https://github.com/xliking/NCF
+// @supportURL   https://github.com/xliking/NCF/issues
 // @version      1.3.7
 // @updateURL    https://nqc.mcxlike.com/notion-quick-capture.user.js
 // @downloadURL  https://nqc.mcxlike.com/notion-quick-capture.user.js
