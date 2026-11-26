@@ -10,7 +10,6 @@
     meta: {},
     pageStore: {},
     memoryDrawerOpen: false,
-    linuxdoBusy: false,
     cfRuntime: {
       r2Items: [],
       r2Busy: false,
@@ -91,6 +90,11 @@
       ocrText: '',
       translatedText: '',
       analysisText: '',
+      tableMarkdown: '',
+      latexText: '',
+      streamingText: '',
+      sourceKind: 'image',
+      regionRect: null,
       showOcr: false,
       error: '',
       missingConfig: false,
@@ -100,6 +104,29 @@
       rect: null,
       pos: null,
       savingNotion: false
+    },
+    otpFlow: {
+      active: false,
+      busy: false,
+      address: '',
+      startedAt: 0,
+      expiresAt: 0,
+      code: '',
+      verifyUrl: '',
+      subject: '',
+      filledCode: false,
+      activatedLink: false,
+      activatingLink: false,
+      statusText: ''
+    },
+    regionCapture: {
+      active: false,
+      dragging: false,
+      busy: false,
+      startX: 0,
+      startY: 0,
+      curX: 0,
+      curY: 0
     },
     tab: 'capture',
     view: 'main',
@@ -185,6 +212,7 @@
       source: '',
       target: 'auto',
       lang: '',
+      abortCurrent: null,
       seq: 0
     },
     ai: {

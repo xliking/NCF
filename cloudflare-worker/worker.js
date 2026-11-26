@@ -22,7 +22,7 @@
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key, X-NQC-Filename, X-NQC-Content-Type, X-NQC-Version, X-NQC-Changelog',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key, X-NQC-Filename, X-NQC-Content-Type, X-NQC-Version, X-NQC-Changelog, X-NCF-Filename, X-NCF-Content-Type, X-NCF-TTL, X-NCF-Burn, X-NCF-Version, X-NCF-Changelog',
   'Access-Control-Max-Age': '86400'
 };
 
@@ -111,6 +111,376 @@ function requireKV(env) {
     throw new Error('Worker 尚未绑定 KV 命名空间（请绑定变量名 KV）');
   }
   return env.KV;
+}
+
+// ============================================================================
+// Security & Concurrency Primitives: AES-GCM-256 At-Rest Encryption,
+// Lock-Free KV Prefix Indexing, and Quantized BGE-M3 Vector RAG
+// ============================================================================
+
+function bytesToBase64(bytes) {
+  let binary = '';
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  for (let i = 0; i < u8.length; i += 1) binary += String.fromCharCode(u8[i]);
+  return btoa(binary);
+}
+
+function base64ToBytes(b64) {
+  const binary = atob(String(b64 || ''));
+  const u8 = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) u8[i] = binary.charCodeAt(i);
+  return u8;
+}
+
+async function deriveWorkerAesKey(passphrase, saltBytes) {
+  const enc = new TextEncoder();
+  const keyMaterial = await crypto.subtle.importKey('raw', enc.encode(String(passphrase || '')), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt: saltBytes, iterations: 100000, hash: 'SHA-256' },
+    keyMaterial,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+
+async function encryptWorkerObject(obj, secret) {
+  const cleanSecret = String(secret || '').trim();
+  if (!cleanSecret) throw new Error('Missing encryption secret');
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveWorkerAesKey(cleanSecret, salt);
+  const plain = new TextEncoder().encode(JSON.stringify(obj));
+  const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain);
+  return {
+    __ncfEnc: 1,
+    alg: 'AES-GCM-256',
+    salt: bytesToBase64(salt),
+    iv: bytesToBase64(iv),
+    ciphertext: bytesToBase64(cipher)
+  };
+}
+
+async function decryptWorkerObject(envelope, secret) {
+  const cleanSecret = String(secret || '').trim();
+  if (!cleanSecret || !envelope?.ciphertext || !envelope?.iv || !envelope?.salt) return null;
+  const salt = base64ToBytes(envelope.salt);
+  const iv = base64ToBytes(envelope.iv);
+  const cipher = base64ToBytes(envelope.ciphertext);
+  const key = await deriveWorkerAesKey(cleanSecret, salt);
+  const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, cipher);
+  return JSON.parse(new TextDecoder().decode(plainBuf));
+}
+
+function safeKvMeta(metaObj) {
+  // Cloudflare KV limits metadata JSON to <= 1024 bytes
+  if (!metaObj || typeof metaObj !== 'object') return undefined;
+  const str = JSON.stringify(metaObj);
+  if (new TextEncoder().encode(str).length <= 960) return metaObj;
+  const slim = Object.assign({}, metaObj);
+  for (const k of ['verifyUrl', 'subject', 'name', 'title', 'from', 'r2Key']) {
+    if (typeof slim[k] === 'string' && slim[k].length > 48) {
+      slim[k] = slim[k].slice(0, 48);
+    }
+  }
+  return slim;
+}
+
+async function kvListAll(kv, prefix, maxTotal = 500) {
+  if (!kv || typeof kv.list !== 'function') return [];
+  const keys = [];
+  let cursor;
+  while (keys.length < maxTotal) {
+    const batchLimit = Math.min(1000, maxTotal - keys.length);
+    const res = await kv.list({ prefix, limit: batchLimit, ...(cursor ? { cursor } : {}) });
+    if (Array.isArray(res?.keys)) keys.push(...res.keys);
+    if (!res?.list_complete && res?.cursor) {
+      cursor = res.cursor;
+    } else {
+      break;
+    }
+  }
+  return keys;
+}
+
+async function readDigestConfig(kv, env) {
+  const raw = await kv.get('digest:config');
+  if (!raw) return { enabled: false };
+  const parsed = JSON.parse(raw);
+  if (parsed?.encrypted && parsed?.secretsEnvelope && env.AUTH_TOKEN) {
+    try {
+      const secrets = await decryptWorkerObject(parsed.secretsEnvelope, env.AUTH_TOKEN);
+      if (secrets && typeof secrets === 'object') {
+        const merged = Object.assign({}, parsed, secrets);
+        delete merged.secretsEnvelope;
+        return merged;
+      }
+    } catch (_) {}
+  }
+  return parsed;
+}
+
+async function writeDigestConfig(kv, cfg, env) {
+  const secret = String(env.AUTH_TOKEN || '').trim();
+  if (!secret) {
+    await kv.put('digest:config', JSON.stringify(cfg));
+    return;
+  }
+  const secretFields = {
+    notionToken: cfg.notionToken || '',
+    databaseId: cfg.databaseId || '',
+    databaseUrl: cfg.databaseUrl || '',
+    randomCount: Number(cfg.randomCount) || 3,
+    aiModel: cfg.aiModel || '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+    customAiBaseUrl: cfg.customAiBaseUrl || '',
+    customAiKey: cfg.customAiKey || '',
+    customAiModel: cfg.customAiModel || '',
+    channels: cfg.channels || {}
+  };
+  const secretsEnvelope = await encryptWorkerObject(secretFields, secret);
+  const stored = {
+    version: 2,
+    encrypted: true,
+    enabled: Boolean(cfg.enabled),
+    pushTime: String(cfg.pushTime || '08:30'),
+    timezone: String(cfg.timezone || 'Asia/Shanghai'),
+    lastSentDate: String(cfg.lastSentDate || ''),
+    updatedAt: Number(cfg.updatedAt) || Date.now(),
+    secretsEnvelope
+  };
+  await kv.put('digest:config', JSON.stringify(stored));
+}
+
+async function extractNotionTokenFromStoredSettings(kv, env) {
+  const secret = String(env.AUTH_TOKEN || '').trim();
+  try {
+    const autoRaw = await kv.get('settings:auto');
+    if (autoRaw) {
+      const parsed = JSON.parse(autoRaw);
+      if (parsed?.encrypted && parsed?.envelope && secret) {
+        const dec = await decryptWorkerObject(parsed.envelope, secret);
+        if (dec?.config?.token) return String(dec.config.token);
+      } else if (parsed?.config?.token) {
+        return String(parsed.config.token);
+      }
+    }
+  } catch (_) {}
+  try {
+    const dig = await readDigestConfig(kv, env);
+    if (dig?.notionToken) return String(dig.notionToken);
+  } catch (_) {}
+  return '';
+}
+
+const MAIL_INV_TS_MAX = 9999999999999;
+
+function makeMailInvTs(ts = Date.now()) {
+  const safe = Math.max(0, Math.min(MAIL_INV_TS_MAX, Math.floor(Number(ts) || Date.now())));
+  return String(MAIL_INV_TS_MAX - safe).padStart(13, '0');
+}
+
+async function listMailboxMessages(kv, address = '', limit = 100) {
+  const cleanAddr = String(address || '').trim().toLowerCase();
+  const prefix = cleanAddr ? `mail:msg:${cleanAddr}:` : 'mail:recentmsg:';
+  const legacyKey = cleanAddr ? `mail:box:${cleanAddr}` : 'mail:recent';
+  const [listedKeys, legacyRaw] = await Promise.all([
+    kvListAll(kv, prefix, limit),
+    kv.get(legacyKey)
+  ]);
+  const perItemMsgs = await Promise.all(
+    listedKeys.slice(0, limit).map(async (k) => {
+      try {
+        const raw = await kv.get(k.name);
+        return raw ? JSON.parse(raw) : null;
+      } catch (_) {
+        return null;
+      }
+    })
+  );
+  let legacyMsgs = [];
+  if (legacyRaw) {
+    try { legacyMsgs = JSON.parse(legacyRaw); } catch (_) { legacyMsgs = []; }
+  }
+  const seen = new Set();
+  const merged = [];
+  for (const m of [...perItemMsgs.filter(Boolean), ...(Array.isArray(legacyMsgs) ? legacyMsgs : [])]) {
+    if (!m || !m.id || seen.has(m.id)) continue;
+    seen.add(m.id);
+    merged.push(m);
+  }
+  merged.sort((a, b) => (Number(b.receivedAt) || 0) - (Number(a.receivedAt) || 0));
+  return merged.slice(0, Math.max(limit, 100));
+}
+
+async function listSavedMailAddresses(kv) {
+  const [addrKeys, legacyRaw] = await Promise.all([
+    kvListAll(kv, 'mail:addr:', 150),
+    kv.get('mail:addresses')
+  ]);
+  const map = new Map();
+  for (const k of addrKeys) {
+    const addr = String(k.metadata?.address || k.name.slice('mail:addr:'.length) || '').trim().toLowerCase();
+    if (!addr || !addr.includes('@')) continue;
+    map.set(addr, {
+      address: addr,
+      createdAt: Number(k.metadata?.createdAt) || Date.now(),
+      metaLatestSubject: k.metadata?.latestSubject || '',
+      metaLatestCode: k.metadata?.latestCode || '',
+      metaLatestAt: Number(k.metadata?.latestAt) || 0
+    });
+  }
+  if (legacyRaw) {
+    try {
+      const legacyList = JSON.parse(legacyRaw);
+      if (Array.isArray(legacyList)) {
+        for (const entry of legacyList) {
+          const addr = String(entry?.address || entry || '').trim().toLowerCase();
+          if (addr && addr.includes('@') && !map.has(addr)) {
+            map.set(addr, { address: addr, createdAt: Number(entry?.createdAt) || Date.now() });
+          }
+        }
+      }
+    } catch (_) {}
+  }
+  const list = Array.from(map.values());
+  list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  return list.slice(0, 100);
+}
+
+async function deleteAllMailKeysForAddress(kv, address, msgId = '') {
+  const cleanAddr = String(address || '').trim().toLowerCase();
+  if (!cleanAddr) return { deletedCount: 0 };
+  const keys = await kvListAll(kv, `mail:msg:${cleanAddr}:`, 300);
+  let deletedCount = 0;
+  if (!msgId) {
+    await Promise.all([
+      ...keys.map((k) => kv.delete(k.name)),
+      kv.delete(`mail:box:${cleanAddr}`)
+    ]);
+    deletedCount = keys.length;
+    return { deletedCount };
+  }
+  const matching = keys.filter((k) => k.name.endsWith(`:${msgId}`) || k.metadata?.id === msgId);
+  await Promise.all(matching.map((k) => kv.delete(k.name)));
+  deletedCount += matching.length;
+  const legacyRaw = await kv.get(`mail:box:${cleanAddr}`);
+  if (legacyRaw) {
+    try {
+      const prev = JSON.parse(legacyRaw);
+      if (Array.isArray(prev)) {
+        const next = prev.filter((m) => m?.id !== msgId);
+        if (next.length !== prev.length) {
+          deletedCount += prev.length - next.length;
+          if (next.length) await kv.put(`mail:box:${cleanAddr}`, JSON.stringify(next), { expirationTtl: 604800 });
+          else await kv.delete(`mail:box:${cleanAddr}`);
+        }
+      }
+    } catch (_) {}
+  }
+  return { deletedCount };
+}
+
+async function listAllReminders(kv) {
+  const [remKeys, legacyRaw] = await Promise.all([
+    kvListAll(kv, 'rem:item:', 250),
+    kv.get('reminders:list')
+  ]);
+  const perItems = await Promise.all(
+    remKeys.map(async (k) => {
+      try {
+        const raw = await kv.get(k.name);
+        return raw ? JSON.parse(raw) : null;
+      } catch (_) {
+        return null;
+      }
+    })
+  );
+  let legacy = [];
+  if (legacyRaw) {
+    try { legacy = JSON.parse(legacyRaw); } catch (_) { legacy = []; }
+  }
+  const map = new Map();
+  for (const item of [...perItems.filter(Boolean), ...(Array.isArray(legacy) ? legacy : [])]) {
+    if (item && item.id && !map.has(item.id)) map.set(item.id, item);
+  }
+  const all = Array.from(map.values());
+  all.sort((a, b) => (Number(a.dueAt) || 0) - (Number(b.dueAt) || 0));
+  return all;
+}
+
+// Quantized Int8 BGE-M3 Vector RAG helpers (`@cf/baai/bge-m3` -> 1024-d L2 normalized)
+function quantizeVecToInt8B64(floatArr) {
+  if (!Array.isArray(floatArr) || !floatArr.length) return '';
+  let norm = 0;
+  for (let i = 0; i < floatArr.length; i += 1) norm += floatArr[i] * floatArr[i];
+  const invNorm = norm > 1e-12 ? 1 / Math.sqrt(norm) : 1;
+  const u8 = new Uint8Array(floatArr.length);
+  for (let i = 0; i < floatArr.length; i += 1) {
+    const scaled = Math.max(-127, Math.min(127, Math.round(floatArr[i] * invNorm * 127)));
+    u8[i] = scaled < 0 ? scaled + 256 : scaled;
+  }
+  return bytesToBase64(u8);
+}
+
+function cosineInt8WithFloat(int8B64, queryFloatNorm) {
+  if (!int8B64 || !queryFloatNorm?.length) return 0;
+  const binary = atob(int8B64);
+  const len = Math.min(binary.length, queryFloatNorm.length);
+  if (!len) return 0;
+  let dot = 0;
+  let docNormSq = 0;
+  for (let i = 0; i < len; i += 1) {
+    const code = binary.charCodeAt(i);
+    const val = code > 127 ? code - 256 : code;
+    dot += val * queryFloatNorm[i];
+    docNormSq += val * val;
+  }
+  if (docNormSq <= 0) return 0;
+  return dot / Math.sqrt(docNormSq);
+}
+
+async function embedTextsWithBgeM3(env, texts) {
+  if (!env.AI || !Array.isArray(texts) || !texts.length) return [];
+  const res = await env.AI.run('@cf/baai/bge-m3', { text: texts });
+  if (Array.isArray(res?.data)) return res.data;
+  if (Array.isArray(res?.embeddings)) return res.embeddings;
+  return [];
+}
+
+async function loadRagIndex(env) {
+  if (env.R2_BUCKET) {
+    try {
+      const obj = await env.R2_BUCKET.get('rag/index-v1.json');
+      if (obj) {
+        const txt = await obj.text();
+        const parsed = JSON.parse(txt);
+        if (parsed && typeof parsed.docs === 'object') return parsed;
+      }
+    } catch (_) {}
+  }
+  if (env.KV) {
+    try {
+      const raw = await env.KV.get('rag:index:v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed.docs === 'object') return parsed;
+      }
+    } catch (_) {}
+  }
+  return { version: 1, updatedAt: 0, docs: {} };
+}
+
+async function saveRagIndex(env, indexObj) {
+  const json = JSON.stringify(indexObj);
+  if (env.R2_BUCKET) {
+    await env.R2_BUCKET.put('rag/index-v1.json', json, {
+      httpMetadata: { contentType: 'application/json; charset=utf-8' }
+    });
+    return;
+  }
+  if (env.KV) {
+    await env.KV.put('rag:index:v1', json);
+  }
 }
 
 // ============================================================================
@@ -1640,9 +2010,13 @@ async function destroySingleDrop(env, dropId, knownItem = null) {
   if (env.KV) {
     try { await env.KV.delete(`drop:item:${dropId}`); } catch (_) {}
     try {
-      const baseIdx = Array.isArray(idxList) ? idxList : JSON.parse((await env.KV.get('drop:index')) || '[]');
-      const next = (Array.isArray(baseIdx) ? baseIdx : []).filter((x) => x && x.id !== dropId);
-      await env.KV.put('drop:index', JSON.stringify(next));
+      const legacyRaw = await env.KV.get('drop:index');
+      if (legacyRaw) {
+        const baseIdx = Array.isArray(idxList) ? idxList : JSON.parse(legacyRaw);
+        const next = (Array.isArray(baseIdx) ? baseIdx : []).filter((x) => x && x.id !== dropId);
+        if (next.length) await env.KV.put('drop:index', JSON.stringify(next));
+        else await env.KV.delete('drop:index');
+      }
     } catch (_) {}
   }
   return { deletedR2Keys: Array.from(keysToDelete) };
@@ -1651,31 +2025,59 @@ async function destroySingleDrop(env, dropId, knownItem = null) {
 async function cleanupExpiredDrops(env) {
   if (!env.KV) return [];
   const now = Date.now();
-  let idx = [];
-  try {
-    idx = JSON.parse((await env.KV.get('drop:index')) || '[]');
-  } catch (_) {
-    idx = [];
+  const [itemKeys, legacyIdxRaw] = await Promise.all([
+    kvListAll(env.KV, 'drop:item:', 250),
+    env.KV.get('drop:index')
+  ]);
+  const byId = new Map();
+
+  for (const k of itemKeys) {
+    const id = String(k.metadata?.id || k.name.slice('drop:item:'.length) || '').trim();
+    if (!id) continue;
+    let entry = k.metadata && k.metadata.name ? Object.assign({}, k.metadata, { id }) : null;
+    if (!entry) {
+      try {
+        const raw = await env.KV.get(k.name);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          delete parsed.text;
+          entry = parsed;
+        }
+      } catch (_) {}
+    }
+    if (entry) byId.set(id, entry);
   }
-  const active = [];
-  let changed = false;
-  if (Array.isArray(idx)) {
-    for (const entry of idx) {
-      if (!entry || !entry.id) {
-        changed = true;
-        continue;
-      }
-      if (entry.expiresAt && entry.expiresAt > 0 && entry.expiresAt <= now) {
-        changed = true;
-        await destroySingleDrop(env, entry.id, entry);
-      } else {
-        active.push(entry);
+
+  let legacyIdx = [];
+  if (legacyIdxRaw) {
+    try { legacyIdx = JSON.parse(legacyIdxRaw); } catch (_) { legacyIdx = []; }
+    if (Array.isArray(legacyIdx)) {
+      for (const entry of legacyIdx) {
+        if (entry?.id && !byId.has(entry.id)) byId.set(entry.id, entry);
       }
     }
   }
-  if (changed) {
-    try { await env.KV.put('drop:index', JSON.stringify(active)); } catch (_) {}
+
+  const active = [];
+  let legacyChanged = false;
+  for (const entry of byId.values()) {
+    if (entry.expiresAt && entry.expiresAt > 0 && entry.expiresAt <= now) {
+      legacyChanged = true;
+      await destroySingleDrop(env, entry.id, entry);
+    } else {
+      active.push(entry);
+    }
   }
+  active.sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+
+  if (legacyChanged && legacyIdxRaw) {
+    try {
+      const nextLegacy = (Array.isArray(legacyIdx) ? legacyIdx : []).filter((x) => x && x.id && !(x.expiresAt > 0 && x.expiresAt <= now));
+      if (nextLegacy.length) await env.KV.put('drop:index', JSON.stringify(nextLegacy));
+      else await env.KV.delete('drop:index');
+    } catch (_) {}
+  }
+
   // Also sweep any orphan R2 objects under `drops/` whose customMetadata.expiresAt has passed
   if (env.R2_BUCKET && typeof env.R2_BUCKET.list === 'function' && typeof env.R2_BUCKET.delete === 'function') {
     try {
@@ -1799,7 +2201,7 @@ export default {
       if ((method === 'GET' || method === 'HEAD') && path.startsWith('/r2/')) {
         if (!env.R2_BUCKET) return jsonResponse({ error: 'R2_BUCKET not bound' }, 404);
         const key = decodeURIComponent(path.slice(4));
-        if (key.startsWith('drops/') || key.startsWith('releases/')) {
+        if (key.startsWith('drops/') || key.startsWith('releases/') || key.startsWith('rag/')) {
           return new Response('Forbidden', { status: 403, headers: CORS_HEADERS });
         }
         const obj = await env.R2_BUCKET.get(key);
@@ -1832,15 +2234,7 @@ export default {
         // automatically destroy this share link and return 404!
         if (share.recordId) {
           try {
-            let notionToken = '';
-            const autoRaw = await kv.get('settings:auto');
-            if (autoRaw) {
-              notionToken = JSON.parse(autoRaw)?.config?.token || '';
-            }
-            if (!notionToken) {
-              const digRaw = await kv.get('digest:config');
-              if (digRaw) notionToken = JSON.parse(digRaw)?.notionToken || '';
-            }
+            const notionToken = await extractNotionTokenFromStoredSettings(kv, env);
             if (notionToken) {
               const pgResp = await fetch(`https://api.notion.com/v1/pages/${encodeURIComponent(share.recordId)}`, {
                 method: 'GET',
@@ -2068,6 +2462,8 @@ export default {
             kv: Boolean(env.KV),
             r2: Boolean(env.R2_BUCKET),
             ai: Boolean(env.AI),
+            rag: Boolean(env.AI && (env.R2_BUCKET || env.KV || env.VECTORIZE)),
+            vectorize: Boolean(env.VECTORIZE),
             mailDomain: env.MAIL_DOMAIN || ''
           }
         });
@@ -2119,23 +2515,17 @@ export default {
         const cleanDisplayName = String(filename || key.split('/').pop()).trim().slice(0, 140);
         const byteSize = bytes?.byteLength || bytes?.size || 0;
 
+        const uploadedTs = Date.now();
         await env.R2_BUCKET.put(key, bytes, {
           httpMetadata: {
             contentType,
             cacheControl: 'public, max-age=31536000, immutable'
           },
           customMetadata: {
-            originalName: cleanDisplayName
+            originalName: cleanDisplayName,
+            uploadedAt: String(uploadedTs)
           }
         });
-
-        if (env.KV) {
-          try {
-            const metaMap = JSON.parse((await env.KV.get('r2:meta')) || '{}');
-            metaMap[key] = { name: cleanDisplayName, uploadedAt: Date.now(), size: byteSize, contentType };
-            await env.KV.put('r2:meta', JSON.stringify(metaMap));
-          } catch (_) {}
-        }
 
         const publicBase = String(env.R2_PUBLIC_BASE || '').trim().replace(/\/+$/, '');
         const publicUrl = publicBase ? `${publicBase}/${key}` : `${url.origin}/r2/${key}`;
@@ -2145,7 +2535,7 @@ export default {
           name: cleanDisplayName,
           size: byteSize,
           contentType,
-          uploadedAt: Date.now(),
+          uploadedAt: uploadedTs,
           url: publicUrl,
           markdown: `![${cleanDisplayName.replace(/[\[\]]/g, '')}](${publicUrl})`
         });
@@ -2157,7 +2547,25 @@ export default {
         }
         let metaMap = {};
         if (env.KV) {
-          try { metaMap = JSON.parse((await env.KV.get('r2:meta')) || '{}'); } catch (_) {}
+          const [ovKeys, legacyMetaRaw] = await Promise.all([
+            kvListAll(env.KV, 'r2:ov:', 500),
+            env.KV.get('r2:meta')
+          ]);
+          if (legacyMetaRaw) {
+            try { metaMap = JSON.parse(legacyMetaRaw) || {}; } catch (_) { metaMap = {}; }
+          }
+          for (const k of ovKeys) {
+            const ovKey = k.name.slice('r2:ov:'.length);
+            if (!ovKey) continue;
+            if (k.metadata?.name) {
+              metaMap[ovKey] = Object.assign({}, metaMap[ovKey] || {}, { name: k.metadata.name });
+            } else {
+              try {
+                const raw = await env.KV.get(k.name);
+                if (raw) metaMap[ovKey] = Object.assign({}, metaMap[ovKey] || {}, JSON.parse(raw));
+              } catch (_) {}
+            }
+          }
         }
         const publicBase = String(env.R2_PUBLIC_BASE || '').trim().replace(/\/+$/, '');
         const listed = typeof env.R2_BUCKET.list === 'function'
@@ -2165,13 +2573,15 @@ export default {
           : { objects: [] };
         const objects = Array.isArray(listed?.objects) ? listed.objects : [];
         const items = objects
-          .filter((obj) => obj && obj.key && !obj.key.startsWith('releases/') && !obj.key.startsWith('drops/'))
+          .filter((obj) => obj && obj.key && !obj.key.startsWith('releases/') && !obj.key.startsWith('drops/') && !obj.key.startsWith('rag/'))
           .map((obj) => {
             const kvEntry = metaMap[obj.key] || {};
             const baseFile = obj.key.split('/').pop() || obj.key;
             const name = String(kvEntry.name || obj.customMetadata?.originalName || baseFile).trim();
             const publicUrl = publicBase ? `${publicBase}/${obj.key}` : `${url.origin}/r2/${obj.key}`;
-            const uploadedAt = obj.uploaded ? new Date(obj.uploaded).getTime() : (kvEntry.uploadedAt || Date.now());
+            const uploadedAt = obj.uploaded
+              ? new Date(obj.uploaded).getTime()
+              : (Number(obj.customMetadata?.uploadedAt) || kvEntry.uploadedAt || Date.now());
             const size = Number(obj.size ?? kvEntry.size ?? 0);
             const contentType = obj.httpMetadata?.contentType || kvEntry.contentType || 'image/png';
             return {
@@ -2196,9 +2606,10 @@ export default {
         if (!key || !name) {
           return jsonResponse({ ok: false, error: '缺少图片 key 或新名称' }, 400);
         }
-        const metaMap = JSON.parse((await kv.get('r2:meta')) || '{}');
-        metaMap[key] = Object.assign({}, metaMap[key] || {}, { name, updatedAt: Date.now() });
-        await kv.put('r2:meta', JSON.stringify(metaMap));
+        const updatedAt = Date.now();
+        await kv.put(`r2:ov:${key}`, JSON.stringify({ name, updatedAt }), {
+          metadata: safeKvMeta({ name: name.slice(0, 120), updatedAt })
+        });
         const publicBase = String(env.R2_PUBLIC_BASE || '').trim().replace(/\/+$/, '');
         const publicUrl = publicBase ? `${publicBase}/${key}` : `${url.origin}/r2/${key}`;
         return jsonResponse({
@@ -2215,18 +2626,23 @@ export default {
           return jsonResponse({ ok: false, error: 'Worker 尚未绑定 R2_BUCKET 存储桶' }, 400);
         }
         const key = String(url.searchParams.get('key') || '').trim();
-        if (!key || key.startsWith('releases/')) {
+        if (!key || key.startsWith('releases/') || key.startsWith('rag/')) {
           return jsonResponse({ ok: false, error: '无效的图片 key' }, 400);
         }
         if (typeof env.R2_BUCKET.delete === 'function') {
           await env.R2_BUCKET.delete(key);
         }
         if (env.KV) {
+          try { await env.KV.delete(`r2:ov:${key}`); } catch (_) {}
           try {
-            const metaMap = JSON.parse((await env.KV.get('r2:meta')) || '{}');
-            if (metaMap[key]) {
-              delete metaMap[key];
-              await env.KV.put('r2:meta', JSON.stringify(metaMap));
+            const legacyRaw = await env.KV.get('r2:meta');
+            if (legacyRaw) {
+              const metaMap = JSON.parse(legacyRaw);
+              if (metaMap && metaMap[key]) {
+                delete metaMap[key];
+                if (Object.keys(metaMap).length) await env.KV.put('r2:meta', JSON.stringify(metaMap));
+                else await env.KV.delete('r2:meta');
+              }
             }
           } catch (_) {}
         }
@@ -2264,12 +2680,14 @@ export default {
               expiresAt,
               burnAfterRead
             };
-            const kvOpts = ttlSec >= 60 ? { expirationTtl: ttlSec + 120 } : undefined;
-            await kv.put(`drop:item:${dropId}`, JSON.stringify(record), kvOpts);
             const idxSummary = Object.assign({}, record);
             delete idxSummary.text;
-            const prevIdx = JSON.parse((await kv.get('drop:index')) || '[]');
-            await kv.put('drop:index', JSON.stringify([idxSummary, ...(Array.isArray(prevIdx) ? prevIdx : [])].slice(0, 150)));
+            const kvOpts = Object.assign(
+              {},
+              ttlSec >= 60 ? { expirationTtl: ttlSec + 120 } : {},
+              { metadata: safeKvMeta(idxSummary) }
+            );
+            await kv.put(`drop:item:${dropId}`, JSON.stringify(record), kvOpts);
             return jsonResponse({
               ok: true,
               item: Object.assign({}, idxSummary, {
@@ -2329,10 +2747,12 @@ export default {
           expiresAt,
           burnAfterRead
         };
-        const kvOpts = ttlSec >= 60 ? { expirationTtl: ttlSec + 300 } : undefined;
+        const kvOpts = Object.assign(
+          {},
+          ttlSec >= 60 ? { expirationTtl: ttlSec + 300 } : {},
+          { metadata: safeKvMeta(record) }
+        );
         await kv.put(`drop:item:${dropId}`, JSON.stringify(record), kvOpts);
-        const prevIdx = JSON.parse((await kv.get('drop:index')) || '[]');
-        await kv.put('drop:index', JSON.stringify([record, ...(Array.isArray(prevIdx) ? prevIdx : [])].slice(0, 150)));
 
         return jsonResponse({
           ok: true,
@@ -2416,23 +2836,36 @@ export default {
         });
       }
 
-      // [#4] Temp Mail Endpoints (Generate Address, Latest Mail, Paginated List, Delete Mail, Delete Mailbox)
+      // [#4] Temp Mail Endpoints (Lock-free per-message & per-address KV keys + legacy fallback)
       if (path === '/api/mail/addresses' && method === 'GET') {
         const kv = requireKV(env);
-        const savedList = JSON.parse((await kv.get('mail:addresses')) || '[]');
+        const savedList = await listSavedMailAddresses(kv);
         const enriched = await Promise.all(
           savedList.slice(0, 50).map(async (entry) => {
-            const addr = String(entry.address || entry || '').trim().toLowerCase();
+            const addr = String(entry.address || '').trim().toLowerCase();
             if (!addr) return null;
-            const msgs = JSON.parse((await kv.get(`mail:box:${addr}`)) || '[]');
-            const latest = msgs[0] || null;
+            const [msgKeys, legacyBoxRaw] = await Promise.all([
+              kvListAll(kv, `mail:msg:${addr}:`, 100),
+              kv.get(`mail:box:${addr}`)
+            ]);
+            let legacyMsgs = [];
+            if (legacyBoxRaw) {
+              try { legacyMsgs = JSON.parse(legacyBoxRaw); } catch (_) { legacyMsgs = []; }
+            }
+            const seenIds = new Set(msgKeys.map((k) => k.metadata?.id || k.name.split(':').pop()));
+            const extraLegacy = Array.isArray(legacyMsgs) ? legacyMsgs.filter((m) => m?.id && !seenIds.has(m.id)) : [];
+            const topKeyMeta = msgKeys[0]?.metadata || null;
+            const topLegacy = extraLegacy[0] || legacyMsgs[0] || null;
+            const latestFromMeta = topKeyMeta && (!topLegacy || (Number(topKeyMeta.receivedAt) || 0) >= (Number(topLegacy.receivedAt) || 0))
+              ? topKeyMeta
+              : topLegacy;
             return {
               address: addr,
               createdAt: entry.createdAt || Date.now(),
-              count: msgs.length,
-              latestSubject: latest?.subject || '',
-              latestCode: latest?.code || '',
-              latestAt: latest?.receivedAt || 0
+              count: msgKeys.length + extraLegacy.length,
+              latestSubject: latestFromMeta?.subject || entry.metaLatestSubject || '',
+              latestCode: latestFromMeta?.code || entry.metaLatestCode || '',
+              latestAt: Number(latestFromMeta?.receivedAt || entry.metaLatestAt || 0)
             };
           })
         );
@@ -2451,11 +2884,13 @@ export default {
           || `nqc-${Math.random().toString(36).slice(2, 8)}`;
         const address = `${prefix}@${domain}`;
         const createdAt = Date.now();
-        await kv.put(`mail:active:${address}`, JSON.stringify({ address, createdAt }), { expirationTtl: 604800 });
-        const existingList = JSON.parse((await kv.get('mail:addresses')) || '[]');
-        const filtered = existingList.filter((item) => String(item?.address || item || '').toLowerCase() !== address);
-        const nextAddresses = [{ address, createdAt }, ...filtered].slice(0, 100);
-        await kv.put('mail:addresses', JSON.stringify(nextAddresses));
+        await Promise.all([
+          kv.put(`mail:active:${address}`, JSON.stringify({ address, createdAt }), { expirationTtl: 604800 }),
+          kv.put(`mail:addr:${address}`, JSON.stringify({ address, createdAt }), {
+            metadata: safeKvMeta({ address, createdAt })
+          })
+        ]);
+        const nextAddresses = (await listSavedMailAddresses(kv)).map((x) => ({ address: x.address, createdAt: x.createdAt }));
         return jsonResponse({ ok: true, address, domain, createdAt, addresses: nextAddresses });
       }
 
@@ -2465,13 +2900,21 @@ export default {
         const body = await request.json().catch(() => ({}));
         const address = String(url.searchParams.get('address') || body.address || '').trim().toLowerCase();
         if (!address) return jsonResponse({ ok: false, error: '缺少 address 参数（要删除的邮箱地址）' }, 400);
-        const existingList = JSON.parse((await kv.get('mail:addresses')) || '[]');
-        const nextAddresses = existingList.filter((item) => String(item?.address || item || '').toLowerCase() !== address);
         await Promise.all([
-          kv.put('mail:addresses', JSON.stringify(nextAddresses)),
+          kv.delete(`mail:addr:${address}`),
           kv.delete(`mail:active:${address}`),
-          kv.delete(`mail:box:${address}`)
+          deleteAllMailKeysForAddress(kv, address)
         ]);
+        const legacyRaw = await kv.get('mail:addresses');
+        if (legacyRaw) {
+          try {
+            const existingList = JSON.parse(legacyRaw);
+            const nextLegacy = (Array.isArray(existingList) ? existingList : []).filter((item) => String(item?.address || item || '').toLowerCase() !== address);
+            if (nextLegacy.length) await kv.put('mail:addresses', JSON.stringify(nextLegacy));
+            else await kv.delete('mail:addresses');
+          } catch (_) {}
+        }
+        const nextAddresses = (await listSavedMailAddresses(kv)).map((x) => ({ address: x.address, createdAt: x.createdAt }));
         return jsonResponse({
           ok: true,
           deletedAddress: address,
@@ -2486,7 +2929,7 @@ export default {
         const address = String(url.searchParams.get('address') || '').trim().toLowerCase();
         if (!address) return jsonResponse({ ok: false, error: '缺少必填参数 address（目标邮箱地址）' }, 400);
         const since = Number(url.searchParams.get('since') || 0);
-        const list = JSON.parse((await kv.get(`mail:box:${address}`)) || '[]');
+        const list = await listMailboxMessages(kv, address, 10);
         const filtered = since > 0 ? list.filter((m) => Number(m?.receivedAt || 0) > since) : list;
         const latest = filtered[0] || null;
         return jsonResponse({
@@ -2503,8 +2946,7 @@ export default {
       if (path === '/api/mail/messages' && method === 'GET') {
         const kv = requireKV(env);
         const address = String(url.searchParams.get('address') || '').trim().toLowerCase();
-        const key = address ? `mail:box:${address}` : 'mail:recent';
-        const allMessages = JSON.parse((await kv.get(key)) || '[]');
+        const allMessages = await listMailboxMessages(kv, address, 120);
         const rawPage = parseInt(url.searchParams.get('page') || '1', 10);
         const hasExplicitSize = url.searchParams.has('pageSize') || url.searchParams.has('limit');
         const rawSize = parseInt(url.searchParams.get('pageSize') || url.searchParams.get('limit') || (hasExplicitSize ? '10' : '30'), 10);
@@ -2533,25 +2975,23 @@ export default {
         const address = String(url.searchParams.get('address') || body.address || '').trim().toLowerCase();
         const msgId = String(url.searchParams.get('id') || body.id || '').trim();
         if (!address) return jsonResponse({ ok: false, error: '缺少 address 参数（目标邮箱地址）' }, 400);
-        const boxKey = `mail:box:${address}`;
         if (!msgId) {
-          await kv.delete(boxKey);
+          await deleteAllMailKeysForAddress(kv, address);
           return jsonResponse({ ok: true, address, cleared: true, remaining: 0, messages: [] });
         }
-        const existing = JSON.parse((await kv.get(boxKey)) || '[]');
-        const next = existing.filter((m) => m.id !== msgId);
-        await kv.put(boxKey, JSON.stringify(next), { expirationTtl: 604800 });
+        const { deletedCount } = await deleteAllMailKeysForAddress(kv, address, msgId);
+        const remainingMsgs = await listMailboxMessages(kv, address, 100);
         return jsonResponse({
           ok: true,
           address,
           deletedId: msgId,
-          deletedCount: existing.length - next.length,
-          remaining: next.length,
-          messages: next
+          deletedCount,
+          remaining: remainingMsgs.length,
+          messages: remainingMsgs
         });
       }
 
-      // [#5] Timed Reminders & Test Push
+      // [#5] Timed Reminders & Test Push (Lock-free per-reminder KV keys)
       if (path === '/api/notify/test' && method === 'POST') {
         const body = await request.json();
         const result = await dispatchNotifications(body.channels || {}, {
@@ -2564,7 +3004,7 @@ export default {
 
       if (path === '/api/reminders' && method === 'GET') {
         const kv = requireKV(env);
-        const list = JSON.parse((await kv.get('reminders:list')) || '[]');
+        const list = await listAllReminders(kv);
         return jsonResponse({ ok: true, reminders: list });
       }
 
@@ -2621,33 +3061,47 @@ export default {
           channels,
           createdAt: Date.now()
         };
-        const list = JSON.parse((await kv.get('reminders:list')) || '[]');
-        list.push(item);
-        list.sort((a, b) => a.dueAt - b.dueAt);
-        await kv.put('reminders:list', JSON.stringify(list.slice(-200)));
+        await kv.put(`rem:item:${item.id}`, JSON.stringify(item), {
+          metadata: safeKvMeta({
+            id: item.id,
+            title: item.title.slice(0, 90),
+            dueAt: item.dueAt,
+            createdAt: item.createdAt,
+            targetChannels: enabledNames
+          })
+        });
         return jsonResponse({ ok: true, reminder: item, targetChannels: enabledNames });
       }
 
       const remDelMatch = path.match(/^\/api\/reminders\/([^/]+)$/);
       if (remDelMatch && method === 'DELETE') {
         const kv = requireKV(env);
-        const list = JSON.parse((await kv.get('reminders:list')) || '[]');
-        const next = list.filter((item) => item.id !== remDelMatch[1]);
-        await kv.put('reminders:list', JSON.stringify(next));
-        return jsonResponse({ ok: true, reminders: next });
+        const targetId = remDelMatch[1];
+        await kv.delete(`rem:item:${targetId}`);
+        const legacyRaw = await kv.get('reminders:list');
+        if (legacyRaw) {
+          try {
+            const prev = JSON.parse(legacyRaw);
+            const nextLegacy = (Array.isArray(prev) ? prev : []).filter((item) => item?.id !== targetId);
+            if (nextLegacy.length) await kv.put('reminders:list', JSON.stringify(nextLegacy));
+            else await kv.delete('reminders:list');
+          } catch (_) {}
+        }
+        const remaining = await listAllReminders(kv);
+        return jsonResponse({ ok: true, reminders: remaining });
       }
 
-      // [#6] Daily AI Knowledge Digest Config & Manual Run
+      // [#6] Daily AI Knowledge Digest Config & Manual Run (AES-GCM encrypted secrets at rest)
       if (path === '/api/digest/config' && method === 'GET') {
         const kv = requireKV(env);
-        const cfg = JSON.parse((await kv.get('digest:config')) || '{"enabled":false}');
+        const cfg = await readDigestConfig(kv, env);
         return jsonResponse({ ok: true, config: { enabled: Boolean(cfg.enabled), pushTime: cfg.pushTime || '08:30', lastSentDate: cfg.lastSentDate || '' } });
       }
 
       if (path === '/api/digest/config' && method === 'PUT') {
         const kv = requireKV(env);
         const body = await request.json();
-        const existing = JSON.parse((await kv.get('digest:config')) || '{}');
+        const existing = await readDigestConfig(kv, env);
         const next = Object.assign({}, existing, {
           enabled: Boolean(body.enabled), // Strict opt-in switch!
           pushTime: String(body.pushTime || '08:30'),
@@ -2663,20 +3117,20 @@ export default {
           channels: body.channels || existing.channels || {},
           updatedAt: Date.now()
         });
-        await kv.put('digest:config', JSON.stringify(next));
+        await writeDigestConfig(kv, next, env);
         return jsonResponse({ ok: true, enabled: next.enabled, pushTime: next.pushTime });
       }
 
       if (path === '/api/digest/run' && method === 'POST') {
         const kv = requireKV(env);
         const body = await request.json().catch(() => ({}));
-        const stored = JSON.parse((await kv.get('digest:config')) || '{}');
+        const stored = await readDigestConfig(kv, env);
         const merged = Object.assign({}, stored, body);
         const result = await generateAndSendDigest(merged, env, { force: true });
         return jsonResponse(Object.assign({ ok: true }, result));
       }
 
-      // [#8 Auto] Automatic Cloud Settings Persistence (`GET/PUT /api/settings`)
+      // [#8 Auto] Automatic Cloud Settings Persistence (`GET/PUT /api/settings` — AES-GCM encrypted at rest)
       if (path === '/api/settings') {
         const kv = requireKV(env);
         if (method === 'GET') {
@@ -2692,15 +3146,35 @@ export default {
             return jsonResponse({ ok: false, error: '无效的设置数据' }, 400);
           }
           const updatedAt = Number(body.updatedAt) || Date.now();
-          const record = {
-            version: 1,
-            updatedAt,
-            config: body.config && typeof body.config === 'object' ? body.config : {},
-            pageStore: body.pageStore && typeof body.pageStore === 'object' ? body.pageStore : {},
-            meta: body.meta && typeof body.meta === 'object' ? body.meta : {}
-          };
+          let record;
+          if (body.encrypted && body.envelope?.ciphertext && body.envelope?.iv && body.envelope?.salt) {
+            record = {
+              version: 2,
+              encrypted: true,
+              updatedAt,
+              envelope: {
+                __ncfEnc: 1,
+                alg: 'AES-GCM-256',
+                salt: String(body.envelope.salt),
+                iv: String(body.envelope.iv),
+                ciphertext: String(body.envelope.ciphertext)
+              }
+            };
+          } else {
+            const plainObj = {
+              config: body.config && typeof body.config === 'object' ? body.config : {},
+              pageStore: body.pageStore && typeof body.pageStore === 'object' ? body.pageStore : {},
+              meta: body.meta && typeof body.meta === 'object' ? body.meta : {}
+            };
+            if (env.AUTH_TOKEN) {
+              const envelope = await encryptWorkerObject(plainObj, env.AUTH_TOKEN);
+              record = { version: 2, encrypted: true, updatedAt, envelope };
+            } else {
+              record = Object.assign({ version: 1, updatedAt }, plainObj);
+            }
+          }
           await kv.put('settings:auto', JSON.stringify(record));
-          return jsonResponse({ ok: true, updatedAt });
+          return jsonResponse({ ok: true, updatedAt, encrypted: Boolean(record.encrypted) });
         }
       }
 
@@ -2842,22 +3316,200 @@ export default {
         });
       }
 
+      // [#12 Vector RAG] Free Workers AI `@cf/baai/bge-m3` Semantic Indexing & Hybrid Search
+      if (path === '/api/rag/sync' && method === 'POST') {
+        if (!env.AI) return jsonResponse({ ok: false, error: 'Worker 尚未绑定 AI' }, 400);
+        const body = await request.json().catch(() => ({}));
+        const incoming = Array.isArray(body.items) ? body.items.slice(0, 80) : [];
+        const pruneIds = Array.isArray(body.pruneIds) ? body.pruneIds.map((x) => String(x || '').trim()).filter(Boolean) : [];
+        const indexObj = await loadRagIndex(env);
+        const docs = indexObj.docs || {};
+        let changed = false;
+
+        for (const pid of pruneIds) {
+          if (docs[pid]) {
+            delete docs[pid];
+            changed = true;
+          }
+        }
+        if (pruneIds.length && env.VECTORIZE && typeof env.VECTORIZE.deleteByIds === 'function') {
+          try { await env.VECTORIZE.deleteByIds(pruneIds); } catch (_) {}
+        }
+
+        const toEmbed = [];
+        for (const item of incoming) {
+          const id = String(item?.id || '').trim();
+          if (!id) continue;
+          const title = String(item.title || '').trim().slice(0, 160);
+          const content = String(item.content || '').trim().slice(0, 1800);
+          const tags = Array.isArray(item.tags) ? item.tags.join(', ').slice(0, 120) : String(item.tags || '').slice(0, 120);
+          const sourceTitle = String(item.sourceTitle || '').trim().slice(0, 140);
+          const embedText = [title, tags ? `标签: ${tags}` : '', sourceTitle ? `来源: ${sourceTitle}` : '', content].filter(Boolean).join('\n');
+          if (!embedText.trim()) continue;
+          const hash = String(item.hash || '') || (await sha256Hex(embedText)).slice(0, 16);
+          if (docs[id] && docs[id].hash === hash && docs[id].vec) continue;
+          toEmbed.push({ id, title, hash, embedText, updatedAt: Number(item.updatedAt) || Date.now() });
+        }
+
+        let indexedCount = 0;
+        const batchSize = 16;
+        for (let i = 0; i < toEmbed.length; i += batchSize) {
+          const batch = toEmbed.slice(i, i + batchSize);
+          const vectors = await embedTextsWithBgeM3(env, batch.map((b) => b.embedText));
+          const vectorizeBatch = [];
+          for (let j = 0; j < batch.length; j += 1) {
+            const vec = vectors[j];
+            if (!Array.isArray(vec) || !vec.length) continue;
+            const docItem = batch[j];
+            docs[docItem.id] = {
+              hash: docItem.hash,
+              title: docItem.title,
+              updatedAt: docItem.updatedAt,
+              vec: quantizeVecToInt8B64(vec)
+            };
+            vectorizeBatch.push({ id: docItem.id, values: vec, metadata: { title: docItem.title } });
+            indexedCount += 1;
+            changed = true;
+          }
+          if (vectorizeBatch.length && env.VECTORIZE && typeof env.VECTORIZE.upsert === 'function') {
+            try { await env.VECTORIZE.upsert(vectorizeBatch); } catch (_) {}
+          }
+        }
+
+        if (changed) {
+          const entries = Object.entries(docs);
+          if (entries.length > 1200) {
+            entries.sort((a, b) => (Number(b[1]?.updatedAt) || 0) - (Number(a[1]?.updatedAt) || 0));
+            indexObj.docs = Object.fromEntries(entries.slice(0, 1200));
+          } else {
+            indexObj.docs = docs;
+          }
+          indexObj.updatedAt = Date.now();
+          await saveRagIndex(env, indexObj);
+        }
+
+        return jsonResponse({
+          ok: true,
+          indexed: indexedCount,
+          pruned: pruneIds.length,
+          total: Object.keys(indexObj.docs || {}).length
+        });
+      }
+
+      if (path === '/api/rag/query' && method === 'POST') {
+        if (!env.AI) return jsonResponse({ ok: false, error: 'Worker 尚未绑定 AI' }, 400);
+        const body = await request.json().catch(() => ({}));
+        const query = String(body.query || '').trim().slice(0, 1000);
+        const topK = Math.min(20, Math.max(1, Number(body.topK) || 8));
+        if (!query) return jsonResponse({ ok: true, matches: [] });
+
+        const vectors = await embedTextsWithBgeM3(env, [query]);
+        const qVec = vectors[0];
+        if (!Array.isArray(qVec) || !qVec.length) {
+          return jsonResponse({ ok: true, matches: [] });
+        }
+        let qNorm = 0;
+        for (let i = 0; i < qVec.length; i += 1) qNorm += qVec[i] * qVec[i];
+        const invQ = qNorm > 1e-12 ? 1 / Math.sqrt(qNorm) : 1;
+        const qUnit = qVec.map((v) => v * invQ);
+
+        const scoreById = new Map();
+        if (env.VECTORIZE && typeof env.VECTORIZE.query === 'function') {
+          try {
+            const vRes = await env.VECTORIZE.query(qVec, { topK, returnMetadata: 'all' });
+            for (const m of (vRes?.matches || [])) {
+              if (m?.id && Number(m.score) > 0.2) {
+                scoreById.set(m.id, { id: m.id, score: Number(m.score), title: m.metadata?.title || '' });
+              }
+            }
+          } catch (_) {}
+        }
+
+        const indexObj = await loadRagIndex(env);
+        for (const [id, entry] of Object.entries(indexObj.docs || {})) {
+          if (!entry?.vec) continue;
+          const sim = cosineInt8WithFloat(entry.vec, qUnit);
+          if (sim > 0.2) {
+            const prev = scoreById.get(id);
+            if (!prev || sim > prev.score) {
+              scoreById.set(id, { id, score: Number(sim.toFixed(4)), title: entry.title || '' });
+            }
+          }
+        }
+
+        const matches = Array.from(scoreById.values())
+          .sort((a, b) => b.score - a.score)
+          .slice(0, topK);
+        return jsonResponse({ ok: true, matches });
+      }
+
       // [#1 Bonus] Workers AI OpenAI-compatible Proxy (`POST /api/ai/v1/chat/completions`)
       if (path === '/api/ai/v1/chat/completions' && method === 'POST') {
         if (!env.AI) return jsonResponse({ error: { message: 'Worker 未绑定 AI（请在 wrangler.toml 添加 [ai] binding = "AI"）' } }, 400);
         const body = await request.json();
         const model = body.model || '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+        const wantNoThink = Boolean(body.disable_thinking || body.chat_template_kwargs?.enable_thinking === false);
+        const aiOptions = {
+          messages: body.messages || [],
+          stream: Boolean(body.stream),
+          max_tokens: body.max_tokens || 1400,
+          temperature: typeof body.temperature === 'number' ? body.temperature : 0.6
+        };
+        if (wantNoThink && /qwen3|qwq|deepseek-r1/i.test(model)) {
+          aiOptions.chat_template_kwargs = { enable_thinking: false };
+        }
 
         if (body.stream) {
-          const cfStream = await env.AI.run(model, {
-            messages: body.messages || [],
-            stream: true,
-            max_tokens: body.max_tokens || 1400,
-            temperature: typeof body.temperature === 'number' ? body.temperature : 0.6
-          });
+          const cfStream = await env.AI.run(model, aiOptions);
           const enc = new TextEncoder();
+          if (!cfStream || typeof cfStream.pipeThrough !== 'function') {
+            let directText = cfStream?.response ?? cfStream?.choices?.[0]?.message?.content ?? '';
+            if (wantNoThink) {
+              directText = String(directText || '').replace(/<think>[\s\S]*?<\/think>\s*/gi, '');
+            }
+            const sseBody = `data: ${JSON.stringify({ choices: [{ delta: { content: directText } }] })}\n\ndata: [DONE]\n\n`;
+            return new Response(enc.encode(sseBody), {
+              status: 200,
+              headers: Object.assign({ 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache' }, CORS_HEADERS)
+            });
+          }
           const dec = new TextDecoder();
           let buf = '';
+          let thinkState = wantNoThink ? 'check' : 'pass';
+          let thinkBuf = '';
+          const emitFilteredToken = (rawTok, controller) => {
+            if (!rawTok) return;
+            if (thinkState === 'pass') {
+              controller.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: rawTok } }] })}\n\n`));
+              return;
+            }
+            thinkBuf += rawTok;
+            if (thinkState === 'check') {
+              const trimmed = thinkBuf.trimStart();
+              if (!trimmed) return;
+              if ('<think>'.startsWith(trimmed.toLowerCase()) && trimmed.length < 7) return;
+              if (trimmed.toLowerCase().startsWith('<think>')) {
+                thinkState = 'in_think';
+              } else {
+                thinkState = 'pass';
+                controller.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: thinkBuf } }] })}\n\n`));
+                thinkBuf = '';
+                return;
+              }
+            }
+            if (thinkState === 'in_think') {
+              const endIdx = thinkBuf.toLowerCase().indexOf('</think>');
+              if (endIdx >= 0) {
+                const after = thinkBuf.slice(endIdx + 8).replace(/^\s+/, '');
+                thinkState = 'pass';
+                thinkBuf = '';
+                if (after) {
+                  controller.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: after } }] })}\n\n`));
+                }
+              }
+            }
+          };
+
           const transform = new TransformStream({
             transform(chunk, controller) {
               buf += dec.decode(chunk, { stream: true });
@@ -2874,13 +3526,15 @@ export default {
                 try {
                   const parsed = JSON.parse(payload);
                   const token = parsed.response ?? parsed.choices?.[0]?.delta?.content ?? '';
-                  if (token) {
-                    controller.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: token } }] })}\n\n`));
-                  }
+                  if (token) emitFilteredToken(token, controller);
                 } catch (_) {}
               }
             },
             flush(controller) {
+              if (thinkState === 'check' && thinkBuf) {
+                controller.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: thinkBuf } }] })}\n\n`));
+                thinkBuf = '';
+              }
               controller.enqueue(enc.encode('data: [DONE]\n\n'));
             }
           });
@@ -2890,13 +3544,11 @@ export default {
           });
         }
 
-        const aiRes = await env.AI.run(model, {
-          messages: body.messages || [],
-          stream: false,
-          max_tokens: body.max_tokens || 1400,
-          temperature: typeof body.temperature === 'number' ? body.temperature : 0.6
-        });
-        const content = aiRes?.response ?? aiRes?.choices?.[0]?.message?.content ?? '';
+        const aiRes = await env.AI.run(model, aiOptions);
+        let content = aiRes?.response ?? aiRes?.choices?.[0]?.message?.content ?? '';
+        if (wantNoThink) {
+          content = String(content || '').replace(/<think>[\s\S]*?<\/think>\s*/gi, '');
+        }
         return jsonResponse({
           id: `cf-${Date.now()}`,
           object: 'chat.completion',
@@ -2932,13 +3584,36 @@ export default {
         receivedAt: Date.now()
       };
 
-      const boxKey = `mail:box:${toAddress}`;
-      const existing = JSON.parse((await env.KV.get(boxKey)) || '[]');
-      const updated = [item, ...existing].slice(0, 100);
-      await env.KV.put(boxKey, JSON.stringify(updated), { expirationTtl: 604800 });
-
-      const recent = JSON.parse((await env.KV.get('mail:recent')) || '[]');
-      await env.KV.put('mail:recent', JSON.stringify([item, ...recent].slice(0, 100)), { expirationTtl: 604800 });
+      const invTs = makeMailInvTs(item.receivedAt);
+      const msgMeta = safeKvMeta({
+        id: item.id,
+        to: toAddress,
+        from: item.from,
+        subject: item.subject,
+        code: item.code,
+        verifyUrl: item.verifyUrl,
+        receivedAt: item.receivedAt
+      });
+      await Promise.all([
+        env.KV.put(`mail:msg:${toAddress}:${invTs}:${item.id}`, JSON.stringify(item), {
+          expirationTtl: 604800,
+          metadata: msgMeta
+        }),
+        env.KV.put(`mail:recentmsg:${invTs}:${item.id}`, JSON.stringify(item), {
+          expirationTtl: 604800,
+          metadata: msgMeta
+        }),
+        env.KV.put(`mail:addr:${toAddress}`, JSON.stringify({ address: toAddress, updatedAt: item.receivedAt }), {
+          expirationTtl: 604800 * 4,
+          metadata: safeKvMeta({
+            address: toAddress,
+            createdAt: item.receivedAt,
+            latestSubject: item.subject,
+            latestCode: item.code,
+            latestAt: item.receivedAt
+          })
+        })
+      ]);
     } catch (err) {
       console.error('[NQC Email Worker] Failed to parse incoming email:', err);
     }
@@ -2949,8 +3624,37 @@ export default {
     if (!env.KV) return;
     const now = Date.now();
 
-    // 1. Process due timed reminders (#5) — pushes to ALL enabled channels concurrently
+    // 1. Process due timed reminders (#5) — lock-free per-item scan via KV metadata
     try {
+      const remKeys = await kvListAll(env.KV, 'rem:item:', 250);
+      for (const k of remKeys) {
+        const metaDue = Number(k.metadata?.dueAt || 0);
+        if (metaDue > now) continue;
+        const rawItem = await env.KV.get(k.name);
+        if (!rawItem) continue;
+        const rem = JSON.parse(rawItem);
+        if (Number(rem.dueAt) > now) continue;
+        try {
+          await dispatchNotifications(rem.channels || {}, {
+            title: rem.title || '⏰ 定时推送',
+            body: rem.formattedBody || rem.body || rem.title,
+            url: rem.url || ''
+          }, env);
+          await env.KV.delete(k.name);
+        } catch (err) {
+          if ((rem.retries || 0) < 2) {
+            const nextDue = now + 60 * 1000;
+            const retryItem = Object.assign({}, rem, { retries: (rem.retries || 0) + 1, dueAt: nextDue });
+            await env.KV.put(k.name, JSON.stringify(retryItem), {
+              metadata: safeKvMeta(Object.assign({}, k.metadata || {}, { id: rem.id, dueAt: nextDue }))
+            });
+          } else {
+            await env.KV.delete(k.name);
+          }
+        }
+      }
+
+      // Legacy fallback for pre-v1.4.0 `reminders:list`
       const rawList = await env.KV.get('reminders:list');
       if (rawList) {
         const list = JSON.parse(rawList);
@@ -2964,14 +3668,14 @@ export default {
                 body: rem.formattedBody || rem.body || rem.title,
                 url: rem.url || ''
               }, env);
-            } catch (err) {
-              // Retry once next minute if transient failure
+            } catch (_) {
               if ((rem.retries || 0) < 2) {
                 remaining.push(Object.assign({}, rem, { retries: (rem.retries || 0) + 1, dueAt: now + 60 * 1000 }));
               }
             }
           }
-          await env.KV.put('reminders:list', JSON.stringify(remaining));
+          if (remaining.length) await env.KV.put('reminders:list', JSON.stringify(remaining));
+          else await env.KV.delete('reminders:list');
         }
       }
     } catch (err) {
@@ -2980,17 +3684,14 @@ export default {
 
     // 2. Process Daily AI Knowledge Digest (#6) — ONLY when `config.enabled === true`!
     try {
-      const rawDigest = await env.KV.get('digest:config');
-      if (rawDigest) {
-        const cfg = JSON.parse(rawDigest);
-        if (cfg.enabled === true) {
-          const { date, hm } = localDateTimeParts(cfg.timezone || 'Asia/Shanghai');
-          const targetHm = String(cfg.pushTime || '08:30');
-          if (cfg.lastSentDate !== date && hm >= targetHm) {
-            cfg.lastSentDate = date;
-            await env.KV.put('digest:config', JSON.stringify(cfg));
-            await generateAndSendDigest(cfg, env, { force: false });
-          }
+      const cfg = await readDigestConfig(env.KV, env);
+      if (cfg && cfg.enabled === true) {
+        const { date, hm } = localDateTimeParts(cfg.timezone || 'Asia/Shanghai');
+        const targetHm = String(cfg.pushTime || '08:30');
+        if (cfg.lastSentDate !== date && hm >= targetHm) {
+          cfg.lastSentDate = date;
+          await writeDigestConfig(env.KV, cfg, env);
+          await generateAndSendDigest(cfg, env, { force: false });
         }
       }
     } catch (err) {

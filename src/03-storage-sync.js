@@ -77,7 +77,8 @@
     const shortcuts = saved?.shortcuts && typeof saved.shortcuts === 'object' ? saved.shortcuts : {};
     config.shortcuts = {
       panel: normalizeShortcut(shortcuts.panel, DEFAULT_CONFIG.shortcuts.panel),
-      save: normalizeShortcut(shortcuts.save, DEFAULT_CONFIG.shortcuts.save)
+      save: normalizeShortcut(shortcuts.save, DEFAULT_CONFIG.shortcuts.save),
+      region: normalizeShortcut(shortcuts.region, DEFAULT_CONFIG.shortcuts.region)
     };
     config.saveTargets = Array.isArray(saved?.saveTargets)
       ? saved.saveTargets.filter((item) => item && item.databaseId).map((item) => ({
@@ -118,13 +119,21 @@
     if (activeAddr && activeAddr.includes('@') && !seenAddrs.has(activeAddr)) {
       normMailAddrs.unshift({ address: activeAddr, createdAt: Date.now() });
     }
+    const translateModelCustomized = Boolean(savedCf.translateModelCustomized);
+    const resolvedTranslateAiModel = (!translateModelCustomized && (!savedCf.translateAiModel || savedCf.translateAiModel === '@cf/meta/llama-4-scout-17b-16e-instruct'))
+      ? CF_DEFAULTS.translateAiModel
+      : (savedCf.translateAiModel || CF_DEFAULTS.translateAiModel);
     config.cf = Object.assign({}, CF_DEFAULTS, savedCf, {
+      translateAiModel: resolvedTranslateAiModel,
+      translateModelCustomized,
       digestEnabled: Boolean(savedCf.digestEnabled), // Explicit opt-in only
       r2Enabled: Boolean(savedCf.r2Enabled),
+      r2CompressWebp: savedCf.r2CompressWebp !== false,
       autoCloudSync: savedCf.autoCloudSync !== false,
       r2Layout: ['grid-2', 'grid-3', 'list'].includes(savedCf.r2Layout) ? savedCf.r2Layout : 'grid-2',
       r2SortBy: ['time-desc', 'time-asc', 'name-asc', 'name-desc', 'size-desc', 'size-asc'].includes(savedCf.r2SortBy) ? savedCf.r2SortBy : 'time-desc',
       mailAutoPoll: savedCf.mailAutoPoll !== false,
+      mailAutoFillFlow: savedCf.mailAutoFillFlow !== false,
       mailActiveAddress: activeAddr || (normMailAddrs[0]?.address || ''),
       mailAddresses: normMailAddrs.slice(0, 100),
       notifyChannels: Object.assign({}, CF_NOTIFY_DEFAULTS, savedNotify)

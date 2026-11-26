@@ -27,6 +27,7 @@ on:
       - "src/**"
       - "cloudflare-worker/**"
       - "tools/**"
+      - "updates/**"
       - "notion-quick-capture.user.js"
       - ".github/workflows/deploy-cloudflare.yml"
 

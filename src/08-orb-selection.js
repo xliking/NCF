@@ -487,6 +487,7 @@
 
   function openPanel(tab = state.tab, options = {}) {
     if (!state.mounted) return false;
+    ensurePanelStyles();
     closeSelectionUi();
     closeMini();
     hideOrbTooltip();
@@ -621,10 +622,12 @@
       const markdown = state.config.richSelection !== false ? selectionToMarkdown(range) : '';
       let clonedRange = null;
       try { clonedRange = range.cloneRange(); } catch (_) {}
+      const quoteContext = typeof extractRangeQuoteContext === 'function' ? extractRangeQuoteContext(range) : null;
       return {
         text,
         markdown: markdown && markdown.length <= APP.maxSelection * 1.5 ? markdown : text,
         range: clonedRange,
+        quoteContext,
         rect: {
           left: last.left,
           right: last.right,
@@ -785,6 +788,9 @@
   function resetSelectionTranslation() {
     const st = state.selectionTranslate;
     st.seq += 1;
+    const abort = st.abortCurrent;
+    st.abortCurrent = null;
+    try { abort?.(); } catch (_) {}
     st.active = false;
     st.busy = false;
     st.pinned = false;
@@ -843,6 +849,7 @@
 
   function openMini() {
     if (!state.selection) return;
+    ensurePanelStyles();
     hideSelectionPill();
     state.mini.open = true;
     state.mini.error = '';
@@ -906,6 +913,7 @@
   // ---------------------------------------------------------------------------
 
   function openTypeSheet(context) {
+    ensurePanelStyles();
     state.typeContext = context || 'composer';
     renderTypeSheet();
     setInert(ui.typeSheet, false);
@@ -995,6 +1003,7 @@
   }
 
   function showDialog(config) {
+    ensurePanelStyles();
     state.dialog = config;
     renderDialog();
     setInert(ui.dialogOverlay, false);

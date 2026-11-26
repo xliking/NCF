@@ -132,9 +132,12 @@
     // so `aiConfigOf` dynamically routes through `/api/ai/v1` with SSE streaming!
     if ((!accountId || !apiToken) && cfWorkerReady()) {
       const cfModelPatch = state.ai.configKind === 'translate'
-        ? { translateAiModel: model }
+        ? { translateAiModel: model, translateModelCustomized: true }
         : { aiModel: model };
       saveConfig({ cf: Object.assign({}, state.config.cf, cfModelPatch) });
+      if (state.ai.configKind === 'translate' && typeof selectionTranslationCache !== 'undefined') {
+        selectionTranslationCache.clear();
+      }
       state.ai.draft.baseUrl = '';
       state.ai.draft.apiKey = '';
       state.ai.draft.model = '';
@@ -151,8 +154,11 @@
     }
 
     const baseUrl = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/v1`;
+    const manualCfPatch = state.ai.configKind === 'translate'
+      ? { accountId, apiToken, translateAiModel: model, translateModelCustomized: true }
+      : { accountId, apiToken, aiModel: model };
     saveConfig({
-      cf: Object.assign({}, state.config.cf, { accountId, apiToken, aiModel: model })
+      cf: Object.assign({}, state.config.cf, manualCfPatch)
     });
 
     state.ai.draft.baseUrl = baseUrl;
@@ -166,9 +172,68 @@
     toast(L('已填入 Cloudflare 免费 AI 配置，点击右下角「保存」生效', 'Cloudflare AI preset applied. Click Save to finish.'), { type: 'success' });
   }
 
-  // [#3] Upload Image to CF R2 & R2 Image Host Gallery Manager
-  async function uploadFileToCFR2(file) {
-    if (!file) throw new Error(L('没有可上传的图片文件', 'No image file selected'));
+  // [#3] Upload Image to CF R2 & R2 Image Host Gallery Manager (with Smart WebP Compression)
+  async function maybeCompressImageToWebp(file) {
+    if (!file || state.config.cf?.r2CompressWebp === false) return file;
+    const mime = String(file.type || '').toLowerCase();
+    // Skip GIF (animated), SVG (vector), WebP (already compressed), non-images, or tiny files < 24KB
+    if (!/^image\/(png|jpe?g|bmp)$/i.test(mime) || (file.size && file.size < 24 * 1024)) {
+      return file;
+    }
+    if (typeof document === 'undefined' || typeof HTMLCanvasElement === 'undefined') return file;
+    try {
+      const compressTask = (async () => {
+        let bitmap = null;
+        let imgEl = null;
+        let objUrl = '';
+        try {
+          if (typeof createImageBitmap === 'function') {
+            bitmap = await createImageBitmap(file);
+          } else {
+            objUrl = URL.createObjectURL(file);
+            imgEl = await new Promise((resolve, reject) => {
+              const img = new Image();
+              img.onload = () => resolve(img);
+              img.onerror = reject;
+              img.src = objUrl;
+            });
+          }
+          const srcW = bitmap ? bitmap.width : imgEl.naturalWidth;
+          const srcH = bitmap ? bitmap.height : imgEl.naturalHeight;
+          if (!srcW || !srcH) return file;
+          const maxEdge = 4096;
+          const scale = Math.min(1, maxEdge / Math.max(srcW, srcH));
+          const outW = Math.max(1, Math.round(srcW * scale));
+          const outH = Math.max(1, Math.round(srcH * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = outW;
+          canvas.height = outH;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return file;
+          ctx.drawImage(bitmap || imgEl, 0, 0, outW, outH);
+          const webpBlob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/webp', 0.86));
+          if (!webpBlob || webpBlob.type !== 'image/webp' || webpBlob.size >= file.size * 0.95) {
+            return file;
+          }
+          const baseName = String(file.name || `image-${Date.now()}`).replace(/\.(png|jpe?g|bmp)$/i, '');
+          return new File([webpBlob], `${baseName}.webp`, { type: 'image/webp', lastModified: Date.now() });
+        } finally {
+          try { bitmap?.close?.(); } catch (_) {}
+          if (objUrl) {
+            try { URL.revokeObjectURL(objUrl); } catch (_) {}
+          }
+        }
+      })();
+      const timeoutTask = new Promise((resolve) => setTimeout(() => resolve(file), 3500));
+      return await Promise.race([compressTask, timeoutTask]);
+    } catch (_) {
+      return file;
+    }
+  }
+
+  async function uploadFileToCFR2(rawFile) {
+    if (!rawFile) throw new Error(L('没有可上传的图片文件', 'No image file selected'));
+    const file = await maybeCompressImageToWebp(rawFile);
     const safeName = String(file.name || `image-${Date.now()}.png`).replace(/[\r\n"]/g, '_');
     const contentType = file.type || 'image/png';
     const bytes = typeof file.arrayBuffer === 'function' ? await file.arrayBuffer() : file;
@@ -839,6 +904,523 @@
         syncTempMailAddresses({ silent: true });
       }
     }, 15000);
+  }
+
+  // ===========================================================================
+  // [#4 Pro] True Full-Auto Temp Mail + Split/Single OTP Auto-Fill + Magic Link
+  // ===========================================================================
+
+  let otpFlowPollTimer = 0;
+  let otpFlowTickTimer = 0;
+  let otpFlowAutoHideTimer = 0;
+  let otpFlowPollInflight = false;
+  let otpStep2Observer = null;
+  let otpStep2ObserverStopTimer = 0;
+  let activeEmailInputEl = null;
+  let lastFilledEmailInput = null;
+  let dismissedEmailInputEl = null;
+  let mailPillBlurTimer = 0;
+  let mailPillPosRaf = 0;
+
+  function isElementVisibleInViewport(el) {
+    if (!el || !(el instanceof Element) || !el.isConnected) return false;
+    const style = window.getComputedStyle?.(el);
+    if (style && (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0)) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width >= 16 && rect.height >= 14;
+  }
+
+  function isLikelyWebEmailInput(el) {
+    if (!(el instanceof HTMLInputElement)) return false;
+    if (el.disabled || el.readOnly) return false;
+    if (el.closest?.(`#${HOST_ID}`)) return false;
+    const rawType = String(el.getAttribute('type') || el.type || 'text').toLowerCase();
+    if (!['email', 'text', ''].includes(rawType)) return false;
+    if (el.maxLength === 1) return false;
+    const attrs = [
+      el.name,
+      el.id,
+      el.placeholder,
+      el.getAttribute('aria-label'),
+      el.getAttribute('autocomplete'),
+      el.className
+    ].filter(Boolean).join(' ');
+    if (/(?:otp|one-time-code|verif|captcha|password|passwd|search|query|phone|mobile|tel\b)/i.test(attrs) && rawType !== 'email') {
+      return false;
+    }
+    if (rawType === 'email') return true;
+    const ac = String(el.getAttribute('autocomplete') || '').toLowerCase();
+    if (ac.includes('email')) return true;
+    return /(?:e-?mail|邮箱|邮件地址|电子邮箱)/i.test(attrs);
+  }
+
+  function findFirstVisibleEmailInput() {
+    if (activeEmailInputEl && isElementVisibleInViewport(activeEmailInputEl) && isLikelyWebEmailInput(activeEmailInputEl)) {
+      return activeEmailInputEl;
+    }
+    const inputs = Array.from(document.querySelectorAll('input:not([type="hidden"]):not([disabled]):not([readonly])'));
+    for (const el of inputs) {
+      if (isLikelyWebEmailInput(el) && isElementVisibleInViewport(el)) return el;
+    }
+    return null;
+  }
+
+  function setNativeInputValue(inputEl, value) {
+    if (!inputEl) return false;
+    try {
+      inputEl.focus({ preventScroll: true });
+    } catch (_) {}
+    const strVal = String(value ?? '');
+    const proto = inputEl instanceof HTMLTextAreaElement ? window.HTMLTextAreaElement?.prototype : window.HTMLInputElement?.prototype;
+    const nativeSetter = proto ? Object.getOwnPropertyDescriptor(proto, 'value')?.set : null;
+    if (nativeSetter) nativeSetter.call(inputEl, strVal);
+    else inputEl.value = strVal;
+    try {
+      inputEl.dispatchEvent(new InputEvent('input', { bubbles: true, data: strVal, inputType: 'insertText' }));
+    } catch (_) {
+      inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  }
+
+  function positionMailAutofillPill() {
+    mailPillPosRaf = 0;
+    if (!ui.mailAutofillPill || ui.mailAutofillPill.hidden) return;
+    if (!activeEmailInputEl || !isElementVisibleInViewport(activeEmailInputEl)) {
+      hideMailAutofillPill();
+      return;
+    }
+    const rect = activeEmailInputEl.getBoundingClientRect();
+    if (rect.bottom < 0 || rect.top > window.innerHeight) {
+      hideMailAutofillPill();
+      return;
+    }
+    const pillW = ui.mailAutofillPill.offsetWidth || 190;
+    const pillH = ui.mailAutofillPill.offsetHeight || 31;
+    let top = rect.top - pillH - 6;
+    if (top < 8) top = rect.bottom + 6;
+    const left = clamp(rect.right - pillW, 8, Math.max(8, window.innerWidth - pillW - 8));
+    ui.mailAutofillPill.style.left = `${Math.round(left)}px`;
+    ui.mailAutofillPill.style.top = `${Math.round(clamp(top, 8, Math.max(8, window.innerHeight - pillH - 8)))}px`;
+  }
+
+  function scheduleMailPillPosition() {
+    if (!ui.mailAutofillPill || ui.mailAutofillPill.hidden || mailPillPosRaf) return;
+    mailPillPosRaf = requestAnimationFrame(positionMailAutofillPill);
+  }
+
+  function showMailAutofillPill(inputEl) {
+    if (!ui.mailAutofillPill || !inputEl) return;
+    if (state.config.cf?.mailAutoFillFlow === false || !cfWorkerReady() || isHostBlocked(location.hostname)) return;
+    if (dismissedEmailInputEl === inputEl) return;
+    clearTimeout(mailPillBlurTimer);
+    activeEmailInputEl = inputEl;
+    const activeAddr = String(state.config.cf?.mailActiveAddress || getSavedMailAddresses()[0]?.address || '').trim();
+    const shortAddr = activeAddr ? (activeAddr.length > 18 ? `${activeAddr.slice(0, 15)}…` : activeAddr) : '';
+    ui.mailAutofillPill.innerHTML = `
+      <button type="button" class="mail-autofill-btn primary" data-action="auto-otp-fill-new" title="${L('生成全新随机临时邮箱填入此框，并自动监听邮件填验证码', 'Generate fresh temp email, fill & auto-fill OTP')}">
+        ${icon('bolt', 11)} <span>${L('一键接码填入', 'Auto Temp Mail & OTP')}</span>
+      </button>
+      ${activeAddr ? `
+        <button type="button" class="mail-autofill-btn" data-action="auto-otp-fill-current" title="${escapeAttr(L(`使用当前邮箱 ${activeAddr} 并自动监听验证码`, `Use ${activeAddr} & auto-fill OTP`))}">
+          <span data-i18n-skip>${escapeHTML(shortAddr)}</span>
+        </button>
+      ` : ''}
+      <button type="button" class="mail-autofill-close" data-action="dismiss-mail-autofill-pill" title="${L('隐藏提示', 'Dismiss')}" aria-label="${L('关闭', 'Dismiss')}">${icon('close', 10)}</button>
+    `;
+    ui.mailAutofillPill.hidden = false;
+    positionMailAutofillPill();
+  }
+
+  function hideMailAutofillPill() {
+    clearTimeout(mailPillBlurTimer);
+    if (ui.mailAutofillPill) {
+      ui.mailAutofillPill.hidden = true;
+      ui.mailAutofillPill.innerHTML = '';
+    }
+  }
+
+  function fillOtpCodeIntoPage(rawCode, excludeEl = null) {
+    const code = String(rawCode || '').trim();
+    if (!code) return { filled: false, mode: 'none' };
+
+    const allInputs = Array.from(document.querySelectorAll('input:not([disabled]):not([readonly])'))
+      .filter((el) => el !== excludeEl && !el.closest?.(`#${HOST_ID}`));
+
+    // 1. Shadcn / Radix / Clerk overlaid single `data-input-otp` or `autocomplete="one-time-code"` with maxLength >= 4
+    const overlayOtp = allInputs.find((el) => {
+      if (el.maxLength === 1) return false;
+      const ac = String(el.getAttribute('autocomplete') || '').toLowerCase();
+      return (el.hasAttribute('data-input-otp') || ac === 'one-time-code') && (el.getClientRects().length > 0 || el.offsetParent !== null);
+    });
+    if (overlayOtp) {
+      setNativeInputValue(overlayOtp, code);
+      return { filled: true, mode: 'single', count: 1 };
+    }
+
+    // 2. Split multi-box OTP inputs (e.g. 4-8 boxes with maxlength="1" or narrow digit slots)
+    const visibleInputs = allInputs.filter((el) => {
+      const t = String(el.getAttribute('type') || el.type || 'text').toLowerCase();
+      if (!['text', 'tel', 'number', 'password', ''].includes(t)) return false;
+      return isElementVisibleInViewport(el);
+    });
+
+    const singleCharCandidates = visibleInputs.filter((el) => {
+      if (el.maxLength === 1) return true;
+      const r = el.getBoundingClientRect();
+      return r.width >= 18 && r.width <= 68 && !isLikelyWebEmailInput(el);
+    });
+
+    if (singleCharCandidates.length >= Math.min(4, code.length)) {
+      // Group by nearest shared ancestor with >= code.length boxes (or >= 4 boxes)
+      const groups = new Map();
+      for (const box of singleCharCandidates) {
+        const container = box.closest('form, [role="group"], [class*="otp" i], [class*="code" i], [class*="pin" i], fieldset') || box.parentElement?.parentElement || document.body;
+        if (!groups.has(container)) groups.set(container, []);
+        groups.get(container).push(box);
+      }
+      let bestBoxes = null;
+      for (const list of groups.values()) {
+        if (list.length === code.length) {
+          bestBoxes = list;
+          break;
+        }
+        if (list.length >= 4 && list.length <= 8 && !bestBoxes) {
+          bestBoxes = list;
+        }
+      }
+      if (bestBoxes && bestBoxes.length >= Math.min(4, code.length)) {
+        const chars = Array.from(code);
+        const fillLen = Math.min(bestBoxes.length, chars.length);
+        for (let i = 0; i < fillLen; i += 1) {
+          const box = bestBoxes[i];
+          const ch = chars[i];
+          try { box.dispatchEvent(new KeyboardEvent('keydown', { key: ch, bubbles: true })); } catch (_) {}
+          setNativeInputValue(box, ch);
+          try { box.dispatchEvent(new KeyboardEvent('keyup', { key: ch, bubbles: true })); } catch (_) {}
+        }
+        return { filled: true, mode: 'split', count: fillLen };
+      }
+    }
+
+    // 3. Standard single OTP input field
+    let bestInput = null;
+    let bestScore = 0;
+    for (const el of visibleInputs) {
+      if (isLikelyWebEmailInput(el)) continue;
+      const t = String(el.getAttribute('type') || el.type || 'text').toLowerCase();
+      const attrs = [
+        el.name,
+        el.id,
+        el.placeholder,
+        el.getAttribute('aria-label'),
+        el.getAttribute('autocomplete'),
+        el.className
+      ].filter(Boolean).join(' ');
+      if (t === 'password' && !/(?:otp|verif|code|验证码|动态码|pin)/i.test(attrs)) continue;
+      let score = 0;
+      if (String(el.getAttribute('autocomplete') || '').toLowerCase().includes('one-time-code')) score += 100;
+      if (/(?:otp|verif|auth.?code|security.?code|passcode|验证码|校验码|动态码|确认码|安全码|\bpin\b|\bcode\b)/i.test(attrs)) score += 80;
+      if (String(el.inputMode || el.getAttribute('inputmode') || '').toLowerCase() === 'numeric') score += 35;
+      if (el.maxLength === code.length) score += 40;
+      else if (el.maxLength >= 4 && el.maxLength <= 8) score += 20;
+      if (score > bestScore) {
+        bestScore = score;
+        bestInput = el;
+      }
+    }
+
+    if (bestInput && bestScore >= 40) {
+      setNativeInputValue(bestInput, code);
+      return { filled: true, mode: 'single', count: 1 };
+    }
+
+    return { filled: false, mode: 'none', count: 0 };
+  }
+
+  function renderOtpFlowBar() {
+    if (!ui.otpFlowBar) return;
+    const flow = state.otpFlow;
+    if (!flow?.active) {
+      ui.otpFlowBar.hidden = true;
+      ui.otpFlowBar.innerHTML = '';
+      return;
+    }
+    const remainSec = Math.max(0, Math.ceil((flow.expiresAt - Date.now()) / 1000));
+    const isDone = Boolean(flow.filledCode || flow.activatedLink);
+    const titleText = flow.statusText || (flow.busy
+      ? L('正在生成临时邮箱…', 'Generating temp email…')
+      : L(`正在高频监听验证码… ${remainSec}s`, `Listening for OTP… ${remainSec}s`));
+
+    ui.otpFlowBar.innerHTML = `
+      <span class="otp-flow-dot${isDone || flow.code ? ' done' : ''}"></span>
+      <div class="otp-flow-main">
+        <div class="otp-flow-title">
+          <span>${escapeHTML(titleText)}</span>
+          ${flow.code ? `<span class="otp-flow-code-badge" data-i18n-skip>${escapeHTML(flow.code)}</span>` : ''}
+        </div>
+        ${flow.address ? `<div class="otp-flow-sub" data-i18n-skip>${escapeHTML(flow.address)}${flow.subject ? ` · ${escapeHTML(truncate(flow.subject, 26))}` : ''}</div>` : ''}
+      </div>
+      <div class="otp-flow-actions">
+        ${flow.code ? `<button type="button" class="otp-flow-btn primary" data-action="otp-flow-refill">${icon('bolt', 11)} ${flow.filledCode ? L('重填', 'Re-fill') : L('填入并复制', 'Fill & Copy')}</button>` : ''}
+        ${flow.verifyUrl ? `<button type="button" class="otp-flow-btn${!flow.code ? ' primary' : ''}" data-action="otp-flow-activate-link" ${flow.activatingLink ? 'disabled' : ''}>${flow.activatingLink ? '<span class="spinner" style="width:10px;height:10px"></span>' : icon('check', 11)} ${flow.activatedLink ? L('已静默激活', 'Activated') : L('静默激活', 'Silent Verify')}</button>` : ''}
+        ${flow.verifyUrl ? `<button type="button" class="otp-flow-btn" data-action="otp-flow-open-link">${icon('external', 11)} ${L('打开', 'Open')}</button>` : ''}
+        <button type="button" class="mail-autofill-close" data-action="otp-flow-stop" title="${L('关闭接码条', 'Close')}" aria-label="${L('关闭', 'Close')}">${icon('close', 11)}</button>
+      </div>
+    `;
+    ui.otpFlowBar.hidden = false;
+  }
+
+  function disconnectOtpStep2Observer() {
+    clearTimeout(otpStep2ObserverStopTimer);
+    if (otpStep2Observer) {
+      try { otpStep2Observer.disconnect(); } catch (_) {}
+      otpStep2Observer = null;
+    }
+  }
+
+  function ensureOtpStep2Observer() {
+    disconnectOtpStep2Observer();
+    if (typeof MutationObserver === 'undefined' || !document.body) return;
+    otpStep2Observer = new MutationObserver(() => {
+      const flow = state.otpFlow;
+      if (!flow?.active || !flow.code || flow.filledCode) {
+        disconnectOtpStep2Observer();
+        return;
+      }
+      const res = fillOtpCodeIntoPage(flow.code, lastFilledEmailInput);
+      if (res.filled) {
+        flow.filledCode = true;
+        flow.statusText = L('✓ 检测到验证码框出现，已自动填入！', '✓ OTP input detected & auto-filled!');
+        disconnectOtpStep2Observer();
+        renderOtpFlowBar();
+        toast(L(`⚡ 已自动将验证码 ${flow.code} 填入页面！`, `⚡ Auto-filled OTP ${flow.code}!`), { type: 'success' });
+      }
+    });
+    otpStep2Observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'type'] });
+    otpStep2ObserverStopTimer = setTimeout(disconnectOtpStep2Observer, 90000);
+  }
+
+  function stopAutoOtpFillFlow() {
+    clearInterval(otpFlowPollTimer);
+    clearInterval(otpFlowTickTimer);
+    clearTimeout(otpFlowAutoHideTimer);
+    otpFlowPollTimer = 0;
+    otpFlowTickTimer = 0;
+    otpFlowPollInflight = false;
+    disconnectOtpStep2Observer();
+    if (state.otpFlow) {
+      state.otpFlow.active = false;
+      state.otpFlow.busy = false;
+      state.otpFlow.activatingLink = false;
+    }
+    renderOtpFlowBar();
+  }
+
+  async function activateMagicVerifyUrl(rawVerifyUrl, options = {}) {
+    const cleanUrl = safeUrl(rawVerifyUrl || state.otpFlow?.verifyUrl || '');
+    if (!cleanUrl) return false;
+    const flow = state.otpFlow;
+    if (flow) {
+      flow.activatingLink = true;
+      renderOtpFlowBar();
+    }
+    try {
+      const status = await new Promise((resolve, reject) => {
+        if (typeof GM_xmlhttpRequest === 'function') {
+          GM_xmlhttpRequest({
+            method: 'GET',
+            url: cleanUrl,
+            timeout: 15000,
+            onload: (resp) => resolve(Number(resp.status) || 200),
+            onerror: () => reject(new Error('Network error')),
+            ontimeout: () => reject(new Error('Timeout'))
+          });
+          return;
+        }
+        fetch(cleanUrl, { method: 'GET', mode: 'no-cors' })
+          .then((r) => resolve(r.status || 200))
+          .catch(reject);
+      });
+      if (flow?.active) {
+        flow.activatedLink = status >= 200 && status < 400;
+        if (!flow.code) {
+          flow.statusText = flow.activatedLink
+            ? L('✓ 验证邮件链接已在后台静默激活！', '✓ Verification link silently activated!')
+            : L(`已请求验证链接 (HTTP ${status})，如未跳转可点右侧打开`, `Requested verify link (HTTP ${status})`);
+        }
+      }
+      if (!options.silent) {
+        toast(L('已在后台请求激活验证链接！若目标站点需浏览器会话可点「打开」', 'Verification link requested in background!'), { type: 'success' });
+      }
+      return true;
+    } catch (_) {
+      if (!options.silent) {
+        openExternal(cleanUrl);
+      }
+      return false;
+    } finally {
+      if (flow) {
+        flow.activatingLink = false;
+        renderOtpFlowBar();
+      }
+    }
+  }
+
+  async function startAutoOtpFillFlow(options = {}) {
+    if (!cfWorkerReady()) {
+      toast(L('请先配置 Cloudflare Worker 地址与密钥以启用临时邮箱接码', 'Configure CF Worker first to use auto Temp Mail & OTP'), {
+        type: 'error',
+        actionLabel: L('去配置', 'Setup'),
+        onAction: () => {
+          if (!state.panelOpen) openPanel('tools', { allowDisconnected: true });
+          openCFSettingsPage('cf-core');
+        }
+      });
+      return false;
+    }
+
+    stopAutoOtpFillFlow();
+    hideMailAutofillPill();
+
+    const targetInput = options.targetInput || findFirstVisibleEmailInput();
+    const flow = state.otpFlow;
+    flow.active = true;
+    flow.busy = true;
+    flow.code = '';
+    flow.verifyUrl = '';
+    flow.subject = '';
+    flow.filledCode = false;
+    flow.activatedLink = false;
+    flow.activatingLink = false;
+    flow.startedAt = Date.now();
+    flow.expiresAt = Date.now() + 120000;
+    flow.statusText = L('正在准备临时邮箱并填入表单…', 'Preparing temp email & filling form…');
+    renderOtpFlowBar();
+
+    try {
+      let address = '';
+      let sinceTs = Date.now() - 2000;
+      const existingActive = String(state.config.cf?.mailActiveAddress || getSavedMailAddresses()[0]?.address || '').trim().toLowerCase();
+
+      if (options.reuseCurrent && existingActive) {
+        address = existingActive;
+      } else {
+        const domain = String(state.config.cf?.mailDomain || '').trim().replace(/^@+/, '');
+        const res = await cfWorkerRequest('POST', '/api/mail/address', { domain });
+        address = String(res.address || '').trim().toLowerCase();
+        sinceTs = (Number(res.createdAt) || Date.now()) - 5000;
+        const prevList = getSavedMailAddresses().filter((item) => item.address !== address);
+        const nextAddresses = [{ address, createdAt: Date.now() }, ...prevList].slice(0, 100);
+        state.cfRuntime.mailCounts[address] = state.cfRuntime.mailCounts[address] || { count: 0, latestSubject: '', latestCode: '', latestAt: 0 };
+        saveConfig({
+          cf: Object.assign({}, state.config.cf, {
+            mailDomain: domain || address.split('@')[1] || '',
+            mailActiveAddress: address,
+            mailAddresses: nextAddresses
+          })
+        });
+      }
+
+      if (!address) throw new Error(L('未能生成有效的临时邮箱地址', 'Failed to obtain temp email address'));
+
+      flow.address = address;
+      flow.busy = false;
+      await copyText(address);
+      markTempMailActiveWindow();
+      startTempMailAutoPoll();
+
+      if (targetInput && isElementVisibleInViewport(targetInput)) {
+        lastFilledEmailInput = targetInput;
+        setNativeInputValue(targetInput, address);
+        flow.statusText = L('⏳ 已填入邮箱，正在高频监听验证码…', '⏳ Email filled — listening for OTP every 3s…');
+      } else {
+        lastFilledEmailInput = null;
+        flow.statusText = L('⏳ 邮箱已复制，粘贴提交后将自动填验证码…', '⏳ Email copied — listening for OTP every 3s…');
+      }
+      if (state.view === 'settings' && state.settingsPage === 'cf-mail') refreshSettingsView();
+      if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+      renderOtpFlowBar();
+
+      const pollOnce = async () => {
+        if (!flow.active || otpFlowPollInflight) return;
+        if (Date.now() >= flow.expiresAt) {
+          stopAutoOtpFillFlow();
+          toast(L('接码等待已满 2 分钟，若邮件稍后到达仍会弹窗提示', 'Auto-OTP window ended; background poll stays active'));
+          return;
+        }
+        otpFlowPollInflight = true;
+        try {
+          const latestRes = await cfWorkerRequest(
+            'GET',
+            `/api/mail/latest?address=${encodeURIComponent(address)}&since=${sinceTs}`,
+            undefined,
+            { timeout: 8000 }
+          );
+          if (!flow.active || !latestRes?.hasMail) return;
+          const msg = latestRes.message || {};
+          const code = String(latestRes.code || msg.code || '').trim();
+          const verifyUrl = String(latestRes.verifyUrl || msg.verifyUrl || '').trim();
+          if (!code && !verifyUrl) return;
+
+          if (msg.id) state.cfRuntime.mailSeenIds[msg.id] = true;
+          flow.code = code;
+          flow.verifyUrl = verifyUrl;
+          flow.subject = String(msg.subject || '');
+
+          // Stop high-frequency polling as soon as verification mail arrives!
+          clearInterval(otpFlowPollTimer);
+          clearInterval(otpFlowTickTimer);
+          otpFlowPollTimer = 0;
+          otpFlowTickTimer = 0;
+
+          if (code) {
+            await copyText(code);
+            const fillRes = fillOtpCodeIntoPage(code, lastFilledEmailInput);
+            if (fillRes.filled) {
+              flow.filledCode = true;
+              flow.statusText = fillRes.mode === 'split'
+                ? L(`✓ 已自动填入 ${fillRes.count} 位分格验证码并复制！`, `✓ Auto-filled ${fillRes.count}-digit split OTP!`)
+                : L('✓ 验证码已自动填入网页并复制！', '✓ Auto-filled OTP & copied!');
+              toast(L(`⚡ 验证码 ${code} 已全自动填入表单！`, `⚡ OTP ${code} auto-filled!`), { type: 'success' });
+              otpFlowAutoHideTimer = setTimeout(() => {
+                if (state.otpFlow?.active && state.otpFlow.filledCode) stopAutoOtpFillFlow();
+              }, 16000);
+            } else {
+              flow.statusText = L('📩 已复制验证码！进入下一步出现输入框将自动填入', '📩 OTP copied! Will auto-fill as soon as OTP input appears');
+              ensureOtpStep2Observer();
+              toast(L(`收到验证码 ${code}（已复制），出现验证码框将自动填入`, `OTP ${code} copied — waiting for OTP input`), { type: 'success' });
+            }
+          } else if (verifyUrl) {
+            flow.statusText = L('📩 收到激活链接，正在后台静默激活…', '📩 Magic link received — activating silently…');
+            renderOtpFlowBar();
+            await activateMagicVerifyUrl(verifyUrl, { silent: true });
+          }
+          renderOtpFlowBar();
+        } catch (_) {
+          // Ignore transient poll errors during the 2-min window
+        } finally {
+          otpFlowPollInflight = false;
+        }
+      };
+
+      setTimeout(pollOnce, 1200);
+      otpFlowPollTimer = setInterval(pollOnce, 3000);
+      otpFlowTickTimer = setInterval(() => {
+        if (!flow.active) return;
+        if (Date.now() >= flow.expiresAt && !flow.code && !flow.verifyUrl) {
+          stopAutoOtpFillFlow();
+          return;
+        }
+        if (!flow.code && !flow.verifyUrl) renderOtpFlowBar();
+      }, 1000);
+      return true;
+    } catch (err) {
+      stopAutoOtpFillFlow();
+      toast(err?.message || L('启动全自动接码失败', 'Failed to start auto OTP flow'), { type: 'error' });
+      return false;
+    }
   }
 
   // ===========================================================================
@@ -1539,12 +2121,24 @@
     if (!options.silent && state.view === 'settings') refreshSettingsView();
     try {
       const updatedAt = Number(state.config?.configUpdatedAt) || Date.now();
-      const res = await cfWorkerRequest('PUT', '/api/settings', {
-        updatedAt,
+      const plainBundle = {
         config: state.config,
         pageStore: state.pageStore || {},
         meta: state.meta || {}
-      }, { workerUrl, workerToken });
+      };
+      let reqBody;
+      if (typeof crypto !== 'undefined' && crypto.subtle) {
+        const envelope = await encryptObjectWithPassphrase(plainBundle, String(workerToken).trim());
+        reqBody = {
+          version: 2,
+          encrypted: true,
+          updatedAt,
+          envelope
+        };
+      } else {
+        reqBody = Object.assign({ version: 1, updatedAt }, plainBundle);
+      }
+      const res = await cfWorkerRequest('PUT', '/api/settings', reqBody, { workerUrl, workerToken });
       state.cfRuntime.lastAutoSyncAt = Number(res?.updatedAt) || updatedAt;
       patchPerfState({ lastAutoCloudPullAt: Date.now(), lastAutoCloudWorker: workerUrl });
       if (!options.silent) {
@@ -1587,7 +2181,7 @@
         : [...(loc?.highlights || []), ...(cld?.highlights || [])];
       for (const h of hlSource) {
         if (!h || !h.exact) continue;
-        const dedupKey = h.id || `${h.exact}::${h.prefix || ''}`;
+        const dedupKey = h.id || `${h.exact}::${h.prefix || ''}::${h.suffix || ''}`;
         if (seenHl.has(dedupKey)) continue;
         seenHl.add(dedupKey);
         mergedHighlights.push(h);
@@ -1646,7 +2240,13 @@
         return true;
       }
 
-      const cloudRecord = res.settings;
+      let cloudRecord = res.settings;
+      if (cloudRecord?.encrypted && cloudRecord?.envelope) {
+        const decrypted = await decryptObjectWithPassphrase(cloudRecord.envelope, workerToken);
+        cloudRecord = Object.assign({}, decrypted, {
+          updatedAt: Number(cloudRecord.updatedAt ?? decrypted?.updatedAt) || 0
+        });
+      }
       const cloudUpdatedAt = Number(cloudRecord.updatedAt) || 0;
       const localUpdatedAt = Number(state.config?.configUpdatedAt) || 0;
       const cloudCfg = normalizeConfigObject(cloudRecord.config || {});
@@ -1747,6 +2347,7 @@
           workspaceName: preferCloud(cloudCfg.workspaceName, localCfg.workspaceName) || '',
           parentPageId: preferCloud(cloudCfg.parentPageId, localCfg.parentPageId) || '',
           parentPageTitle: preferCloud(cloudCfg.parentPageTitle, localCfg.parentPageTitle) || '',
+          notionConfigPageId: preferCloud(cloudCfg.notionConfigPageId, localCfg.notionConfigPageId) || '',
           databaseId: preferCloud(cloudCfg.databaseId, localCfg.databaseId) || '',
           databaseTitle: preferCloud(cloudCfg.databaseTitle, localCfg.databaseTitle) || '速记收件箱',
           databaseUrl: preferCloud(cloudCfg.databaseUrl, localCfg.databaseUrl) || '',
@@ -1882,8 +2483,18 @@
     try {
       const api = (state.api && state.api.token === token) ? state.api : new NotionAPI(token);
       const updatedAt = Date.now();
+      let workerTokenEncrypted = null;
+      let fallbackPlainWorkerToken = '';
+      if (workerToken) {
+        if (typeof crypto !== 'undefined' && crypto.subtle) {
+          workerTokenEncrypted = await encryptObjectWithPassphrase({ workerToken }, token);
+        } else {
+          fallbackPlainWorkerToken = workerToken;
+        }
+      }
       const payload = {
-        schema: 'ncf.notion.config.v1',
+        schema: 'ncf.notion.config.v2',
+        legacySchema: 'ncf.notion.config.v1',
         updatedAt,
         databaseId: state.config?.databaseId || '',
         databaseTitle: state.config?.databaseTitle || '速记收件箱',
@@ -1893,7 +2504,8 @@
         saveTargets: state.config?.saveTargets || [],
         cf: {
           workerUrl,
-          workerToken,
+          ...(workerTokenEncrypted ? { workerTokenEncrypted } : {}),
+          ...(fallbackPlainWorkerToken ? { workerToken: fallbackPlainWorkerToken } : {}),
           r2PublicBase,
           r2Enabled: Boolean(state.config?.cf?.r2Enabled || workerUrl),
           mailDomain: String(state.config?.cf?.mailDomain || '').trim()
@@ -2001,7 +2613,7 @@
       for (const b of blocks) {
         if (b.type !== 'code') continue;
         const txt = richTextToPlain(b.code?.rich_text || '').trim();
-        if (!txt.includes('ncf.notion.config.v1')) continue;
+        if (!txt.includes('ncf.notion.config.v')) continue;
         try {
           parsedPayload = JSON.parse(txt);
           break;
@@ -2015,8 +2627,15 @@
       }
 
       const nCf = parsedPayload.cf || {};
+      let recoveredWorkerToken = String(nCf.workerToken || '').trim();
+      if (!recoveredWorkerToken && nCf.workerTokenEncrypted && typeof crypto !== 'undefined' && crypto.subtle) {
+        try {
+          const decObj = await decryptObjectWithPassphrase(nCf.workerTokenEncrypted, token);
+          recoveredWorkerToken = String(decObj?.workerToken || '').trim();
+        } catch (_) {}
+      }
       const nextWorkerUrl = normalizeWorkerBase(nCf.workerUrl || state.config?.cf?.workerUrl || '');
-      const nextWorkerToken = String(nCf.workerToken || state.config?.cf?.workerToken || '').trim();
+      const nextWorkerToken = String(recoveredWorkerToken || state.config?.cf?.workerToken || '').trim();
       const nextR2Base = String(nCf.r2PublicBase ?? state.config?.cf?.r2PublicBase ?? '').trim();
       const nextDbId = String(state.config?.databaseId || parsedPayload.databaseId || '').trim();
       const nextTargets = Array.isArray(parsedPayload.saveTargets) && parsedPayload.saveTargets.length
@@ -2035,7 +2654,7 @@
         saveTargets: nextTargets,
         cf: Object.assign({}, state.config?.cf || CF_DEFAULTS, {
           workerUrl: options.forcePull ? (normalizeWorkerBase(nCf.workerUrl) || nextWorkerUrl) : nextWorkerUrl,
-          workerToken: options.forcePull ? (String(nCf.workerToken || '').trim() || nextWorkerToken) : nextWorkerToken,
+          workerToken: options.forcePull ? (recoveredWorkerToken || nextWorkerToken) : nextWorkerToken,
           r2PublicBase: options.forcePull ? String(nCf.r2PublicBase || '').trim() : nextR2Base,
           r2Enabled: Boolean(nCf.r2Enabled ?? state.config?.cf?.r2Enabled ?? nextWorkerUrl),
           mailDomain: String(nCf.mailDomain || state.config?.cf?.mailDomain || '').trim()
@@ -2099,6 +2718,33 @@
       false,
       ['encrypt', 'decrypt']
     );
+  }
+
+  async function encryptObjectWithPassphrase(obj, passphrase) {
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const key = await deriveSyncAesKey(passphrase, salt);
+    const plainBytes = new TextEncoder().encode(JSON.stringify(obj));
+    const cipherBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plainBytes);
+    return {
+      __ncfEnc: 1,
+      alg: 'AES-GCM-256',
+      salt: bytesToBase64(salt),
+      iv: bytesToBase64(iv),
+      ciphertext: bytesToBase64(cipherBuf)
+    };
+  }
+
+  async function decryptObjectWithPassphrase(envelope, passphrase) {
+    if (!envelope || !envelope.ciphertext || !envelope.iv || !envelope.salt) {
+      throw new Error(L('加密载荷缺少必要字段', 'Invalid encrypted envelope'));
+    }
+    const salt = base64ToBytes(envelope.salt);
+    const iv = base64ToBytes(envelope.iv);
+    const cipherBytes = base64ToBytes(envelope.ciphertext);
+    const key = await deriveSyncAesKey(passphrase, salt);
+    const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, cipherBytes);
+    return JSON.parse(new TextDecoder().decode(plainBuf));
   }
 
   async function encryptConfigWithPassphrase(configObj, passphrase) {
@@ -2449,10 +3095,18 @@
               <input class="cf-mail-prefix-input blocklist-input" type="text" spellcheck="false" placeholder="自定义前缀（留空随机）" value="" />
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
-              <button class="btn-primary accent" data-action="cf-mail-generate" ${state.cfRuntime.mailBusy ? 'disabled' : ''}>${icon('plus', 12)} 生成随机邮箱</button>
+              <button class="btn-primary accent" data-action="cf-mail-auto-flow" ${state.cfRuntime.mailBusy ? 'disabled' : ''}>${icon('bolt', 12)} ⚡ 全自动接码填表</button>
+              <button class="btn-secondary" data-action="cf-mail-generate" ${state.cfRuntime.mailBusy ? 'disabled' : ''}>${icon('plus', 12)} 仅生成邮箱</button>
               ${activeAddr ? `<button class="btn-secondary" data-action="cf-mail-fill">${icon('bolt', 12)} 填入当前网页</button>` : ''}
               ${savedAddrs.length ? `<button class="btn-secondary" data-action="cf-mail-sync-addrs" ${state.cfRuntime.mailBusy ? 'disabled' : ''}>${icon('refresh', 12)} 刷新列表</button>` : ''}
               <button class="btn-secondary" data-action="open-cf-page" data-page="cf-mail-docs" data-from="cf-mail">${icon('page', 12)} 接口文档</button>
+            </div>
+            <div class="settings-row" style="padding:8px 0 0">
+              <div class="row-main">
+                <div class="row-title">${L('点击网页邮箱输入框时弹出「⚡ 一键接码填入」', 'Show 1-click Auto Temp Mail & OTP pill on email inputs')}</div>
+                <div class="row-sub">${L('点击后自动填邮箱、每 3 秒高频查信，自动填分格/单框验证码或静默激活链接', 'Fills email, polls every 3s, auto-fills split/single OTP boxes & activates verify links')}</div>
+              </div>
+              <button class="switch${cf.mailAutoFillFlow !== false ? ' on' : ''}" data-action="toggle-cf-mail-autofill" role="switch" aria-checked="${cf.mailAutoFillFlow !== false}"></button>
             </div>
             <div class="settings-row" style="padding:8px 0 0">
               <div class="row-main">
@@ -3538,9 +4192,11 @@
               <option value="size-asc" ${sortBy === 'size-asc' ? 'selected' : ''}>${L('按大小：从小到大', 'Smallest first')}</option>
             </select>
           </div>
-          <div style="font-size:10.5px;color:var(--ink-3);display:flex;justify-content:space-between;padding:0 2px">
+          <div style="font-size:10.5px;color:var(--ink-3);display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 2px;flex-wrap:wrap">
             <span>${L(`共 ${allItems.length} 张图片${state.cfRuntime.r2Search ? `（筛选出 ${items.length} 张）` : ''} · 总计 ${formatFileSize(totalBytes)}`, `${allItems.length} images · ${formatFileSize(totalBytes)}`)}</span>
-            <span>${L('点击缩略图可放大预览', 'Click image to zoom')}</span>
+            <button type="button" class="r2-mini-btn${cf.r2CompressWebp !== false ? ' primary' : ''}" data-action="r2-toggle-webp" title="${L('上传 PNG/JPG 大图前自动使用 Canvas 转为更小体积的 WebP（跳过动图 GIF / SVG，若体积未减小则保留原图）', 'Convert PNG/JPG to smaller WebP before R2 upload')}">
+              ⚡ WebP 智能压缩：${cf.r2CompressWebp !== false ? L('开', 'ON') : L('关', 'OFF')}
+            </button>
           </div>
         </div>
 
@@ -3688,7 +4344,8 @@
             </div>
           ` : ''}
           <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
-            <button type="button" class="tool-btn primary" data-action="cf-mail-generate">${icon('plus', 12)} 随机生成邮箱</button>
+            <button type="button" class="tool-btn primary" data-action="cf-mail-auto-flow">${icon('bolt', 12)} ⚡ 全自动接码填表</button>
+            <button type="button" class="tool-btn" data-action="cf-mail-generate">${icon('plus', 12)} 随机生成邮箱</button>
             ${addr ? `<button type="button" class="tool-btn" data-action="cf-mail-open-inbox" data-address="${escapeAttr(addr)}">${icon('mail', 12)} 当前收件箱</button>` : ''}
             <button type="button" class="tool-btn" data-action="open-cf-page" data-page="cf-mail">管理邮箱 (${getSavedMailAddresses().length})</button>
             <button type="button" class="tool-btn" data-action="open-cf-page" data-page="cf-mail-docs" data-from="tools">${icon('page', 12)} 接口文档</button>
@@ -3729,12 +4386,17 @@
         </div>
       </div>
 
-      <div class="settings-subhead">AI 网页精读与沉浸双语对照</div>
+      <div class="settings-subhead">网页任意区域框选多模态 & AI 精读翻译</div>
       <div class="settings-card" style="margin-bottom:12px">
         <div class="tool-card-body">
-          <div style="font-size:11.5px;color:var(--ink-2)">一键提炼当前长文核心要点存入 Notion</div>
+          <div style="font-size:11.5px;color:var(--ink-2)">框选网页任意图表 / 论文公式 / Canvas 画布，秒转 Notion 原生表格或 LaTeX（快捷键 ${escapeHTML(formatShortcut(state.config.shortcuts?.region || 'alt+shift+s'))}）</div>
           <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
-            <button type="button" class="tool-btn primary" data-action="ai-summarize-page">${icon('sparkle', 12)} AI 总结当前网页</button>
+            <button type="button" class="tool-btn primary" data-action="start-region-capture" data-mode="table">${icon('table', 12)} 框选图表转表格</button>
+            <button type="button" class="tool-btn" data-action="start-region-capture" data-mode="latex">${icon('sigma', 12)} 框选公式转 LaTeX</button>
+            <button type="button" class="tool-btn" data-action="start-region-capture" data-mode="translate">${icon('crop', 12)} 框选 OCR 翻译</button>
+          </div>
+          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;padding-top:4px;border-top:1px dashed var(--line)">
+            <button type="button" class="tool-btn" data-action="ai-summarize-page">${icon('sparkle', 12)} AI 总结当前网页</button>
             <button type="button" class="tool-btn${immActive ? ' primary' : ''}" data-action="toggle-immersive-translate">${icon('globe', 12)} ${immActive ? '关闭双语对照（恢复原文）' : '整页双语对照翻译'}</button>
           </div>
         </div>
@@ -3752,17 +4414,6 @@
           ${bm ? `<button class="row-action" data-action="jump-reading-bookmark">续读</button>` : ''}
           <button class="row-action" data-action="save-reading-bookmark">记进度</button>
         </div>
-        ${isLinuxDoTopicPage() ? `
-          <div class="settings-row">
-            <span class="row-icon">${icon('inbox', 14)}</span>
-            <div class="row-main">
-              <div class="row-title">Linux.do 本帖一键归档</div>
-              <div class="row-sub">提取楼主正文、代码配图与高赞回复存入 Notion</div>
-            </div>
-            <button class="row-action" data-action="linuxdo-save-op">存主楼</button>
-            <button class="row-action" data-action="linuxdo-save-full">含高赞回复</button>
-          </div>
-        ` : ''}
         <div class="settings-row">
           <span class="row-icon">${icon('bell', 14)}</span>
           <div class="row-main">

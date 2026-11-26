@@ -779,6 +779,15 @@
               <span class="kbd">${formatShortcut(config.shortcuts?.save || 'mod+enter')}</span>
               <button class="row-action" data-action="capture-shortcut" data-shortcut="save">${state.shortcutCapture === 'save' ? L('按下快捷键…', 'Press keys…') : L('修改', 'Change')}</button>
             </div>
+            <div class="settings-row">
+              <span class="row-icon">${icon('crop', 14)}</span>
+              <div class="row-main">
+                <div class="row-title">${L('框选网页截图多模态', 'Region screenshot multimodal')}</div>
+                <div class="row-sub">${L('图表转表格 / 公式转 LaTeX / Canvas 识别', 'Chart to table / Formula to LaTeX / Canvas OCR')}</div>
+              </div>
+              <span class="kbd">${formatShortcut(config.shortcuts?.region || 'alt+shift+s')}</span>
+              <button class="row-action" data-action="capture-shortcut" data-shortcut="region">${state.shortcutCapture === 'region' ? L('按下快捷键…', 'Press keys…') : L('修改', 'Change')}</button>
+            </div>
           </div>
         </div>
 
@@ -1263,7 +1272,7 @@
 
   function clearComposerImage() {
     if (state.composer.filePreviewUrl) {
-      try { URL.revokeObjectURL(state.composer.filePreviewUrl); } catch (_) {}
+      revokeTrackedObjectUrl(state.composer.filePreviewUrl);
     }
     state.composer.file = null;
     state.composer.filePreviewUrl = '';
@@ -1293,7 +1302,7 @@
     clearComposerImage();
     state.composer.file = normalizedFile;
     try {
-      state.composer.filePreviewUrl = URL.createObjectURL(normalizedFile);
+      state.composer.filePreviewUrl = trackObjectUrl(URL.createObjectURL(normalizedFile));
     } catch (_) {
       state.composer.filePreviewUrl = '';
     }
@@ -1629,7 +1638,10 @@
         setAITarget(element.dataset.target);
         break;
       case 'ai-translate':
-        runTranslation();
+        runTranslation({ forceRefresh: Boolean(state.ai.translation.text || state.ai.translation.error) });
+        break;
+      case 'ai-stop-translate':
+        stopTranslationRequest();
         break;
       case 'ai-send':
         aiSendQuestion();
@@ -2263,6 +2275,49 @@
         if (!updateSwitchInPlace(element, nextPoll)) refreshSettingsView();
         break;
       }
+      case 'toggle-cf-mail-autofill': {
+        const nextAuto = state.config.cf?.mailAutoFillFlow === false;
+        saveConfig({ cf: Object.assign({}, state.config.cf, { mailAutoFillFlow: nextAuto }) });
+        if (!nextAuto && typeof hideMailAutofillPill === 'function') hideMailAutofillPill();
+        if (!updateSwitchInPlace(element, nextAuto)) refreshSettingsView();
+        break;
+      }
+      case 'cf-mail-auto-flow':
+        if (state.panelOpen && !state.config.panelPinned) closePanel();
+        startAutoOtpFillFlow({ reuseCurrent: false });
+        break;
+      case 'auto-otp-fill-new':
+        startAutoOtpFillFlow({ reuseCurrent: false, targetInput: activeEmailInputEl });
+        break;
+      case 'auto-otp-fill-current':
+        startAutoOtpFillFlow({ reuseCurrent: true, targetInput: activeEmailInputEl });
+        break;
+      case 'dismiss-mail-autofill-pill':
+        dismissedEmailInputEl = activeEmailInputEl;
+        hideMailAutofillPill();
+        break;
+      case 'otp-flow-refill':
+        if (state.otpFlow?.code) {
+          copyText(state.otpFlow.code);
+          const r = fillOtpCodeIntoPage(state.otpFlow.code, lastFilledEmailInput);
+          if (r.filled) {
+            state.otpFlow.filledCode = true;
+            state.otpFlow.statusText = L('✓ 验证码已重新填入并复制！', '✓ OTP re-filled & copied!');
+            renderOtpFlowBar();
+          } else {
+            toast(L(`验证码 ${state.otpFlow.code} 已复制`, 'OTP copied!'), { type: 'success' });
+          }
+        }
+        break;
+      case 'otp-flow-activate-link':
+        if (state.otpFlow?.verifyUrl) activateMagicVerifyUrl(state.otpFlow.verifyUrl, { silent: false });
+        break;
+      case 'otp-flow-open-link':
+        if (state.otpFlow?.verifyUrl) openExternal(state.otpFlow.verifyUrl);
+        break;
+      case 'otp-flow-stop':
+        stopAutoOtpFillFlow();
+        break;
       case 'open-reminder-dialog':
         openReminderDialog('composer');
         break;
@@ -2359,7 +2414,7 @@
       case 'revoke-existing-share':
         revokeSingleShareLink(element.dataset.id || '', element.dataset.recordId || '');
         break;
-      // [#13, #16, #18, #20, #22] Reading, Grabber, Linux.do & Forwarders
+      // [#13, #16, #20, #22] Reading, Grabber & Forwarders
       case 'toggle-memory-drawer':
         state.memoryDrawerOpen = !state.memoryDrawerOpen;
         refreshPageContextBanners();
@@ -2435,12 +2490,6 @@
       case 'clear-reading-bookmark':
         clearReadingBookmark();
         break;
-      case 'linuxdo-save-op':
-        archiveLinuxDoTopic('op');
-        break;
-      case 'linuxdo-save-full':
-        archiveLinuxDoTopic('full');
-        break;
       case 'grab-img-notion': {
         const targetImg = hoveredPageImg || ui.imgGrabPill?._targetImg;
         if (targetImg) grabWebImage(targetImg, 'notion');
@@ -2461,8 +2510,26 @@
         if (targetImg) analyzeWebImage(targetImg);
         break;
       }
+      case 'grab-img-table': {
+        const targetImg = hoveredPageImg || ui.imgGrabPill?._targetImg;
+        if (targetImg) runWebImageVision(targetImg, { mode: 'table' });
+        break;
+      }
+      case 'grab-img-latex': {
+        const targetImg = hoveredPageImg || ui.imgGrabPill?._targetImg;
+        if (targetImg) runWebImageVision(targetImg, { mode: 'latex' });
+        break;
+      }
+      case 'start-region-capture': {
+        const reqMode = element.dataset.mode || 'auto';
+        startRegionCapture(reqMode);
+        break;
+      }
+      case 'recapture-region-display':
+        recaptureRegionViaDisplayMedia();
+        break;
       case 'img-trans-mode': {
-        const nextMode = element.dataset.mode === 'analyze' ? 'analyze' : 'translate';
+        const nextMode = ['translate', 'analyze', 'table', 'latex'].includes(element.dataset.mode) ? element.dataset.mode : 'translate';
         if (nextMode !== state.imgTranslate.mode && !state.imgTranslate.busy) {
           runWebImageVision(state.imgTranslate.imgEl, {
             mode: nextMode,
@@ -2486,12 +2553,38 @@
         renderImgTransPopover();
         break;
       case 'copy-img-trans': {
-        const outText = state.imgTranslate.mode === 'analyze'
-          ? state.imgTranslate.analysisText
-          : state.imgTranslate.translatedText;
+        const m = state.imgTranslate.mode;
+        const outText = m === 'table'
+          ? state.imgTranslate.tableMarkdown
+          : m === 'latex'
+            ? state.imgTranslate.latexText
+            : m === 'analyze'
+              ? state.imgTranslate.analysisText
+              : state.imgTranslate.translatedText;
         if (outText) {
           copyText(outText);
-          toast(state.imgTranslate.mode === 'analyze' ? L('图片解析总结已复制', 'Image analysis copied') : L('图片译文已复制', 'Image translation copied'), { type: 'success' });
+          const msg = m === 'table'
+            ? L('Markdown 表格已复制', 'Markdown table copied!')
+            : m === 'latex'
+              ? L('LaTeX 公式已复制', 'LaTeX formula copied!')
+              : m === 'analyze'
+                ? L('图片解析总结已复制', 'Image analysis copied')
+                : L('图片译文已复制', 'Image translation copied');
+          toast(msg, { type: 'success' });
+        }
+        break;
+      }
+      case 'copy-img-table-tsv': {
+        if (state.imgTranslate.tableMarkdown) {
+          copyText(markdownTableToTsv(state.imgTranslate.tableMarkdown));
+          toast(L('已复制 TSV 格式，可直接粘贴到 Excel / 飞书表格！', 'Copied TSV — paste directly into Excel or Sheets!'), { type: 'success' });
+        }
+        break;
+      }
+      case 'copy-img-latex-block': {
+        if (state.imgTranslate.latexText) {
+          copyText(`$$\n${state.imgTranslate.latexText}\n$$`);
+          toast(L('块级公式 $$...$$ 已复制！', 'Copied $$...$$ block!'), { type: 'success' });
         }
         break;
       }
@@ -2751,6 +2844,13 @@
         const nextLayout = ['grid-2', 'grid-3', 'list'].includes(element.dataset.layout) ? element.dataset.layout : 'grid-2';
         saveConfig({ cf: Object.assign({}, state.config.cf, { r2Layout: nextLayout }) });
         refreshSettingsView();
+        break;
+      }
+      case 'r2-toggle-webp': {
+        const nextWebp = state.config.cf?.r2CompressWebp === false;
+        saveConfig({ cf: Object.assign({}, state.config.cf, { r2CompressWebp: nextWebp }) });
+        refreshSettingsView();
+        toast(nextWebp ? L('已开启 R2 上传前 WebP 智能瘦身', 'Enabled WebP smart compression') : L('已关闭 WebP 压缩（保持原始格式上传）', 'Disabled WebP compression'), { type: 'success' });
         break;
       }
       case 'r2-preview-img':
@@ -3351,6 +3451,33 @@
       return;
     }
 
+    if (target.classList.contains('ai-cf-quick-translate-model')) {
+      const nextModel = target.value || '@cf/meta/llama-3.1-8b-instruct-fast';
+      const liveSource = ui.subview?.querySelector('.ai-source-input');
+      if (liveSource) state.ai.source = liveSource.value;
+      saveConfig({ cf: Object.assign({}, state.config.cf, { translateAiModel: nextModel, translateModelCustomized: true }) });
+      selectionTranslationCache.clear();
+      renderAIView();
+      toast(L(`已切换免费翻译模型：${shortCFModelLabel(nextModel)}`, `Switched translation model to ${shortCFModelLabel(nextModel)}`), { type: 'success' });
+      if (state.ai.source.trim() && !state.ai.translation.busy) {
+        runTranslation({ forceRefresh: true });
+      }
+      return;
+    }
+
+    if (target.classList.contains('ai-cf-settings-model')) {
+      const kind = target.dataset.kind === 'translate' ? 'translate' : 'general';
+      const nextModel = target.value || (kind === 'translate' ? '@cf/meta/llama-3.1-8b-instruct-fast' : '@cf/meta/llama-3.3-70b-instruct-fp8-fast');
+      const cfPatch = kind === 'translate'
+        ? { translateAiModel: nextModel, translateModelCustomized: true }
+        : { aiModel: nextModel };
+      saveConfig({ cf: Object.assign({}, state.config.cf, cfPatch) });
+      if (kind === 'translate') selectionTranslationCache.clear();
+      renderAISettings();
+      toast(L(`已切换${kind === 'translate' ? '免费翻译' : '常规问答'}模型：${shortCFModelLabel(nextModel)}`, `Switched ${kind} model to ${shortCFModelLabel(nextModel)}`), { type: 'success' });
+      return;
+    }
+
     if (target.classList.contains('drop-ttl-select')) {
       state.cfRuntime.dropTtl = Number(target.value ?? 86400);
       refreshSettingsView();
@@ -3360,10 +3487,17 @@
     if (target.classList.contains('tools-drop-file-input') || target.classList.contains('drop-page-file-input')) {
       const files = Array.from(target.files || []);
       target.value = '';
+      if (!files.length) return;
       (async () => {
-        for (const file of files) {
-          await uploadFileToCFDrop(file);
-        }
+        let cursor = 0;
+        const concurrency = Math.min(3, files.length);
+        const worker = async () => {
+          while (cursor < files.length) {
+            const file = files[cursor++];
+            await uploadFileToCFDrop(file);
+          }
+        };
+        await Promise.all(Array.from({ length: concurrency }, () => worker()));
       })();
       return;
     }
@@ -3371,10 +3505,17 @@
     if (target.classList.contains('tools-r2-file-input') || target.classList.contains('r2-gallery-file-input')) {
       const files = Array.from(target.files || []);
       target.value = '';
+      if (!files.length) return;
       (async () => {
-        for (const file of files) {
-          await uploadDirectToolImageToR2(file);
-        }
+        let cursor = 0;
+        const concurrency = Math.min(3, files.length);
+        const worker = async () => {
+          while (cursor < files.length) {
+            const file = files[cursor++];
+            await uploadDirectToolImageToR2(file);
+          }
+        };
+        await Promise.all(Array.from({ length: concurrency }, () => worker()));
         if (state.view === 'settings' && state.settingsPage === 'cf-r2-gallery') {
           refreshSettingsView();
         }
@@ -3597,6 +3738,12 @@
       togglePanel();
       return;
     }
+    if (matchesShortcut(event, state.config.shortcuts?.region || 'alt+shift+s')) {
+      event.preventDefault();
+      if (state.regionCapture?.active) cancelRegionCapture();
+      else startRegionCapture('auto');
+      return;
+    }
 
     if (event.key === 'Tab') {
       if (ui.typeSheet.classList.contains('open')) {
@@ -3629,6 +3776,12 @@
         closeLightbox();
         return;
       }
+    }
+
+    if (event.key === 'Escape' && state.regionCapture?.active) {
+      event.preventDefault();
+      cancelRegionCapture();
+      return;
     }
 
     if (event.key === 'Escape' && state.imgTranslate?.active) {

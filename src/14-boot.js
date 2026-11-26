@@ -20,12 +20,15 @@
     } catch (_) {}
     try { lifecycleController?.abort(); } catch (_) {}
     try { clearInterval(tempMailPollTimer); } catch (_) {}
+    try { if (typeof stopAutoOtpFillFlow === 'function') stopAutoOtpFillFlow(); } catch (_) {}
+    try { if (typeof cancelRegionCapture === 'function') cancelRegionCapture(); } catch (_) {}
     try { clearTimeout(autoCloudPushTimer); } catch (_) {}
     try { clearTimeout(draftTimer); } catch (_) {}
     try { if (typeof teardownStorageSync === 'function') teardownStorageSync(); } catch (_) {}
     try { i18nObserver?.disconnect(); } catch (_) {}
     try { hostDomObserver?.disconnect(); hostDomObserving = false; } catch (_) {}
     try { if (typeof stopImmersivePageTranslation === 'function' && state.immersiveTranslate?.active) stopImmersivePageTranslation({ silent: true }); } catch (_) {}
+    try { if (typeof revokeAllObjectUrls === 'function') revokeAllObjectUrls(); } catch (_) {}
     try { ui?.host?.remove?.(); } catch (_) {}
     state.mounted = false;
     delete window.__NQC_UNMOUNT__;
@@ -130,10 +133,9 @@
         }
         refreshPageContextBanners();
         const bm = entry?.bookmark;
-        if (bm && (bm.ratio > 0.05 || bm.postNumber) && !isHostBlocked(location.hostname)) {
+        if (bm && bm.ratio > 0.05 && !isHostBlocked(location.hostname)) {
           const pct = `${Math.round((bm.ratio || 0) * 100)}%`;
-          const floorLabel = bm.postNumber ? ` · #${bm.postNumber}楼` : '';
-          toast(L(`检测到上次阅读进度（${pct}${floorLabel}）`, `Saved reading position (${pct}${floorLabel})`), {
+          toast(L(`检测到上次阅读进度（${pct}）`, `Saved reading position (${pct})`), {
             timeout: 7500,
             actionLabel: L('跳转续读', 'Resume'),
             onAction: () => jumpToReadingBookmark()
@@ -257,6 +259,7 @@
     if (typeof GM_registerMenuCommand !== 'function') return;
     try {
       GM_registerMenuCommand(L('打开 / 关闭速记', 'Open / close capture'), () => togglePanel());
+      GM_registerMenuCommand(L('✂️ 框选网页截图识别（图表转表格 / 公式转 LaTeX）', '✂️ Region capture (Chart to Table / Formula to LaTeX)'), () => startRegionCapture('auto'));
       GM_registerMenuCommand(L('✨ AI 总结当前网页', '✨ Summarize current page'), () => summarizeCurrentPage());
       GM_registerMenuCommand(L('🌐 开启 / 关闭整页双语对照翻译', '🌐 Toggle bilingual page translation'), () => toggleImmersivePageTranslation());
       GM_registerMenuCommand(L('📦 跨端文件空投箱（R2 扫码快传）', '📦 Cross-device R2 Airdrop'), () => {
@@ -269,9 +272,6 @@
       GM_registerMenuCommand(L('记录当前阅读进度书签', 'Save reading bookmark'), () => saveReadingProgressBookmark());
       GM_registerMenuCommand(L('打开 CF 临时邮箱', 'Open CF Temp Mail'), () => openTempMailView());
       GM_registerMenuCommand(L('版本管理 / 检查在线更新', 'Check for updates'), () => openVersionManager());
-      if (isLinuxDoTopicPage()) {
-        GM_registerMenuCommand('归档当前 Linux.do 帖子（主楼+精选回复）', () => archiveLinuxDoTopic('full'));
-      }
       GM_registerMenuCommand(L('屏蔽当前网站', 'Block this site'), () => menuBlockSite());
     } catch (_) {}
   }
@@ -287,6 +287,11 @@
       openSettings,
       openCFSettingsPage,
       openTempMailView,
+      startAutoOtpFillFlow,
+      stopAutoOtpFillFlow,
+      startRegionCapture,
+      cancelRegionCapture,
+      finishRegionCaptureRect,
       openAI: openAIWorkspace,
       openAISettings,
       stopAI: stopAIRequest,
@@ -302,7 +307,6 @@
       saveReadingProgressBookmark,
       jumpToReadingBookmark,
       restorePageHighlights,
-      archiveLinuxDoTopic,
       pushAutoCloudSettingsNow,
       pullAndMergeAutoCloudSettings,
       syncCFConfigToNotion,

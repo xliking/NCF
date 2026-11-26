@@ -15,7 +15,7 @@ const SRC_DIR = path.join(ROOT, 'src');
 const OUT_FILE = path.join(ROOT, 'notion-quick-capture.user.js');
 
 const files = fs.readdirSync(SRC_DIR)
-  .filter((name) => /^\d{2}-.+\.(js|css)$/.test(name))
+  .filter((name) => /^\d{2}[a-z]?-.+\.(js|css)$/.test(name))
   .sort();
 
 if (!files.length) {
@@ -31,11 +31,16 @@ for (const file of files) {
     if (content.includes('`') || content.includes('${')) {
       throw new Error(`[build] CSS file ${file} must not contain backticks or template expressions.`);
     }
+    const constName = file.startsWith('06a-')
+      ? 'CORE_STYLE'
+      : file.startsWith('06b-')
+        ? 'PANEL_STYLE'
+        : 'STYLE';
     chunks.push(
       '  // ---------------------------------------------------------------------------\n' +
-      '  // Styles — injected into the shadow root, so host page CSS can never leak in.\n' +
+      `  // Styles (${constName}) — injected into the shadow root.\n` +
       '  // ---------------------------------------------------------------------------\n\n' +
-      '  const STYLE = String.raw`\n' +
+      `  const ${constName} = String.raw\`\n` +
       content.replace(/\n+$/, '') + '\n' +
       '  `;\n'
     );

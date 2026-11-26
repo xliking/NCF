@@ -483,33 +483,6 @@
     if (String(url).startsWith('https://upload.demo.local/')) {
       return Promise.resolve(new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }));
     }
-    if (/\/t\/\d+\.json$/i.test(String(url))) {
-      return Promise.resolve(new Response(JSON.stringify({
-        id: 889900,
-        title: '大 Vibe coding 时代，如何打造趁手的个人知识流？',
-        tags: ['人工智能', '效率工具'],
-        views: 2480,
-        like_count: 168,
-        post_stream: {
-          posts: [
-            {
-              post_number: 1,
-              username: 'xlike',
-              name: '林一',
-              created_at: '2026-11-16T08:30:00.000Z',
-              cooked: '<p>真正好用的工具应该<strong>随叫随到</strong>，并且把收集、检索、回顾串成闭环。</p><pre><code class="lang-js">const flow = ["capture", "connect", "review"];</code></pre>'
-            },
-            {
-              post_number: 2,
-              username: 'geek_dev',
-              created_at: '2026-11-16T09:00:00.000Z',
-              actions_summary: [{ id: 2, count: 42 }],
-              cooked: '<p>非常认同！配合 Cloudflare R2 图床和临时邮箱更是绝配。</p>'
-            }
-          ]
-        }
-      }), { status: 200, headers: { 'content-type': 'application/json' } }));
-    }
     return nativeFetch ? nativeFetch(url, options) : Promise.reject(new Error('fetch unavailable'));
   };
 
@@ -549,7 +522,7 @@
         return responseOptions(options, 401, { ok: false, error: 'Unauthorized' });
       }
       if (path === '/api/ping') {
-        return responseOptions(options, 200, { ok: true, capabilities: { kv: true, r2: true, ai: true, mailDomain: 'mail.demo.local' } });
+        return responseOptions(options, 200, { ok: true, capabilities: { kv: true, r2: true, ai: true, rag: true, mailDomain: 'mail.demo.local' } });
       }
       if (path === '/api/r2/upload' && method === 'POST') {
         const rawName = decodeURIComponent(options.headers?.['X-NQC-Filename'] || 'demo.png');
@@ -648,13 +621,13 @@
           {
             id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
             to: addr,
-            from: 'Linux.do <noreply@linux.do>',
+            from: 'Acme Cloud <noreply@acme.dev>',
             subject: '您的登录验证码是 684920',
             text: '您好，您的安全验证码为 684920，请在 10 分钟内完成验证。',
-            html: '<html><head><style>body{background:#000}</style><script>window.__XSS__=1</script></head><body><div class="card"><h2>安全登录确认</h2><p>您好，您的安全验证码为 <strong>684920</strong>，或点击 <a href="https://linux.do/u/confirm-email/demo-token" onclick="evil()">立即激活账号</a>。</p></div></body></html>',
+            html: '<html><head><style>body{background:#000}</style><script>window.__XSS__=1</script></head><body><div class="card"><h2>安全登录确认</h2><p>您好，您的安全验证码为 <strong>684920</strong>，或点击 <a href="https://acme.dev/u/confirm-email/demo-token" onclick="evil()">立即激活账号</a>。</p></div></body></html>',
             isHtml: true,
             code: '684920',
-            verifyUrl: 'https://linux.do/u/confirm-email/demo-token',
+            verifyUrl: 'https://acme.dev/u/confirm-email/demo-token',
             receivedAt: Date.now()
           }
         ]);
@@ -664,6 +637,21 @@
         const addr = (url.searchParams.get('address') || '').toLowerCase();
         mockCloud.mailboxes.delete(addr);
         return responseOptions(options, 200, { ok: true, addresses: [] });
+      }
+      if (path === '/api/mail/latest' && method === 'GET') {
+        const addr = (url.searchParams.get('address') || '').toLowerCase();
+        const since = Number(url.searchParams.get('since') || 0);
+        const list = mockCloud.mailboxes.get(addr) || [];
+        const filtered = since > 0 ? list.filter((m) => Number(m.receivedAt || 0) > since) : list;
+        const latest = filtered[0] || null;
+        return responseOptions(options, 200, {
+          ok: true,
+          address: addr,
+          hasMail: Boolean(latest),
+          code: latest?.code || '',
+          verifyUrl: latest?.verifyUrl || '',
+          message: latest
+        });
       }
       if (path === '/api/mail/messages' && method === 'GET') {
         const addr = (url.searchParams.get('address') || '').toLowerCase();
@@ -716,15 +704,56 @@
         }
         if (method === 'PUT' || method === 'POST') {
           const updatedAt = Number(body.updatedAt) || Date.now();
-          mockCloud.autoSettings = {
-            version: 1,
-            updatedAt,
-            config: body.config || {},
-            pageStore: body.pageStore || {},
-            meta: body.meta || {}
-          };
-          return responseOptions(options, 200, { ok: true, updatedAt });
+          if (body.encrypted && body.envelope) {
+            mockCloud.autoSettings = {
+              version: 2,
+              encrypted: true,
+              updatedAt,
+              envelope: body.envelope
+            };
+          } else {
+            mockCloud.autoSettings = {
+              version: 1,
+              updatedAt,
+              config: body.config || {},
+              pageStore: body.pageStore || {},
+              meta: body.meta || {}
+            };
+          }
+          return responseOptions(options, 200, { ok: true, updatedAt, encrypted: Boolean(body.encrypted) });
         }
+      }
+      if (path === '/api/rag/sync' && method === 'POST') {
+        if (!mockCloud.ragDocs) mockCloud.ragDocs = new Map();
+        for (const pid of (body.pruneIds || [])) mockCloud.ragDocs.delete(pid);
+        let indexed = 0;
+        for (const it of (body.items || [])) {
+          if (it?.id) {
+            mockCloud.ragDocs.set(it.id, it);
+            indexed += 1;
+          }
+        }
+        return responseOptions(options, 200, { ok: true, indexed, total: mockCloud.ragDocs.size });
+      }
+      if (path === '/api/rag/query' && method === 'POST') {
+        const q = String(body.query || '').toLowerCase();
+        const matches = [];
+        if (mockCloud.ragDocs) {
+          for (const [id, doc] of mockCloud.ragDocs.entries()) {
+            const hay = `${doc.title || ''} ${(doc.tags || []).join(' ')} ${doc.content || ''}`.toLowerCase();
+            // Simulate semantic similarity (including conceptual synonyms for demo tests)
+            let score = 0;
+            const words = q.match(/[a-z0-9]{2,}|[\u4e00-\u9fff]{2}/g) || [];
+            for (const w of words) {
+              if (hay.includes(w)) score += 0.25;
+            }
+            if (/部署|上线|边缘|serverless/.test(q) && /cloudflare|worker|边缘/.test(hay)) score += 0.65;
+            if (/缓存|内存|泄露/.test(q) && /lru|blob|revoke/.test(hay)) score += 0.65;
+            if (score > 0.2) matches.push({ id, score: Math.min(0.99, score), title: doc.title || '' });
+          }
+        }
+        matches.sort((a, b) => b.score - a.score);
+        return responseOptions(options, 200, { ok: true, matches: matches.slice(0, Number(body.topK) || 8) });
       }
       const syncSlotMatch = path.match(/^\/api\/sync\/([^/]+)$/);
       if (syncSlotMatch) {
@@ -871,7 +900,17 @@
         : String(rawLastContent || '');
       let content;
       if (isVisionReq) {
-        if (/深度解析这张图片/.test(last)) {
+        if (/Markdown 管道表格|Pipe Table/i.test(last)) {
+          content = [
+            '| 季度 | 营收 (万元) | 同比增长 | 核心驱动指标 |',
+            '| --- | --- | --- | --- |',
+            '| 2026 Q1 | 1,280 | +18.4% | 基础订阅稳步增长 |',
+            '| 2026 Q2 | 1,640 | +28.1% | 多模态视觉工作流上线 |',
+            '| 2026 Q3 | 2,190 | +33.5% | 向量 RAG 与企业联动爆发 |'
+          ].join('\n');
+        } else if (/纯 LaTeX 数学表达式|纯 LaTeX 公式源码/i.test(last)) {
+          content = '\\mathcal{L}(\\theta) = \\mathbb{E}_{x \\sim p_{\\text{data}}}[\\log D(x)] + \\mathbb{E}_{z \\sim p_z}[\\log(1 - D(G(z)))]';
+        } else if (/深度解析这张图片/.test(last)) {
           content = [
             '1. **核心结论**：图中红框标注的通知说明 Opus 5.5 已在付费 Pro 与 Ultra 订阅中开放，且当前计划自 2026 年 11 月 18 日起停止第三方模型访问。',
             '2. **关键细节**：',

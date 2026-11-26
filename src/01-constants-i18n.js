@@ -5,7 +5,7 @@
   const APP = Object.freeze({
     name: 'NCF',
     shortName: 'NCF',
-    version: '1.3.7',
+    version: '1.4.0',
     defaultUpdateOrigin: 'https://nqc.mcxlike.com',
     notionVersion: '2022-06-28',
     apiBase: 'https://api.notion.com/v1',
@@ -30,8 +30,10 @@
   });
 
   const CF_FREE_MODELS = Object.freeze([
-    ['@cf/meta/llama-3.3-70b-instruct-fp8-fast', 'Llama 3.3 70B Fast（通用问答与中文总结推荐）'],
-    ['@cf/meta/llama-4-scout-17b-16e-instruct', 'Llama 4 Scout 17B（极速划词与多模态图片翻译推荐）'],
+    ['@cf/meta/llama-3.1-8b-instruct-fast', 'Llama 3.1 8B Fast（极速划词与双语翻译首选）'],
+    ['@cf/google/gemma-3-12b-it', 'Gemma 3 12B IT（多语种自然翻译推荐）'],
+    ['@cf/meta/llama-4-scout-17b-16e-instruct', 'Llama 4 Scout 17B（多模态看图与视觉识别默认）'],
+    ['@cf/meta/llama-3.3-70b-instruct-fp8-fast', 'Llama 3.3 70B Fast（通用问答与中文总结默认）'],
     ['@cf/qwen/qwen3-30b-a3b-fp8', 'Qwen 3 30B FP8（千问中文增强）'],
     ['@cf/qwen/qwen2.5-coder-32b-instruct', 'Qwen 2.5 Coder 32B（代码专精）'],
     ['@cf/mistralai/mistral-small-3.1-24b-instruct', 'Mistral Small 3.1 24B（长上下文）']
@@ -55,18 +57,21 @@
     accountId: '',
     apiToken: '',
     aiModel: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
-    translateAiModel: '@cf/meta/llama-4-scout-17b-16e-instruct',
+    translateAiModel: '@cf/meta/llama-3.1-8b-instruct-fast',
+    translateModelCustomized: false,
     autoCloudSync: true,
     workerUrl: '',
     workerToken: '',
     r2Enabled: false,
     r2PublicBase: '',
+    r2CompressWebp: true,
     r2Layout: 'grid-2',
     r2SortBy: 'time-desc',
     mailDomain: '',
     mailActiveAddress: '',
     mailAddresses: [],
     mailAutoPoll: true,
+    mailAutoFillFlow: true,
     syncSlot: 'default',
     digestEnabled: false, // Must be explicitly turned ON by user to push daily digest!
     digestTime: '08:30',
@@ -134,7 +139,7 @@
     language: 'zh',
     blockedDomains: [],
     blockMode: 'strict',
-    shortcuts: { panel: 'alt+shift+n', save: 'mod+enter' },
+    shortcuts: { panel: 'alt+shift+n', save: 'mod+enter', region: 'alt+shift+s' },
     desktopNotifications: false,
     streaming: true,
     richSelection: true,
@@ -808,7 +813,8 @@
     bolt: '<path d="M13 2.5 4.5 13.5h6.5l-1 8 9.5-11h-6.5l1-8Z"/>',
     pin: '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 1 1 0 0 0 1-1V4a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v1a1 1 0 0 0 1 1 1 1 0 0 1 1 1v3.76Z"/>',
     qrcode: '<rect x="3.5" y="3.5" width="7" height="7" rx="1.2"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.2"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.2"/><path d="M6.5 6.5h1M16.5 6.5h1M6.5 16.5h1M13.5 13.5h3v3h-3zM18.5 13.5v2M14 19.5h6.5v-3"/>',
-    airdrop: '<path d="M12 3v11M8 8l4-5 4 5"/><path d="M4.5 14.5v4a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-4"/>'
+    airdrop: '<path d="M12 3v11M8 8l4-5 4 5"/><path d="M4.5 14.5v4a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-4"/>',
+    crop: '<path d="M6.5 3v12.5A2 2 0 0 0 8.5 17.5H21"/><path d="M3 6.5h12.5a2 2 0 0 1 2 2V21"/>'
   };
 
   function icon(name, size = 18, className = '') {

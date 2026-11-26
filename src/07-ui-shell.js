@@ -518,6 +518,7 @@
           </div>
           <div class="head-actions">
             ${renderPinBtnHtml()}
+            <button class="icon-btn quiet" data-action="start-region-capture" title="${L('框选网页截图识别（图表转表格 / 公式转 LaTeX / OCR 翻译）', 'Region capture (Chart to Table / Formula to LaTeX / OCR)')}" aria-label="${L('框选截图多模态', 'Region capture')}">${icon('crop', 15)}</button>
             <button class="icon-btn" data-action="new-page" title="新建 Notion 页面" aria-label="新建 Notion 页面">${icon('plus', 17)}</button>
             <button class="icon-btn quiet" data-action="open-temp-mail" title="${L('临时邮箱 / 验证码', 'Temp mail & OTP')}" aria-label="${L('临时邮箱', 'Temp mail')}">${icon('mail', 15)}</button>
             <button class="icon-btn quiet" data-action="open-ai-chat" title="询问 AI" aria-label="询问 AI">${icon('sparkle', 16)}</button>
@@ -535,7 +536,6 @@
         <div class="panel-body">
           <section class="tabpane capture active" data-pane="capture" role="tabpanel" aria-label="速记">
             <div class="bookmark-resume-banner" data-bookmark-banner hidden></div>
-            <div class="linuxdo-bar" data-linuxdo-bar hidden></div>
             <div class="context-memory-bar" data-memory-bar hidden></div>
             <div class="memory-drawer" data-memory-drawer hidden></div>
             <div class="composer">
@@ -703,19 +703,85 @@
       <div class="img-trans-popover" hidden></div>
       <div class="hl-popover" hidden></div>
       <div class="imm-float-bar" data-imm-bar hidden></div>
+      <div class="mail-autofill-pill" data-mail-autofill-pill hidden></div>
+      <div class="otp-flow-bar" data-otp-flow-bar hidden></div>
+      <div class="region-capture-overlay" data-region-overlay hidden></div>
 
       <div class="toasts" aria-live="polite" aria-atomic="false"></div>
     `;
   }
 
+  let coreStyleSheet = null;
+  let panelStyleSheet = null;
+  let panelStylesLoaded = false;
+
+  function canAdoptStyleSheets(shadow) {
+    return Boolean(
+      shadow &&
+      typeof CSSStyleSheet !== 'undefined' &&
+      typeof CSSStyleSheet.prototype.replaceSync === 'function' &&
+      Array.isArray(shadow.adoptedStyleSheets)
+    );
+  }
+
+  function ensurePanelStyles() {
+    if (panelStylesLoaded || !ui.shadow) return;
+    panelStylesLoaded = true;
+    const cssText = typeof PANEL_STYLE === 'string' ? PANEL_STYLE : '';
+    if (cssText) {
+      if (canAdoptStyleSheets(ui.shadow)) {
+        try {
+          if (!panelStyleSheet) {
+            panelStyleSheet = new CSSStyleSheet();
+            panelStyleSheet.replaceSync(cssText);
+          }
+          if (!ui.shadow.adoptedStyleSheets.includes(panelStyleSheet)) {
+            ui.shadow.adoptedStyleSheets = [...ui.shadow.adoptedStyleSheets, panelStyleSheet];
+          }
+        } catch (_) {
+          const panelStyle = document.createElement('style');
+          panelStyle.setAttribute('data-nqc-panel-style', '1');
+          panelStyle.textContent = cssText;
+          ui.shadow.insertBefore(panelStyle, ui.root || null);
+        }
+      } else {
+        const panelStyle = document.createElement('style');
+        panelStyle.setAttribute('data-nqc-panel-style', '1');
+        panelStyle.textContent = cssText;
+        ui.shadow.insertBefore(panelStyle, ui.root || null);
+      }
+    }
+    if (ui.root) {
+      ui.root.dataset.panelStyled = '1';
+    }
+  }
+
   function mount() {
     if (state.mounted) return;
+    panelStylesLoaded = false;
     const host = document.createElement('div');
     host.id = HOST_ID;
     const shadow = host.attachShadow({ mode: 'open' });
-    const style = document.createElement('style');
-    style.textContent = STYLE;
-    shadow.appendChild(style);
+    const bootCss = typeof CORE_STYLE === 'string' ? CORE_STYLE : (typeof STYLE === 'string' ? STYLE : '');
+    if (canAdoptStyleSheets(shadow)) {
+      try {
+        if (!coreStyleSheet) {
+          coreStyleSheet = new CSSStyleSheet();
+          coreStyleSheet.replaceSync(bootCss);
+        }
+        shadow.adoptedStyleSheets = [coreStyleSheet];
+      } catch (_) {
+        const style = document.createElement('style');
+        style.setAttribute('data-nqc-core-style', '1');
+        style.textContent = bootCss;
+        shadow.appendChild(style);
+      }
+    } else {
+      const style = document.createElement('style');
+      style.setAttribute('data-nqc-core-style', '1');
+      style.textContent = bootCss;
+      shadow.appendChild(style);
+    }
 
     const root = document.createElement('div');
     root.className = 'nqc';
@@ -769,7 +835,6 @@
       imageFileClear: root.querySelector('.image-file-clear'),
       imageR2MdBtn: root.querySelector('[data-action="upload-r2-copy-md"]'),
       bookmarkBanner: root.querySelector('[data-bookmark-banner]'),
-      linuxdoBar: root.querySelector('[data-linuxdo-bar]'),
       memoryBar: root.querySelector('[data-memory-bar]'),
       memoryDrawer: root.querySelector('[data-memory-drawer]'),
       reminderBtn: root.querySelector('[data-reminder-btn]'),
@@ -779,6 +844,9 @@
       imgTransPopover: root.querySelector('.img-trans-popover'),
       hlPopover: root.querySelector('.hl-popover'),
       immBar: root.querySelector('[data-imm-bar]'),
+      mailAutofillPill: root.querySelector('[data-mail-autofill-pill]'),
+      otpFlowBar: root.querySelector('[data-otp-flow-bar]'),
+      regionOverlay: root.querySelector('[data-region-overlay]'),
       blockOptions: root.querySelector('.block-options'),
       codeLanguage: root.querySelector('.code-language'),
       codeLanguageWrap: root.querySelector('[data-code-language]'),
@@ -1255,6 +1323,7 @@
   function openLightbox(urls, index = 0, title = '') {
     const valid = (Array.isArray(urls) ? urls : [urls]).map(safeMediaUrl).filter(Boolean);
     if (!valid.length || !ui.lightboxOverlay) return;
+    ensurePanelStyles();
     state.lightbox = {
       open: true,
       urls: valid,

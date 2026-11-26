@@ -648,6 +648,48 @@
 
   const mediaInflight = new Map();
   const blobUrlCache = new Map();
+  const MAX_BLOB_CACHE = 40;
+  const trackedObjectUrls = new Set();
+
+  function trackObjectUrl(url) {
+    if (typeof url === 'string' && url.startsWith('blob:')) {
+      trackedObjectUrls.add(url);
+    }
+    return url;
+  }
+
+  function revokeTrackedObjectUrl(url) {
+    if (!url || typeof url !== 'string' || !url.startsWith('blob:')) return;
+    trackedObjectUrls.delete(url);
+    try { URL.revokeObjectURL(url); } catch (_) {}
+  }
+
+  function revokeAllObjectUrls() {
+    for (const url of blobUrlCache.values()) {
+      try { URL.revokeObjectURL(url); } catch (_) {}
+    }
+    blobUrlCache.clear();
+    for (const url of trackedObjectUrls) {
+      try { URL.revokeObjectURL(url); } catch (_) {}
+    }
+    trackedObjectUrls.clear();
+    if (state.mediaCache && typeof state.mediaCache === 'object') {
+      for (const entry of Object.values(state.mediaCache)) {
+        if (Array.isArray(entry?.urls)) {
+          for (const u of entry.urls) {
+            if (typeof u === 'string' && u.startsWith('blob:')) {
+              try { URL.revokeObjectURL(u); } catch (_) {}
+            }
+          }
+        }
+      }
+      state.mediaCache = {};
+    }
+    if (state.composer?.filePreviewUrl) {
+      try { URL.revokeObjectURL(state.composer.filePreviewUrl); } catch (_) {}
+      state.composer.filePreviewUrl = '';
+    }
+  }
 
   function safeMediaUrl(value) {
     if (typeof value === 'string' && value.startsWith('blob:')) return value;
@@ -719,7 +761,12 @@
   function fetchImageBlobUrl(rawUrl) {
     const safe = safeUrl(rawUrl);
     if (!safe) return Promise.resolve('');
-    if (blobUrlCache.has(safe)) return Promise.resolve(blobUrlCache.get(safe));
+    if (blobUrlCache.has(safe)) {
+      const hit = blobUrlCache.get(safe);
+      blobUrlCache.delete(safe);
+      blobUrlCache.set(safe, hit);
+      return Promise.resolve(hit);
+    }
     if (typeof GM_xmlhttpRequest !== 'function') return Promise.resolve('');
     return new Promise((resolve) => {
       GM_xmlhttpRequest({
@@ -730,7 +777,13 @@
         onload(response) {
           if (response.status >= 200 && response.status < 300 && response.response instanceof Blob) {
             try {
-              const objUrl = URL.createObjectURL(response.response);
+              const objUrl = trackObjectUrl(URL.createObjectURL(response.response));
+              if (blobUrlCache.size >= MAX_BLOB_CACHE) {
+                const oldestKey = blobUrlCache.keys().next().value;
+                const oldUrl = blobUrlCache.get(oldestKey);
+                blobUrlCache.delete(oldestKey);
+                revokeTrackedObjectUrl(oldUrl);
+              }
               blobUrlCache.set(safe, objUrl);
               resolve(objUrl);
               return;

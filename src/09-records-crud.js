@@ -78,6 +78,7 @@
         fetchedAt: Date.now(),
         databaseId: state.config.databaseId
       });
+      if (typeof scheduleRagIndexSync === 'function') scheduleRagIndexSync(records);
     } catch (error) {
       state.recordsError = error.message || L('读取速记失败', 'Failed to load notes');
       if (!state.records.length) {
@@ -178,7 +179,7 @@
 
     if (hasFile) {
       try {
-        const previewUrl = URL.createObjectURL(options.file);
+        const previewUrl = trackObjectUrl(URL.createObjectURL(options.file));
         state.mediaCache[page.id] = {
           urls: [previewUrl],
           expiresAt: Date.now() + 6 * 3600 * 1000
@@ -216,6 +217,7 @@
     });
     renderRecords();
     updateConnectionUi();
+    if (typeof scheduleRagIndexSync === 'function') scheduleRagIndexSync([record]);
     if (!options.skipAutoForward && state.config.forwarders?.autoForwardOnSave && typeof dispatchAutoForwarders === 'function') {
       dispatchAutoForwarders(record).catch(() => {});
     }
@@ -258,7 +260,7 @@
 
     if (hasFile) {
       try {
-        const previewUrl = r2ImageUrl || URL.createObjectURL(options.file);
+        const previewUrl = r2ImageUrl || trackObjectUrl(URL.createObjectURL(options.file));
         const prevUrls = cachedRecordImages(targetRecord);
         state.mediaCache[targetRecord.id] = {
           urls: [...prevUrls, previewUrl],
@@ -342,27 +344,68 @@
         }
       });
     } else {
-      const block = buildBlock(type.id, content, {
+      const desiredBlocks = buildBlocks(type.id, content, {
         language: options.language || 'plain text',
         checked: Boolean(options.checked)
       });
-      const canPatch = Boolean(primary) && [
+      const patchableTypes = new Set([
         'paragraph', 'heading_1', 'heading_2', 'heading_3',
-        'bulleted_list_item', 'numbered_list_item', 'to_do', 'toggle',
-        'quote', 'callout', 'code'
-      ].includes(type.id);
-
-      if (canPatch) {
-        await state.api.updateBlock(primary.id, blockUpdatePayload(type.id, content, options));
-      } else if (existing.length === 0) {
-        await state.api.appendBlockChildren(record.id, [block]);
-      } else {
-        await state.api.appendBlockChildren(record.id, [block]);
-        if (oldPrimary) {
-          try {
-            await state.api.deleteBlock(oldPrimary.id);
-          } catch (_) {}
+        'bulleted_list_item', 'numbered_list_item', 'to_do',
+        'quote', 'callout', 'code', 'equation'
+      ]);
+      // Preserve Notion-hosted image/file blocks when editing text notes so attachments are never lost
+      const editableBlocks = existing.filter((item) => {
+        if (type.id !== 'image' && (item.type === 'image' || item.type === 'file') && item[item.type]?.type === 'file') {
+          return false;
         }
+        return true;
+      });
+
+      let commonPatchCount = 0;
+      while (
+        commonPatchCount < editableBlocks.length &&
+        commonPatchCount < desiredBlocks.length &&
+        editableBlocks[commonPatchCount].type === desiredBlocks[commonPatchCount].type &&
+        patchableTypes.has(desiredBlocks[commonPatchCount].type) &&
+        !editableBlocks[commonPatchCount].has_children
+      ) {
+        commonPatchCount += 1;
+      }
+
+      // 1. Patch matching leading blocks in-place (3-way concurrency)
+      if (commonPatchCount > 0) {
+        let patchCursor = 0;
+        const patchWorker = async () => {
+          while (patchCursor < commonPatchCount) {
+            const idx = patchCursor++;
+            const bType = desiredBlocks[idx].type;
+            await state.api.updateBlock(editableBlocks[idx].id, {
+              [bType]: desiredBlocks[idx][bType]
+            });
+          }
+        };
+        await Promise.all([patchWorker(), patchWorker(), patchWorker()]);
+      }
+
+      // 2. Delete obsolete or type-changed trailing blocks before appending replacements
+      const toDelete = editableBlocks.slice(commonPatchCount);
+      if (toDelete.length > 0) {
+        let delCursor = 0;
+        const delWorker = async () => {
+          while (delCursor < toDelete.length) {
+            const blk = toDelete[delCursor++];
+            try {
+              await state.api.deleteBlock(blk.id);
+            } catch (_) {}
+          }
+        };
+        await Promise.all([delWorker(), delWorker(), delWorker()]);
+      }
+
+      // 3. Append any remaining new blocks in chunks of 100
+      const toAppend = desiredBlocks.slice(commonPatchCount);
+      if (toAppend.length > 0) {
+        await appendBlocksInChunks(record.id, toAppend);
       }
       if (type.id === 'image') delete state.mediaCache[record.id];
     }
@@ -402,6 +445,7 @@
       databaseId: state.config.databaseId
     });
     renderRecords();
+    if (typeof scheduleRagIndexSync === 'function') scheduleRagIndexSync([updated]);
     return updated;
   }
 
@@ -488,6 +532,9 @@
     await state.api.updatePage(record.id, { archived: true });
     if (typeof revokeShareLinksForRecord === 'function') {
       revokeShareLinksForRecord(record.id).catch(() => {});
+    }
+    if (typeof scheduleRagIndexSync === 'function') {
+      scheduleRagIndexSync([], [record.id]);
     }
     state.records = state.records.filter((item) => item.id !== record.id);
     if (Array.isArray(state.serverResults)) {
@@ -578,6 +625,7 @@
   // ---------------------------------------------------------------------------
 
   function openSetup(step = 1) {
+    ensurePanelStyles();
     closeSelectionUi();
     closeMini();
     state.setup.open = true;

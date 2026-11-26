@@ -405,15 +405,33 @@ async function main() {
     }
   }
   const verMatch = /\/\/\s*@version\s+([^\s]+)/.exec(customUserscript);
-  const version = verMatch ? verMatch[1].trim() : '1.2.2';
+  const version = verMatch ? verMatch[1].trim() : '1.4.0';
   const sizeBytes = Buffer.byteLength(customUserscript, 'utf8');
   const updatedAt = Date.now();
+  let releaseChangelog = `自动构建并发布 NCF v${version}`;
+  const updateNoteFile = path.join(ROOT, 'updates', `v${version}.md`);
+  if (fs.existsSync(updateNoteFile)) {
+    const rawMd = fs.readFileSync(updateNoteFile, 'utf8').trim();
+    if (rawMd) releaseChangelog = rawMd;
+  }
+  let prevHistory = [];
+  try {
+    const oldMetaResp = await fetch(`${CF_API}/accounts/${accountId}/storage/kv/namespaces/${kvId}/values/${encodeURIComponent('release:meta')}`, {
+      headers: { Authorization: `Bearer ${cfApiToken}` }
+    });
+    if (oldMetaResp.ok) {
+      const oldMeta = JSON.parse(await oldMetaResp.text());
+      if (Array.isArray(oldMeta?.history)) {
+        prevHistory = oldMeta.history.filter((h) => h && h.version !== version);
+      }
+    }
+  } catch (_) {}
   const metaPayload = {
     version,
     updatedAt,
-    changelog: `自动构建并发布 NCF v${version}`,
+    changelog: releaseChangelog,
     size: sizeBytes,
-    history: [{ version, updatedAt, changelog: `自动构建并发布 NCF v${version}`, size: sizeBytes }]
+    history: [{ version, updatedAt, changelog: releaseChangelog, size: sizeBytes }, ...prevHistory].slice(0, 15)
   };
 
   const putKvRaw = async (key, textVal) => {
