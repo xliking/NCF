@@ -4,7 +4,7 @@
 // @namespace    https://github.com/xliking/Notion_Quick_Capture
 // @homepage     https://github.com/xliking/Notion_Quick_Capture
 // @supportURL   https://github.com/xliking/Notion_Quick_Capture/issues
-// @version      1.4.1
+// @version      1.4.2
 // @updateURL    https://nqc.mcxlike.com/notion-quick-capture.user.js
 // @downloadURL  https://nqc.mcxlike.com/notion-quick-capture.user.js
 // @description  NCF（Notion × Cloudflare）一体化网页知识与云端效率工作台：网页划词存入 Notion、网页任意区域框选多模态（图表转表格 / 公式转 LaTeX / Canvas 识别）、临时/永久原位高亮、断点续读书签、零配置 Cloudflare 免费 AI 流式问答与向量 RAG、R2 永久图床管理、CF 临时邮箱全自动接码填表流、全部设置加密云端持久化、Cron 多渠道定时推送与每日日报、阅后即焚短链及 Obsidian/飞书/企微/TG/Anki 联动。
@@ -56,7 +56,7 @@
   const APP = Object.freeze({
     name: 'NCF',
     shortName: 'NCF',
-    version: '1.4.1',
+    version: '1.4.2',
     defaultUpdateOrigin: 'https://nqc.mcxlike.com',
     notionVersion: '2022-06-28',
     apiBase: 'https://api.notion.com/v1',
@@ -21999,12 +21999,18 @@
       }
       const merged = Array.from(map.values()).slice(0, 100);
       const active = state.config.cf?.mailActiveAddress || merged[0]?.address || '';
-      saveConfig({
-        cf: Object.assign({}, state.config.cf, {
-          mailAddresses: merged,
-          mailActiveAddress: active
-        })
-      });
+      const prevAddrs = Array.isArray(state.config.cf?.mailAddresses) ? state.config.cf.mailAddresses : [];
+      const changed = active !== (state.config.cf?.mailActiveAddress || '')
+        || merged.length !== prevAddrs.length
+        || merged.some((m, i) => m.address !== String(prevAddrs[i]?.address || prevAddrs[i] || '').toLowerCase());
+      if (changed) {
+        saveConfig({
+          cf: Object.assign({}, state.config.cf, {
+            mailAddresses: merged,
+            mailActiveAddress: active
+          })
+        }, { fromCloudSync: true });
+      }
       state.cfRuntime.mailAddrsLoaded = true;
     } catch (_) {
       // Ignore if older worker
@@ -22270,6 +22276,54 @@
     }
   }
 
+  function notifyIncomingMailMessage(msg) {
+    if (!msg?.id || state.cfRuntime.mailSeenIds[msg.id]) return false;
+    state.cfRuntime.mailSeenIds[msg.id] = true;
+    if (msg.code) {
+      toast(L(`收到验证码：${msg.code}（${truncate(msg.subject || '新邮件', 18)}）`, `OTP Code: ${msg.code}`), {
+        type: 'success',
+        duration: 9000,
+        actionLabel: L('复制验证码', 'Copy code'),
+        onAction: () => {
+          copyText(msg.code);
+          toast(L(`验证码 ${msg.code} 已复制`, 'OTP copied'), { type: 'success' });
+        }
+      });
+    } else if (msg.verifyUrl) {
+      toast(L(`收到验证邮件：${truncate(msg.subject || '点击打开验证链接', 22)}`, 'Verification link received'), {
+        type: 'success',
+        duration: 9000,
+        actionLabel: L('打开验证链接', 'Verify'),
+        onAction: () => openExternal(msg.verifyUrl)
+      });
+    }
+    return true;
+  }
+
+  async function pollTempMailLatestSilent() {
+    const address = String(state.cfRuntime.mailInboxAddress || state.config.cf?.mailActiveAddress || '').trim().toLowerCase();
+    if (!address || !cfWorkerReady()) return;
+    try {
+      const res = await cfWorkerRequest('GET', `/api/mail/latest?address=${encodeURIComponent(address)}&since=1`, undefined, { timeout: 10000 });
+      const msg = res?.hasMail ? res.message : null;
+      if (!msg?.id) return;
+      const prevCount = state.cfRuntime.mailCounts[address] || { count: 0, latestSubject: '', latestCode: '', latestAt: 0 };
+      const isNew = notifyIncomingMailMessage(msg);
+      if (Number(msg.receivedAt || 0) > Number(prevCount.latestAt || 0)) {
+        state.cfRuntime.mailCounts[address] = {
+          count: Math.max(1, Number(prevCount.count || 0) + (isNew ? 1 : 0)),
+          latestSubject: msg.subject || prevCount.latestSubject || '',
+          latestCode: msg.code || prevCount.latestCode || '',
+          latestAt: Number(msg.receivedAt || 0)
+        };
+        if (state.view === 'settings' && (state.settingsPage === 'cf-mail' || state.settingsPage === 'cf-mail-inbox')) {
+          refreshSettingsView();
+        }
+        if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+      }
+    } catch (_) {}
+  }
+
   function startTempMailAutoPoll() {
     clearInterval(tempMailPollTimer);
     if (!cfWorkerReady() || !getSavedMailAddresses().length || state.config.cf?.mailAutoPoll === false) return;
@@ -22283,12 +22337,30 @@
       if (!state.panelOpen && typeof document.hasFocus === 'function' && !document.hasFocus()) return;
       const now = Date.now();
       const perf = readPerfState();
-      const isHot = Boolean(state.panelOpen || now < Number(perf.mailBoostUntil || 0));
-      const minGap = isHot ? 13000 : 85000;
+      const inMailInbox = Boolean(state.panelOpen && state.view === 'settings' && state.settingsPage === 'cf-mail-inbox');
+      const inMailOrTools = Boolean(
+        state.panelOpen && (
+          (state.view === 'settings' && (state.settingsPage === 'cf-mail' || state.settingsPage === 'cf-mail-inbox'))
+          || (state.view === 'main' && state.tab === 'tools')
+        )
+      );
+      const inHotWindow = now < Number(perf.mailBoostUntil || 0);
+      // Do NOT poll in the background during normal web browsing (0 KV ops when idle)
+      if (!inMailOrTools && !inHotWindow) return;
+
+      const minGap = inMailInbox ? 15000 : 20000;
       if (now - Number(perf.lastMailPollAt || 0) < minGap) return;
       patchPerfState({ lastMailPollAt: now });
-      refreshTempMailInbox({ silent: true });
-      if (state.panelOpen && (state.tab === 'tools' || state.settingsPage === 'cf-mail')) {
+
+      if (inMailInbox) {
+        // Viewing inbox list directly -> refresh full paginated inbox
+        refreshTempMailInbox({ silent: true });
+      } else {
+        // Hot window or tools/mail overview -> lightweight O(1) KV.get check (0 KV.list!)
+        pollTempMailLatestSilent();
+      }
+      if (inMailOrTools && !inMailInbox && now - Number(perf.lastMailAddrSyncAt || 0) >= 60000) {
+        patchPerfState({ lastMailAddrSyncAt: now });
         syncTempMailAddresses({ silent: true });
       }
     }, 15000);

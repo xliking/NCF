@@ -220,10 +220,57 @@ async function readDigestConfig(kv, env) {
   return parsed;
 }
 
+const CRON_STATE_KEY = 'cron:state';
+
+function defaultCronState() {
+  return {
+    v: 1,
+    nextReminderAt: 0,
+    digestEnabled: false,
+    digestPushTime: '08:30',
+    digestTimezone: 'Asia/Shanghai',
+    digestLastSentDate: '',
+    nextDropExpireAt: 0
+  };
+}
+
+async function readCronState(kv) {
+  if (!kv) return null;
+  try {
+    const raw = await kv.get(CRON_STATE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      return Object.assign(defaultCronState(), parsed);
+    }
+  } catch (_) {}
+  return null;
+}
+
+async function patchCronState(kv, updater) {
+  if (!kv) return;
+  try {
+    const current = (await readCronState(kv)) || defaultCronState();
+    const next = typeof updater === 'function'
+      ? Object.assign({}, current, updater(current) || {})
+      : Object.assign({}, current, updater || {});
+    if (JSON.stringify(next) !== JSON.stringify(current)) {
+      await kv.put(CRON_STATE_KEY, JSON.stringify(next));
+    }
+  } catch (_) {}
+}
+
 async function writeDigestConfig(kv, cfg, env) {
   const secret = String(env.AUTH_TOKEN || '').trim();
+  const digestMeta = {
+    digestEnabled: Boolean(cfg.enabled),
+    digestPushTime: String(cfg.pushTime || '08:30'),
+    digestTimezone: String(cfg.timezone || 'Asia/Shanghai'),
+    digestLastSentDate: String(cfg.lastSentDate || '')
+  };
   if (!secret) {
     await kv.put('digest:config', JSON.stringify(cfg));
+    await patchCronState(kv, digestMeta);
     return;
   }
   const secretFields = {
@@ -249,6 +296,7 @@ async function writeDigestConfig(kv, cfg, env) {
     secretsEnvelope
   };
   await kv.put('digest:config', JSON.stringify(stored));
+  await patchCronState(kv, digestMeta);
 }
 
 async function extractNotionTokenFromStoredSettings(kv, env) {
@@ -324,6 +372,7 @@ async function listSavedMailAddresses(kv) {
     map.set(addr, {
       address: addr,
       createdAt: Number(k.metadata?.createdAt) || Date.now(),
+      metaCount: Number.isFinite(Number(k.metadata?.count)) ? Number(k.metadata.count) : 0,
       metaLatestSubject: k.metadata?.latestSubject || '',
       metaLatestCode: k.metadata?.latestCode || '',
       metaLatestAt: Number(k.metadata?.latestAt) || 0
@@ -2688,6 +2737,11 @@ export default {
               { metadata: safeKvMeta(idxSummary) }
             );
             await kv.put(`drop:item:${dropId}`, JSON.stringify(record), kvOpts);
+            if (expiresAt > 0) {
+              await patchCronState(kv, (cur) => ({
+                nextDropExpireAt: cur.nextDropExpireAt > 0 ? Math.min(cur.nextDropExpireAt, expiresAt) : expiresAt
+              }));
+            }
             return jsonResponse({
               ok: true,
               item: Object.assign({}, idxSummary, {
@@ -2753,6 +2807,11 @@ export default {
           { metadata: safeKvMeta(record) }
         );
         await kv.put(`drop:item:${dropId}`, JSON.stringify(record), kvOpts);
+        if (expiresAt > 0) {
+          await patchCronState(kv, (cur) => ({
+            nextDropExpireAt: cur.nextDropExpireAt > 0 ? Math.min(cur.nextDropExpireAt, expiresAt) : expiresAt
+          }));
+        }
 
         return jsonResponse({
           ok: true,
@@ -2836,40 +2895,24 @@ export default {
         });
       }
 
-      // [#4] Temp Mail Endpoints (Lock-free per-message & per-address KV keys + legacy fallback)
+      // [#4] Temp Mail Endpoints (Lock-free per-message & per-address KV keys + metadata fast-path)
       if (path === '/api/mail/addresses' && method === 'GET') {
         const kv = requireKV(env);
         const savedList = await listSavedMailAddresses(kv);
-        const enriched = await Promise.all(
-          savedList.slice(0, 50).map(async (entry) => {
-            const addr = String(entry.address || '').trim().toLowerCase();
-            if (!addr) return null;
-            const [msgKeys, legacyBoxRaw] = await Promise.all([
-              kvListAll(kv, `mail:msg:${addr}:`, 100),
-              kv.get(`mail:box:${addr}`)
-            ]);
-            let legacyMsgs = [];
-            if (legacyBoxRaw) {
-              try { legacyMsgs = JSON.parse(legacyBoxRaw); } catch (_) { legacyMsgs = []; }
-            }
-            const seenIds = new Set(msgKeys.map((k) => k.metadata?.id || k.name.split(':').pop()));
-            const extraLegacy = Array.isArray(legacyMsgs) ? legacyMsgs.filter((m) => m?.id && !seenIds.has(m.id)) : [];
-            const topKeyMeta = msgKeys[0]?.metadata || null;
-            const topLegacy = extraLegacy[0] || legacyMsgs[0] || null;
-            const latestFromMeta = topKeyMeta && (!topLegacy || (Number(topKeyMeta.receivedAt) || 0) >= (Number(topLegacy.receivedAt) || 0))
-              ? topKeyMeta
-              : topLegacy;
-            return {
-              address: addr,
-              createdAt: entry.createdAt || Date.now(),
-              count: msgKeys.length + extraLegacy.length,
-              latestSubject: latestFromMeta?.subject || entry.metaLatestSubject || '',
-              latestCode: latestFromMeta?.code || entry.metaLatestCode || '',
-              latestAt: Number(latestFromMeta?.receivedAt || entry.metaLatestAt || 0)
-            };
-          })
-        );
-        return jsonResponse({ ok: true, addresses: enriched.filter(Boolean) });
+        // Use KV key metadata directly (1 KV.list total instead of N+1 per-address KV.list fan-out)
+        const enriched = savedList.slice(0, 50).map((entry) => {
+          const addr = String(entry.address || '').trim().toLowerCase();
+          if (!addr) return null;
+          return {
+            address: addr,
+            createdAt: entry.createdAt || Date.now(),
+            count: Number(entry.metaCount) || (entry.metaLatestAt ? 1 : 0),
+            latestSubject: entry.metaLatestSubject || '',
+            latestCode: entry.metaLatestCode || '',
+            latestAt: Number(entry.metaLatestAt || 0)
+          };
+        }).filter(Boolean);
+        return jsonResponse({ ok: true, addresses: enriched });
       }
 
       // 1. 生成临时邮箱 (`POST /api/mail/address`)
@@ -2886,8 +2929,8 @@ export default {
         const createdAt = Date.now();
         await Promise.all([
           kv.put(`mail:active:${address}`, JSON.stringify({ address, createdAt }), { expirationTtl: 604800 }),
-          kv.put(`mail:addr:${address}`, JSON.stringify({ address, createdAt }), {
-            metadata: safeKvMeta({ address, createdAt })
+          kv.put(`mail:addr:${address}`, JSON.stringify({ address, createdAt, count: 0 }), {
+            metadata: safeKvMeta({ address, createdAt, count: 0 })
           })
         ]);
         const nextAddresses = (await listSavedMailAddresses(kv)).map((x) => ({ address: x.address, createdAt: x.createdAt }));
@@ -2903,6 +2946,7 @@ export default {
         await Promise.all([
           kv.delete(`mail:addr:${address}`),
           kv.delete(`mail:active:${address}`),
+          kv.delete(`mail:latest:${address}`),
           deleteAllMailKeysForAddress(kv, address)
         ]);
         const legacyRaw = await kv.get('mail:addresses');
@@ -2923,15 +2967,26 @@ export default {
         });
       }
 
-      // 2. 获取最新一封邮件 (`GET /api/mail/latest`)
+      // 2. 获取最新一封邮件 (`GET /api/mail/latest`) — O(1) single KV.get fast-path (0 KV.list!)
       if (path === '/api/mail/latest' && method === 'GET') {
         const kv = requireKV(env);
         const address = String(url.searchParams.get('address') || '').trim().toLowerCase();
         if (!address) return jsonResponse({ ok: false, error: '缺少必填参数 address（目标邮箱地址）' }, 400);
         const since = Number(url.searchParams.get('since') || 0);
-        const list = await listMailboxMessages(kv, address, 10);
-        const filtered = since > 0 ? list.filter((m) => Number(m?.receivedAt || 0) > since) : list;
-        const latest = filtered[0] || null;
+        let latest = null;
+        const latestRaw = await kv.get(`mail:latest:${address}`);
+        if (latestRaw) {
+          try {
+            const parsedLatest = JSON.parse(latestRaw);
+            if (parsedLatest && (since <= 0 || Number(parsedLatest.receivedAt || 0) > since)) {
+              latest = parsedLatest;
+            }
+          } catch (_) {}
+        } else if (since <= 0) {
+          // Legacy fallback only when caller didn't pass `since` (newly generated OTP polling always passes `since > 0`)
+          const list = await listMailboxMessages(kv, address, 10);
+          latest = list[0] || null;
+        }
         return jsonResponse({
           ok: true,
           address,
@@ -2975,12 +3030,49 @@ export default {
         const address = String(url.searchParams.get('address') || body.address || '').trim().toLowerCase();
         const msgId = String(url.searchParams.get('id') || body.id || '').trim();
         if (!address) return jsonResponse({ ok: false, error: '缺少 address 参数（目标邮箱地址）' }, 400);
+        const syncAddrSummary = async (msgs) => {
+          let createdAt = Date.now();
+          try {
+            const existingRaw = await kv.get(`mail:addr:${address}`);
+            if (existingRaw) {
+              const existing = JSON.parse(existingRaw);
+              if (Number(existing?.createdAt) > 0) createdAt = Number(existing.createdAt);
+            }
+          } catch (_) {}
+          const top = msgs[0] || null;
+          const tasks = [
+            kv.put(`mail:addr:${address}`, JSON.stringify({
+              address,
+              createdAt,
+              updatedAt: Date.now(),
+              count: msgs.length
+            }), {
+              expirationTtl: 604800 * 4,
+              metadata: safeKvMeta({
+                address,
+                createdAt,
+                count: msgs.length,
+                latestSubject: top?.subject || '',
+                latestCode: top?.code || '',
+                latestAt: Number(top?.receivedAt || 0)
+              })
+            })
+          ];
+          if (top) {
+            tasks.push(kv.put(`mail:latest:${address}`, JSON.stringify(top), { expirationTtl: 604800 }));
+          } else {
+            tasks.push(kv.delete(`mail:latest:${address}`));
+          }
+          await Promise.all(tasks);
+        };
         if (!msgId) {
           await deleteAllMailKeysForAddress(kv, address);
+          await syncAddrSummary([]);
           return jsonResponse({ ok: true, address, cleared: true, remaining: 0, messages: [] });
         }
         const { deletedCount } = await deleteAllMailKeysForAddress(kv, address, msgId);
         const remainingMsgs = await listMailboxMessages(kv, address, 100);
+        await syncAddrSummary(remainingMsgs);
         return jsonResponse({
           ok: true,
           address,
@@ -3070,6 +3162,9 @@ export default {
             targetChannels: enabledNames
           })
         });
+        await patchCronState(kv, (cur) => ({
+          nextReminderAt: cur.nextReminderAt > 0 ? Math.min(cur.nextReminderAt, item.dueAt) : item.dueAt
+        }));
         return jsonResponse({ ok: true, reminder: item, targetChannels: enabledNames });
       }
 
@@ -3088,6 +3183,11 @@ export default {
           } catch (_) {}
         }
         const remaining = await listAllReminders(kv);
+        const nextDue = remaining.reduce((min, r) => {
+          const d = Number(r?.dueAt || 0);
+          return d > 0 && (min === 0 || d < min) ? d : min;
+        }, 0);
+        await patchCronState(kv, { nextReminderAt: nextDue });
         return jsonResponse({ ok: true, reminders: remaining });
       }
 
@@ -3584,6 +3684,18 @@ export default {
         receivedAt: Date.now()
       };
 
+      let prevCreatedAt = item.receivedAt;
+      let prevCount = 0;
+      try {
+        const existingAddrRaw = await env.KV.get(`mail:addr:${toAddress}`);
+        if (existingAddrRaw) {
+          const parsedAddr = JSON.parse(existingAddrRaw);
+          if (Number(parsedAddr?.createdAt) > 0) prevCreatedAt = Number(parsedAddr.createdAt);
+          if (Number.isFinite(Number(parsedAddr?.count))) prevCount = Math.max(0, Number(parsedAddr.count));
+        }
+      } catch (_) {}
+      const nextCount = prevCount + 1;
+
       const invTs = makeMailInvTs(item.receivedAt);
       const msgMeta = safeKvMeta({
         id: item.id,
@@ -3603,11 +3715,20 @@ export default {
           expirationTtl: 604800,
           metadata: msgMeta
         }),
-        env.KV.put(`mail:addr:${toAddress}`, JSON.stringify({ address: toAddress, updatedAt: item.receivedAt }), {
+        env.KV.put(`mail:latest:${toAddress}`, JSON.stringify(item), {
+          expirationTtl: 604800
+        }),
+        env.KV.put(`mail:addr:${toAddress}`, JSON.stringify({
+          address: toAddress,
+          createdAt: prevCreatedAt,
+          updatedAt: item.receivedAt,
+          count: nextCount
+        }), {
           expirationTtl: 604800 * 4,
           metadata: safeKvMeta({
             address: toAddress,
-            createdAt: item.receivedAt,
+            createdAt: prevCreatedAt,
+            count: nextCount,
             latestSubject: item.subject,
             latestCode: item.code,
             latestAt: item.receivedAt
@@ -3619,90 +3740,145 @@ export default {
     }
   },
 
-  // [#5 & #6] Cron Trigger Handler (Schedule: `* * * * *` — 1-minute precision)
+  // [#5 & #6] Cron Trigger Handler (Schedule: `* * * * *` — 1-minute precision, O(1) KV.get gatekeeper)
   async scheduled(_event, env) {
     if (!env.KV) return;
     const now = Date.now();
 
-    // 1. Process due timed reminders (#5) — lock-free per-item scan via KV metadata
-    try {
-      const remKeys = await kvListAll(env.KV, 'rem:item:', 250);
-      for (const k of remKeys) {
-        const metaDue = Number(k.metadata?.dueAt || 0);
-        if (metaDue > now) continue;
-        const rawItem = await env.KV.get(k.name);
-        if (!rawItem) continue;
-        const rem = JSON.parse(rawItem);
-        if (Number(rem.dueAt) > now) continue;
-        try {
-          await dispatchNotifications(rem.channels || {}, {
-            title: rem.title || '⏰ 定时推送',
-            body: rem.formattedBody || rem.body || rem.title,
-            url: rem.url || ''
-          }, env);
-          await env.KV.delete(k.name);
-        } catch (err) {
-          if ((rem.retries || 0) < 2) {
-            const nextDue = now + 60 * 1000;
-            const retryItem = Object.assign({}, rem, { retries: (rem.retries || 0) + 1, dueAt: nextDue });
-            await env.KV.put(k.name, JSON.stringify(retryItem), {
-              metadata: safeKvMeta(Object.assign({}, k.metadata || {}, { id: rem.id, dueAt: nextDue }))
-            });
-          } else {
-            await env.KV.delete(k.name);
-          }
-        }
-      }
+    // Fast gatekeeper: 1 single KV.get when idle -> 0 KV.list, 0 KV.put, 0 R2.list!
+    const existingCronState = await readCronState(env.KV);
+    const isFirstInit = !existingCronState;
+    const nextState = existingCronState ? Object.assign({}, existingCronState) : defaultCronState();
 
-      // Legacy fallback for pre-v1.4.0 `reminders:list`
-      const rawList = await env.KV.get('reminders:list');
-      if (rawList) {
-        const list = JSON.parse(rawList);
-        const due = list.filter((item) => item.dueAt <= now);
-        if (due.length) {
-          const remaining = list.filter((item) => item.dueAt > now);
-          for (const rem of due) {
-            try {
-              await dispatchNotifications(rem.channels || {}, {
-                title: rem.title || '⏰ 定时推送',
-                body: rem.formattedBody || rem.body || rem.title,
-                url: rem.url || ''
-              }, env);
-            } catch (_) {
-              if ((rem.retries || 0) < 2) {
-                remaining.push(Object.assign({}, rem, { retries: (rem.retries || 0) + 1, dueAt: now + 60 * 1000 }));
-              }
+    const needReminders = isFirstInit || (Number(nextState.nextReminderAt) > 0 && Number(nextState.nextReminderAt) <= now);
+    const needDrops = isFirstInit || (Number(nextState.nextDropExpireAt) > 0 && Number(nextState.nextDropExpireAt) <= now);
+    let needDigest = isFirstInit;
+    if (!needDigest && nextState.digestEnabled) {
+      const { date, hm } = localDateTimeParts(nextState.digestTimezone || 'Asia/Shanghai');
+      needDigest = nextState.digestLastSentDate !== date && hm >= String(nextState.digestPushTime || '08:30');
+    }
+
+    if (!needReminders && !needDigest && !needDrops) {
+      return;
+    }
+
+    // 1. Process due timed reminders (#5) — lock-free per-item scan via KV metadata
+    if (needReminders) {
+      try {
+        let minRemainingDue = 0;
+        const trackDue = (ts) => {
+          const n = Number(ts || 0);
+          if (n > 0 && (minRemainingDue === 0 || n < minRemainingDue)) minRemainingDue = n;
+        };
+
+        const remKeys = await kvListAll(env.KV, 'rem:item:', 250);
+        for (const k of remKeys) {
+          const metaDue = Number(k.metadata?.dueAt || 0);
+          if (metaDue > now) {
+            trackDue(metaDue);
+            continue;
+          }
+          const rawItem = await env.KV.get(k.name);
+          if (!rawItem) continue;
+          const rem = JSON.parse(rawItem);
+          if (Number(rem.dueAt) > now) {
+            trackDue(rem.dueAt);
+            continue;
+          }
+          try {
+            await dispatchNotifications(rem.channels || {}, {
+              title: rem.title || '⏰ 定时推送',
+              body: rem.formattedBody || rem.body || rem.title,
+              url: rem.url || ''
+            }, env);
+            await env.KV.delete(k.name);
+          } catch (err) {
+            if ((rem.retries || 0) < 2) {
+              const nextDue = now + 60 * 1000;
+              const retryItem = Object.assign({}, rem, { retries: (rem.retries || 0) + 1, dueAt: nextDue });
+              await env.KV.put(k.name, JSON.stringify(retryItem), {
+                metadata: safeKvMeta(Object.assign({}, k.metadata || {}, { id: rem.id, dueAt: nextDue }))
+              });
+              trackDue(nextDue);
+            } else {
+              await env.KV.delete(k.name);
             }
           }
-          if (remaining.length) await env.KV.put('reminders:list', JSON.stringify(remaining));
-          else await env.KV.delete('reminders:list');
         }
+
+        // Legacy fallback for pre-v1.4.0 `reminders:list`
+        const rawList = await env.KV.get('reminders:list');
+        if (rawList) {
+          const list = JSON.parse(rawList);
+          const due = list.filter((item) => item.dueAt <= now);
+          let remaining = list.filter((item) => item.dueAt > now);
+          if (due.length) {
+            for (const rem of due) {
+              try {
+                await dispatchNotifications(rem.channels || {}, {
+                  title: rem.title || '⏰ 定时推送',
+                  body: rem.formattedBody || rem.body || rem.title,
+                  url: rem.url || ''
+                }, env);
+              } catch (_) {
+                if ((rem.retries || 0) < 2) {
+                  remaining.push(Object.assign({}, rem, { retries: (rem.retries || 0) + 1, dueAt: now + 60 * 1000 }));
+                }
+              }
+            }
+            if (remaining.length) await env.KV.put('reminders:list', JSON.stringify(remaining));
+            else await env.KV.delete('reminders:list');
+          }
+          for (const rem of remaining) trackDue(rem?.dueAt);
+        }
+        nextState.nextReminderAt = minRemainingDue;
+      } catch (err) {
+        console.error('[NQC Cron] Reminder error:', err);
       }
-    } catch (err) {
-      console.error('[NQC Cron] Reminder error:', err);
     }
 
     // 2. Process Daily AI Knowledge Digest (#6) — ONLY when `config.enabled === true`!
-    try {
-      const cfg = await readDigestConfig(env.KV, env);
-      if (cfg && cfg.enabled === true) {
-        const { date, hm } = localDateTimeParts(cfg.timezone || 'Asia/Shanghai');
-        const targetHm = String(cfg.pushTime || '08:30');
-        if (cfg.lastSentDate !== date && hm >= targetHm) {
-          cfg.lastSentDate = date;
-          await writeDigestConfig(env.KV, cfg, env);
-          await generateAndSendDigest(cfg, env, { force: false });
+    if (needDigest) {
+      try {
+        const cfg = await readDigestConfig(env.KV, env);
+        nextState.digestEnabled = Boolean(cfg?.enabled);
+        nextState.digestPushTime = String(cfg?.pushTime || '08:30');
+        nextState.digestTimezone = String(cfg?.timezone || 'Asia/Shanghai');
+        nextState.digestLastSentDate = String(cfg?.lastSentDate || '');
+        if (cfg && cfg.enabled === true) {
+          const { date, hm } = localDateTimeParts(cfg.timezone || 'Asia/Shanghai');
+          const targetHm = String(cfg.pushTime || '08:30');
+          if (cfg.lastSentDate !== date && hm >= targetHm) {
+            cfg.lastSentDate = date;
+            nextState.digestLastSentDate = date;
+            await writeDigestConfig(env.KV, cfg, env);
+            await generateAndSendDigest(cfg, env, { force: false });
+          }
         }
+      } catch (err) {
+        console.error('[NQC Cron] Digest error:', err);
       }
-    } catch (err) {
-      console.error('[NQC Cron] Digest error:', err);
     }
 
     // 3. Physically clean up expired R2 Airdrop files (`drops/*`)
-    try {
-      await cleanupExpiredDrops(env);
-    } catch (err) {
-      console.error('[NQC Cron] Drop cleanup error:', err);
+    if (needDrops) {
+      try {
+        const activeDrops = await cleanupExpiredDrops(env);
+        let minDropExpire = 0;
+        for (const d of (Array.isArray(activeDrops) ? activeDrops : [])) {
+          const exp = Number(d?.expiresAt || 0);
+          if (exp > 0 && (minDropExpire === 0 || exp < minDropExpire)) minDropExpire = exp;
+        }
+        nextState.nextDropExpireAt = minDropExpire;
+      } catch (err) {
+        console.error('[NQC Cron] Drop cleanup error:', err);
+      }
+    }
+
+    if (isFirstInit || JSON.stringify(nextState) !== JSON.stringify(existingCronState)) {
+      try {
+        await env.KV.put(CRON_STATE_KEY, JSON.stringify(nextState));
+      } catch (_) {}
     }
   }
 };
