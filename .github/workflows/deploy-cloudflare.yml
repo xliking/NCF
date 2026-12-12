@@ -1,8 +1,13 @@
-name: 一键部署 NCF 到 Cloudflare
+name: 一键部署与自动追更 NCF 到 Cloudflare
 
 on:
   workflow_dispatch:
     inputs:
+      sync_upstream:
+        description: "部署前自动拉取原作者最新开源代码（仅 Fork 仓库生效）"
+        required: false
+        type: boolean
+        default: true
       worker_name:
         description: "Worker 服务名称（留空则自动识别已有服务或创建 ncf-worker）"
         required: false
@@ -19,6 +24,9 @@ on:
         description: "定时推送检查频率（默认每 5 分钟）"
         required: false
         default: "*/5 * * * *"
+  schedule:
+    # Fork 用户每 12 小时自动检查一次上游仓库是否有新版本；无更新时 2 秒直接跳过（0 Cloudflare/KV 消耗）
+    - cron: "25 */12 * * *"
   push:
     branches:
       - main
@@ -31,20 +39,118 @@ on:
       - "notion-quick-capture.user.js"
       - ".github/workflows/deploy-cloudflare.yml"
 
+permissions:
+  contents: write
+
+concurrency:
+  group: ncf-deploy-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   deploy:
-    name: 自动构建并部署到 Cloudflare
+    name: 自动同步上游并部署到 Cloudflare
     runs-on: ubuntu-latest
+    # 原作者主仓库无需跑定时追更任务；仅在 Fork 仓库响应 schedule
+    if: github.event_name != 'schedule' || github.repository != 'xliking/NCF'
     steps:
       - name: 拉取仓库代码
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: 初始化 Node.js 环境
         uses: actions/setup-node@v4
         with:
           node-version: "20"
 
-      - name: 自动绑定资源并部署 NCF
+      - name: 检查并同步上游开源仓库更新（Fork 自动追更）
+        id: sync
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CURRENT_REPO: ${{ github.repository }}
+          UPSTREAM_REPO: ${{ vars.UPSTREAM_REPO || 'xliking/NCF' }}
+          DISABLE_SYNC: ${{ vars.DISABLE_UPSTREAM_SYNC || 'false' }}
+          INPUT_SYNC: ${{ inputs.sync_upstream }}
+        run: |
+          set -euo pipefail
+          echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+          echo "upstream_commit=" >> "$GITHUB_OUTPUT"
+
+          # 1. 如果是原作者上游仓库本身：直接进入构建与部署
+          if [ "${CURRENT_REPO,,}" = "${UPSTREAM_REPO,,}" ]; then
+            echo "target_commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 2. 如果 Fork 用户显式关闭了上游同步
+          if [ "$DISABLE_SYNC" = "true" ] || { [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_SYNC" = "false" ]; }; then
+            if [ "$EVENT_NAME" = "schedule" ]; then
+              echo "已通过 DISABLE_UPSTREAM_SYNC 关闭定时追更，跳过本次任务。"
+              echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+            fi
+            echo "target_commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 3. 在定时任务或手动触发时拉取上游最新代码
+          if [ "$EVENT_NAME" = "schedule" ] || [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" 2>/dev/null || git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
+            git fetch upstream main --quiet || git fetch upstream master --quiet
+            UPSTREAM_REF=FETCH_HEAD
+            UPSTREAM_COMMIT=$(git rev-parse "$UPSTREAM_REF")
+            echo "upstream_commit=${UPSTREAM_COMMIT}" >> "$GITHUB_OUTPUT"
+
+            BEHIND=$(git rev-list --count "HEAD..${UPSTREAM_REF}" || echo "0")
+            echo "检测到上游仓库 (${UPSTREAM_REPO}) 新增提交数: ${BEHIND}"
+
+            if [ "$EVENT_NAME" = "schedule" ] && [ "$BEHIND" = "0" ]; then
+              echo "✓ 当前 Fork 已与原作者最新版本同步，无需重新部署（0 Cloudflare API / KV 消耗）。"
+              echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+              echo "target_commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            if [ "$BEHIND" != "0" ]; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git merge --ff-only "$UPSTREAM_REF" || git merge --no-edit -X theirs "$UPSTREAM_REF" || git reset --hard "$UPSTREAM_REF"
+              node --check cloudflare-worker/worker.js && node tools/build.mjs
+              if ! git diff --quiet notion-quick-capture.user.js; then
+                git add notion-quick-capture.user.js
+                git commit -m "chore(build): auto-bundle notion-quick-capture.user.js [skip ci]"
+              fi
+              if git push origin "HEAD:${GITHUB_REF_NAME}"; then
+                echo "✓ 已将上游最新代码同步写回当前 Fork 仓库分支 (${GITHUB_REF_NAME})"
+              else
+                echo "⚠️ 写回 Fork 分支跳过（将继续把上游最新代码直接部署到你的 Cloudflare Worker）"
+              fi
+            fi
+          fi
+
+          echo "target_commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: 校验语法并打包最新油猴脚本（上游主仓库自动保鲜产物）
+        id: build
+        if: steps.sync.outputs.should_deploy == 'true'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CURRENT_REPO: ${{ github.repository }}
+          UPSTREAM_REPO: ${{ vars.UPSTREAM_REPO || 'xliking/NCF' }}
+        run: |
+          set -euo pipefail
+          node --check cloudflare-worker/worker.js && node tools/build.mjs
+          # 若直接修改了 src/* 但未在本地跑 build.mjs，先自动补交最新单文件产物再推回 origin
+          if [ "$EVENT_NAME" = "push" ] && ! git diff --quiet notion-quick-capture.user.js; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add notion-quick-capture.user.js
+            git commit -m "chore(build): auto-bundle notion-quick-capture.user.js [skip ci]"
+            git push origin "HEAD:${GITHUB_REF_NAME}" || true
+          fi
+          echo "target_commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: 自动绑定资源并部署 NCF 到 Cloudflare
+        if: steps.sync.outputs.should_deploy == 'true'
         env:
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
@@ -53,4 +159,7 @@ jobs:
           CUSTOM_DOMAIN: ${{ inputs.custom_domain || vars.CUSTOM_DOMAIN || '' }}
           MAIL_DOMAIN: ${{ inputs.mail_domain || vars.MAIL_DOMAIN || '' }}
           CRON_SCHEDULE: ${{ inputs.cron_schedule || vars.CRON_SCHEDULE || '*/5 * * * *' }}
+          SKIP_IF_SAME_COMMIT: ${{ github.event_name == 'schedule' && '1' || '0' }}
+          TARGET_COMMIT: ${{ steps.build.outputs.target_commit || steps.sync.outputs.target_commit }}
+          UPSTREAM_COMMIT: ${{ steps.sync.outputs.upstream_commit }}
         run: node tools/auto-deploy-cf.mjs
