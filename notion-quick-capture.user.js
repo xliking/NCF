@@ -2,11 +2,11 @@
 // @name         NCF · Notion × Cloudflare 云端工作台
 // @name:en      NCF · Notion × Cloudflare Workspace
 // @namespace    https://github.com/xliking/Notion_Quick_Capture
-// @homepage     https://github.com/xliking/Notion_Quick_Capture
-// @supportURL   https://github.com/xliking/Notion_Quick_Capture/issues
+// @homepage     https://github.com/xliking/NCF
+// @supportURL   https://github.com/xliking/NCF/issues
 // @version      1.5.8
-// @updateURL    https://raw.githubusercontent.com/xliking/Notion_Quick_Capture/main/notion-quick-capture.user.js
-// @downloadURL  https://raw.githubusercontent.com/xliking/Notion_Quick_Capture/main/notion-quick-capture.user.js
+// @updateURL    https://raw.githubusercontent.com/xliking/NCF/main/notion-quick-capture.user.js
+// @downloadURL  https://raw.githubusercontent.com/xliking/NCF/main/notion-quick-capture.user.js
 // @description  NCF（Notion × Cloudflare）一体化网页知识与云端效率工作台：网页划词存入 Notion、网页任意区域框选多模态（图表转表格 / 公式转 LaTeX / Canvas 识别）、临时/永久原位高亮、断点续读书签、零配置 Cloudflare 免费 AI 流式问答与向量 RAG、R2 永久图床管理、CF 临时邮箱全自动接码填表流、全部设置加密云端持久化、Cron 多渠道定时推送与每日日报、阅后即焚短链及 Obsidian/飞书/企微/TG/Anki 联动。
 // @description:en NCF (Notion × Cloudflare) all-in-one web workspace: capture to Notion, viewport region multimodal capture (chart-to-table / formula-to-LaTeX / Canvas OCR), temp/permanent web highlights, reading bookmarks, zero-config CF Free AI chat & vector RAG, R2 image host gallery, CF Temp Mail full-auto OTP fill flow, encrypted cloud settings sync, Cron multi-channel push & daily digest, burn-after-reading links, and multi-app forwarders.
 // @author       xlike
@@ -58,11 +58,11 @@
     shortName: 'NCF',
     version: '1.5.8',
     defaultUpdateOrigin: '',
-    upstreamRepoSlug: 'xliking/Notion_Quick_Capture',
-    upstreamHeaderUrl: 'https://raw.githubusercontent.com/xliking/Notion_Quick_Capture/main/src/00-header.js',
-    upstreamRawScriptUrl: 'https://raw.githubusercontent.com/xliking/Notion_Quick_Capture/main/notion-quick-capture.user.js',
-    upstreamCodeViewUrl: 'https://github.com/xliking/Notion_Quick_Capture/blob/main/notion-quick-capture.user.js',
-    upstreamUpdatesBaseUrl: 'https://raw.githubusercontent.com/xliking/Notion_Quick_Capture/main/updates',
+    upstreamRepoSlug: 'xliking/NCF',
+    upstreamHeaderUrl: 'https://raw.githubusercontent.com/xliking/NCF/main/src/00-header.js',
+    upstreamRawScriptUrl: 'https://raw.githubusercontent.com/xliking/NCF/main/notion-quick-capture.user.js',
+    upstreamCodeViewUrl: 'https://github.com/xliking/NCF/blob/main/notion-quick-capture.user.js',
+    upstreamUpdatesBaseUrl: 'https://raw.githubusercontent.com/xliking/NCF/main/updates',
     notionVersion: '2022-06-28',
     apiBase: 'https://api.notion.com/v1',
     storageKey: 'nqc.config.v1',
@@ -81,7 +81,7 @@
     hostId: 'nqc-host',
     integrationUrl: 'https://app.notion.com/developers/connections',
     docsUrl: 'https://developers.notion.com/guides/get-started/internal-connections',
-    repoUrl: 'https://github.com/xliking/Notion_Quick_Capture',
+    repoUrl: 'https://github.com/xliking/NCF',
     maxSelection: 6000,
     defaultTheme: 'auto'
   });

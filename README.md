@@ -148,15 +148,15 @@ flowchart LR
 
 如果只需使用网页划词存入 Notion、原位高亮、阅读书签及自定义 OpenAI / 有道翻译，可直接安装单文件脚本，后续自动跟随本仓库更新：
 
-- **一键直装 / 自动更新地址**：[`https://raw.githubusercontent.com/xliking/Notion_Quick_Capture/main/notion-quick-capture.user.js`](https://raw.githubusercontent.com/xliking/Notion_Quick_Capture/main/notion-quick-capture.user.js)
+- **一键直装 / 自动更新地址**：[`https://raw.githubusercontent.com/xliking/NCF/main/notion-quick-capture.user.js`](https://raw.githubusercontent.com/xliking/NCF/main/notion-quick-capture.user.js)
 
 ### 方式三：命令行一键部署
 
 克隆仓库后，在本地执行单条命令即可通过 Cloudflare REST API 自动完成资源发现、创建与部署：
 
 ```bash
-git clone https://github.com/xliking/Notion_Quick_Capture.git
-cd Notion_Quick_Capture
+git clone https://github.com/xliking/NCF.git
+cd NCF
 
 CF_API_TOKEN="<YOUR_CF_API_TOKEN>" \
 AUTH_TOKEN="<YOUR_AUTH_TOKEN>" \

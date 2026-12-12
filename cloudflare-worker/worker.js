@@ -1582,7 +1582,7 @@ function renderSetupOnboardingHTML(origin, env) {
       <span>·</span>
       <a href="/docs">📬 临时邮箱开放 API 文档 (/docs)</a>
       <span>·</span>
-      <a href="https://github.com/xliking/Notion_Quick_Capture" target="_blank" rel="noopener">⭐ GitHub 仓库与文档</a>
+      <a href="https://github.com/xliking/NCF" target="_blank" rel="noopener">⭐ GitHub 仓库与文档</a>
     </div>
   </div>
 
