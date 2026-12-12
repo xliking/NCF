@@ -4,6 +4,7 @@
 
   async function ensureReady(options = {}) {
     if (!state.config.databaseId || !state.config.token) {
+      state.lastEnsureError = null;
       if (!options.silent) openSetup(1);
       return false;
     }
@@ -18,6 +19,7 @@
         state.database = database;
         state.schema = resolveSchema(database);
         state.ready = true;
+        state.lastEnsureError = null;
         state.connectionError = '';
         if (database.title) {
           const title = richTextToPlain(database.title);
@@ -25,6 +27,7 @@
         }
         updateConnectionUi();
       } catch (error) {
+        state.lastEnsureError = error;
         state.connectionError = error.message || L('连接 Notion 失败', 'Failed to connect to Notion');
         state.recordsError = state.connectionError;
         state.connecting = false;
@@ -125,10 +128,16 @@
   }
 
   async function createRecord(typeId, text, source, options = {}) {
-    await ensureReady();
-    if (!state.schema) throw new Error(L('速记库尚未连接', 'Database is not connected'));
+    const ready = await ensureReady();
+    if (!ready || !state.schema) {
+      if (state.lastEnsureError) throw state.lastEnsureError;
+      throw new Error(L('速记库尚未连接', 'Database is not connected'));
+    }
     const type = getType(typeId);
-    const content = type.input ? String(text || '').trim() : '';
+    const rawText = String(text || '');
+    const content = type.input
+      ? (type.id === 'code' ? rawText.replace(/^(?:\r?\n)+|\s+$/g, '') : rawText.trim())
+      : '';
     const hasFile = type.id === 'image' && isFileLike(options.file);
     if (type.input && !content && !hasFile) throw new Error(L('内容不能为空', 'Content cannot be empty'));
 
@@ -137,15 +146,14 @@
       // Strictly upload directly to Notion (keep Notion notes & CF R2 image host completely separate)
       fileUploadId = await uploadFileToNotion(options.file);
     }
-    const contentForRecord = content || (hasFile ? options.file.name : '');
     const tags = Array.isArray(options.tags) ? options.tags : parseTags(options.tags || '');
     const favorite = Boolean(options.favorite);
 
     const baseBlocks = Array.isArray(options.prebuiltBlocks) && options.prebuiltBlocks.length
       ? options.prebuiltBlocks
       : hasFile
-        ? [buildBlock('image', String(options.imageCaption ?? content).slice(0, 200), { fileUploadId, hasUploadedFileName: !content })]
-        : buildBlocks(type.id, contentForRecord, {
+        ? [buildBlock('image', String(options.imageCaption ?? content).slice(0, 200), { fileUploadId, hasUploadedFileName: false })]
+        : buildBlocks(type.id, content, {
             language: options.language || state.composer.language || 'plain text',
             checked: Boolean(options.checked)
           });
@@ -153,7 +161,7 @@
       ? baseBlocks.concat(options.extraBlocks)
       : baseBlocks;
 
-    const { properties } = propertyPayload(state.schema, type, contentForRecord, source, {
+    const { properties } = propertyPayload(state.schema, type, content, source, {
       language: options.language || state.composer.language || 'plain text',
       checked: Boolean(options.checked),
       fileName: hasFile ? options.file.name : '',
@@ -196,7 +204,7 @@
     }
 
     let record = recordFromPage(page, state.schema);
-    if (!record.content) record.content = contentForRecord;
+    if (!record.content && content) record.content = content;
     if (!record.title) record.title = noteTitle(type, content, source, { fileName: hasFile ? options.file.name : '' });
     if (!record.url) record.url = page.url || '';
     if (!record.createdAt) record.createdAt = new Date().toISOString();
@@ -225,33 +233,28 @@
   }
 
   async function appendToRecord(targetRecord, typeId, text, options = {}) {
-    await ensureReady();
-    if (!state.schema || !targetRecord?.id) throw new Error(L('未找到可追加的速记', 'Target note not found'));
+    const ready = await ensureReady();
+    if (!ready || !state.schema) {
+      if (state.lastEnsureError) throw state.lastEnsureError;
+      throw new Error(L('速记库尚未连接', 'Database is not connected'));
+    }
+    if (!targetRecord?.id) throw new Error(L('未找到可追加的速记', 'Target note not found'));
     const type = getType(typeId);
-    const content = type.input ? String(text || '').trim() : '';
+    const rawText = String(text || '');
+    const content = type.input
+      ? (type.id === 'code' ? rawText.replace(/^(?:\r?\n)+|\s+$/g, '') : rawText.trim())
+      : '';
     const hasFile = type.id === 'image' && isFileLike(options.file);
     if (type.input && !content && !hasFile) throw new Error(L('内容不能为空', 'Content cannot be empty'));
 
     let fileUploadId = '';
-    let r2ImageUrl = '';
-    const useR2 = hasFile && state.config.cf?.r2Enabled && typeof cfWorkerReady === 'function' && cfWorkerReady();
     if (hasFile) {
-      if (useR2) {
-        const uploaded = await uploadFileToCFR2(options.file);
-        r2ImageUrl = uploaded.url;
-      } else {
-        fileUploadId = await uploadFileToNotion(options.file);
-      }
+      fileUploadId = await uploadFileToNotion(options.file);
     }
-    const contentForRecord = r2ImageUrl
-      ? (content ? `${r2ImageUrl}\n${content}` : r2ImageUrl)
-      : (content || (hasFile ? `[${options.file.name}]` : ''));
 
     const blocks = hasFile
-      ? (r2ImageUrl
-          ? [buildBlock('image', contentForRecord)]
-          : [buildBlock('image', content, { fileUploadId, hasUploadedFileName: !content })])
-      : buildBlocks(type.id, contentForRecord, {
+      ? [buildBlock('image', String(options.imageCaption ?? content).slice(0, 200), { fileUploadId, hasUploadedFileName: false })]
+      : buildBlocks(type.id, content, {
           language: options.language || state.composer.language || 'plain text',
           checked: Boolean(options.checked)
         });
@@ -260,7 +263,7 @@
 
     if (hasFile) {
       try {
-        const previewUrl = r2ImageUrl || trackObjectUrl(URL.createObjectURL(options.file));
+        const previewUrl = trackObjectUrl(URL.createObjectURL(options.file));
         const prevUrls = cachedRecordImages(targetRecord);
         state.mediaCache[targetRecord.id] = {
           urls: [...prevUrls, previewUrl],
@@ -272,7 +275,7 @@
     }
 
     const existing = findRecordById(targetRecord.id) || targetRecord;
-    const mergedContent = [String(existing.content || '').trim(), contentForRecord].filter(Boolean).join('\n\n');
+    const mergedContent = [String(existing.content || '').trim(), content].filter(Boolean).join('\n\n');
     const incomingTags = Array.isArray(options.tags) ? options.tags : parseTags(options.tags || '');
     const mergedTags = [...new Set([...recordTagsOf(existing), ...incomingTags])].slice(0, 12);
 
@@ -313,24 +316,31 @@
     });
     renderRecords();
     updateConnectionUi();
+    if (typeof scheduleRagIndexSync === 'function') scheduleRagIndexSync([updated]);
     return updated;
   }
 
   async function updateRecord(record, typeId, text, source, options = {}) {
-    await ensureReady();
-    if (!state.schema) throw new Error(L('速记库尚未连接', 'Database is not connected'));
+    const ready = await ensureReady();
+    if (!ready || !state.schema) {
+      if (state.lastEnsureError) throw state.lastEnsureError;
+      throw new Error(L('速记库尚未连接', 'Database is not connected'));
+    }
     const type = getType(typeId);
-    const content = type.input ? String(text || '').trim() : '';
+    const rawText = String(text || '');
+    const content = type.input
+      ? (type.id === 'code' ? rawText.replace(/^(?:\r?\n)+|\s+$/g, '') : rawText.trim())
+      : '';
 
-    const children = await state.api.retrieveBlockChildren(record.id, { pageSize: 100 });
+    const children = await state.api.retrieveAllBlockChildren(record.id);
     const existing = (children.results || []).filter((item) => !item.archived && !item.in_trash);
     const primary = existing.find((item) => item.type === type.id) || null;
-    const oldPrimary = existing.find((item) => item.type === record.typeId) || null;
+    const primaryImgType = primary?.type === 'image' ? primary.image?.type : '';
 
     // Hosted Notion image block: text is caption rather than an external URL
     const isHostedImageEdit =
       type.id === 'image' &&
-      Boolean(primary && primary.type === 'image' && primary.image?.type === 'file') &&
+      Boolean(primary && (primaryImgType === 'file' || primaryImgType === 'file_upload')) &&
       !safeUrl(firstLine(content));
 
     if (type.input && !content && !isHostedImageEdit) {
@@ -353,10 +363,19 @@
         'bulleted_list_item', 'numbered_list_item', 'to_do',
         'quote', 'callout', 'code', 'equation'
       ]);
-      // Preserve Notion-hosted image/file blocks when editing text notes so attachments are never lost
+      // Preserve attached image/file blocks when editing non-image/non-file notes so attachments are never lost
       const editableBlocks = existing.filter((item) => {
-        if (type.id !== 'image' && (item.type === 'image' || item.type === 'file') && item[item.type]?.type === 'file') {
-          return false;
+        if (type.id !== 'image' && item.type === 'image') {
+          const imgObj = item.image;
+          if (imgObj?.type === 'file' || imgObj?.type === 'file_upload' || imgObj?.type === 'external') {
+            return false;
+          }
+        }
+        if (type.id !== 'file' && item.type === 'file') {
+          const fileObj = item.file;
+          if (fileObj?.type === 'file' || fileObj?.type === 'file_upload') {
+            return false;
+          }
         }
         return true;
       });
@@ -372,40 +391,36 @@
         commonPatchCount += 1;
       }
 
-      // 1. Patch matching leading blocks in-place (3-way concurrency)
-      if (commonPatchCount > 0) {
-        let patchCursor = 0;
-        const patchWorker = async () => {
-          while (patchCursor < commonPatchCount) {
-            const idx = patchCursor++;
-            const bType = desiredBlocks[idx].type;
-            await state.api.updateBlock(editableBlocks[idx].id, {
-              [bType]: desiredBlocks[idx][bType]
-            });
-          }
-        };
-        await Promise.all([patchWorker(), patchWorker(), patchWorker()]);
+      // 1. Patch matching leading blocks sequentially (avoids sibling 409 conflict_error)
+      for (let idx = 0; idx < commonPatchCount; idx += 1) {
+        const bType = desiredBlocks[idx].type;
+        await state.api.updateBlock(editableBlocks[idx].id, {
+          [bType]: desiredBlocks[idx][bType]
+        });
       }
 
-      // 2. Delete obsolete or type-changed trailing blocks before appending replacements
       const toDelete = editableBlocks.slice(commonPatchCount);
-      if (toDelete.length > 0) {
-        let delCursor = 0;
-        const delWorker = async () => {
-          while (delCursor < toDelete.length) {
-            const blk = toDelete[delCursor++];
-            try {
-              await state.api.deleteBlock(blk.id);
-            } catch (_) {}
-          }
-        };
-        await Promise.all([delWorker(), delWorker(), delWorker()]);
-      }
-
-      // 3. Append any remaining new blocks in chunks of 100
       const toAppend = desiredBlocks.slice(commonPatchCount);
-      if (toAppend.length > 0) {
+      const deleteObsoleteBlocks = async () => {
+        for (const blk of toDelete) {
+          try {
+            await state.api.deleteBlock(blk.id);
+          } catch (err) {
+            if (err?.status !== 404) throw err;
+          }
+        }
+      };
+
+      // 2. When replacing all blocks (commonPatchCount === 0), append new blocks BEFORE deleting old ones
+      // so existing content is never lost if Notion rejects the new block payload.
+      if (commonPatchCount === 0 && toAppend.length > 0) {
         await appendBlocksInChunks(record.id, toAppend);
+        await deleteObsoleteBlocks();
+      } else {
+        await deleteObsoleteBlocks();
+        if (toAppend.length > 0) {
+          await appendBlocksInChunks(record.id, toAppend);
+        }
       }
       if (type.id === 'image') delete state.mediaCache[record.id];
     }
@@ -497,7 +512,8 @@
   }
 
   function blockUpdatePayload(typeId, text, options = {}) {
-    const content = String(text || '').trim();
+    const rawText = String(text ?? '');
+    const content = typeId === 'code' ? rawText.replace(/^(?:\r?\n)+|\s+$/g, '') : rawText.trim();
     const rich = parseInline(content);
     if (typeId === 'code') {
       return {
@@ -551,21 +567,32 @@
     }
   }
 
-  async function undoDeleteRecord(record, originalIndex = 0) {
+  async function undoDeleteRecord(record, restorePos = {}) {
+    const rawIndex = typeof restorePos === 'number' ? restorePos : (restorePos?.rawIndex ?? 0);
+    const serverIndex = typeof restorePos === 'object' && restorePos !== null ? (restorePos.serverIndex ?? -1) : -1;
     try {
       if (!state.api) state.api = new NotionAPI(state.config.token);
       await state.api.updatePage(record.id, { archived: false });
-      if (!state.records.some((item) => item.id === record.id)) {
+      if (rawIndex >= 0 && !state.records.some((item) => item.id === record.id)) {
         const next = state.records.slice();
-        const insertAt = clamp(originalIndex, 0, next.length);
+        const insertAt = clamp(rawIndex, 0, next.length);
         next.splice(insertAt, 0, record);
         state.records = next;
+      }
+      if (serverIndex >= 0 && Array.isArray(state.serverResults) && !state.serverResults.some((item) => item.id === record.id)) {
+        const nextServer = state.serverResults.slice();
+        const insertServerAt = clamp(serverIndex, 0, nextServer.length);
+        nextServer.splice(insertServerAt, 0, record);
+        state.serverResults = nextServer;
       }
       saveCache({
         records: state.records.slice(0, 60),
         fetchedAt: Date.now(),
         databaseId: state.config.databaseId
       });
+      if (typeof scheduleRagIndexSync === 'function') {
+        scheduleRagIndexSync([record]);
+      }
       renderRecords();
       updateConnectionUi();
       toast(L('已恢复速记', 'Note restored'), { type: 'success' });
@@ -576,7 +603,10 @@
 
   async function deleteRecordWithUndo(record) {
     if (!record) return;
-    const originalIndex = Math.max(0, state.records.findIndex((item) => item.id === record.id));
+    const rawIndex = state.records.findIndex((item) => item.id === record.id);
+    const serverIndex = Array.isArray(state.serverResults)
+      ? state.serverResults.findIndex((item) => item.id === record.id)
+      : -1;
     state.records = state.records.filter((item) => item.id !== record.id);
     if (Array.isArray(state.serverResults)) {
       state.serverResults = state.serverResults.filter((item) => item.id !== record.id);
@@ -596,19 +626,36 @@
     try {
       if (!state.api) state.api = new NotionAPI(state.config.token);
       await state.api.updatePage(record.id, { archived: true });
-      if (typeof revokeShareLinksForRecord === 'function') {
-        revokeShareLinksForRecord(record.id).catch(() => {});
+      if (typeof scheduleRagIndexSync === 'function') {
+        scheduleRagIndexSync([], [record.id]);
       }
+      let undone = false;
+      const shareRevokeTimer = setTimeout(() => {
+        if (!undone && typeof revokeShareLinksForRecord === 'function') {
+          revokeShareLinksForRecord(record.id).catch(() => {});
+        }
+      }, 7200);
       toast(L('已移到 Notion 回收站', 'Moved to Notion Trash'), {
         type: 'success',
         timeout: 7000,
         actionLabel: L('撤销', 'Undo'),
-        onAction: () => undoDeleteRecord(record, originalIndex)
+        onAction: () => {
+          undone = true;
+          clearTimeout(shareRevokeTimer);
+          return undoDeleteRecord(record, { rawIndex, serverIndex });
+        }
       });
     } catch (error) {
-      const restored = state.records.slice();
-      restored.splice(clamp(originalIndex, 0, restored.length), 0, record);
-      state.records = restored;
+      if (rawIndex >= 0 && !state.records.some((item) => item.id === record.id)) {
+        const restored = state.records.slice();
+        restored.splice(clamp(rawIndex, 0, restored.length), 0, record);
+        state.records = restored;
+      }
+      if (serverIndex >= 0 && Array.isArray(state.serverResults) && !state.serverResults.some((item) => item.id === record.id)) {
+        const restoredServer = state.serverResults.slice();
+        restoredServer.splice(clamp(serverIndex, 0, restoredServer.length), 0, record);
+        state.serverResults = restoredServer;
+      }
       saveCache({
         records: state.records.slice(0, 60),
         fetchedAt: Date.now(),
@@ -656,7 +703,9 @@
     }
     if (!state.config.databaseId) {
       saveConfig({ welcomeDismissed: true });
-      toast(L('随时点击速记按钮，继续连接 Notion', 'Click the capture button anytime to connect Notion'), { type: 'default' });
+      if (!options.silent) {
+        toast(L('随时点击速记按钮，继续连接 Notion', 'Click the capture button anytime to connect Notion'), { type: 'default' });
+      }
     }
     if (options.openPanel && state.config.databaseId) {
       setTimeout(() => openPanel('capture'), 180);
@@ -769,10 +818,11 @@
         <div class="settings-note" style="margin-top:14px">${icon('lock', 10)}<span>Token 仅存储于本机。</span></div>
       `;
     } else if (setup.step === 3) {
+      const safeSetupDbName = escapeHTML(setup.databaseName || L('速记收件箱', 'Quick Capture'));
       body = `
         <button class="setup-back" data-action="setup-back">${icon('chevronLeft', 12)} 返回</button>
         <h1 class="setup-step-title">选择速记存放位置</h1>
-        <p class="setup-step-copy">${L(`选一个已经共享给 Integration 的页面。我会在它下面创建一个「${setup.databaseName || '速记收件箱'}」数据库，每条速记都是独立的 Notion 页面。`, `Choose a page shared with your Integration. A “${setup.databaseName || 'Inbox'}” database will be created inside it.`)}</p>
+        <p class="setup-step-copy">${L(`选一个已经共享给 Integration 的页面。我会在它下面创建一个「${safeSetupDbName}」数据库，每条速记都是独立的 Notion 页面。`, `Choose a page shared with your Integration. A “${safeSetupDbName}” database will be created inside it.`)}</p>
         <div class="page-search">
           <div class="search-field">
             ${icon('search', 15)}
@@ -950,14 +1000,30 @@
     setup.pagesError = '';
     renderSetupPageList();
     try {
-      const response = await state.api.search('', {
-        filter: { property: 'object', value: 'page' },
-        pageSize: 100
-      });
-      const pages = (response.results || [])
-        .filter((page) => page.object === 'page' && !page.archived && !page.in_trash)
-        .filter((page) => page.parent?.type !== 'database_id')
-        .filter((page) => titleOfPage(page) !== APP.notionConfigTitle);
+      const pages = [];
+      const seenIds = new Set();
+      let cursor = '';
+      let pageNum = 0;
+      while (pageNum < 4) {
+        const response = await state.api.search('', {
+          filter: { property: 'object', value: 'page' },
+          pageSize: 100,
+          startCursor: cursor || undefined
+        });
+        const batch = (response.results || [])
+          .filter((page) => page.object === 'page' && !page.archived && !page.in_trash)
+          .filter((page) => page.parent?.type !== 'database_id')
+          .filter((page) => titleOfPage(page) !== APP.notionConfigTitle);
+        for (const page of batch) {
+          if (!seenIds.has(page.id)) {
+            seenIds.add(page.id);
+            pages.push(page);
+          }
+        }
+        pageNum += 1;
+        if (pages.length >= 20 || !response.has_more || !response.next_cursor) break;
+        cursor = response.next_cursor;
+      }
       setup.pages = pages;
       if (setup.selectedPage) {
         const fresh = pages.find((page) => page.id === setup.selectedPage.id);

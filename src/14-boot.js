@@ -2,7 +2,29 @@
   // Boot, Menu Commands & Public API
   // ---------------------------------------------------------------------------
 
+  const bootTimers = [];
+
+  function scheduleBootTimer(fn, delay) {
+    const id = setTimeout(() => {
+      const idx = bootTimers.indexOf(id);
+      if (idx >= 0) bootTimers.splice(idx, 1);
+      if (!state.mounted) return;
+      fn();
+    }, delay);
+    bootTimers.push(id);
+    return id;
+  }
+
   function unmountCurrentInstance(preserveUi = true, extra = {}) {
+    while (bootTimers.length) {
+      try { clearTimeout(bootTimers.pop()); } catch (_) {}
+    }
+    if (!state.mounted) {
+      delete window.__NQC_UNMOUNT__;
+      delete window.__NQC_LOADED__;
+      delete window.__NQC_READY__;
+      return;
+    }
     try {
       if (preserveUi) {
         window.__NQC_HOTSWAP_STATE__ = {
@@ -18,10 +40,14 @@
       saveDraftNow('composer');
       if (state.edit) saveDraftNow('edit');
     } catch (_) {}
+    try { if (typeof stopAIRequest === 'function') stopAIRequest(); } catch (_) {}
+    try { state.selectionTranslate?.abortCurrent?.(); } catch (_) {}
     try { lifecycleController?.abort(); } catch (_) {}
     try { clearInterval(tempMailPollTimer); } catch (_) {}
     try { if (typeof stopAutoOtpFillFlow === 'function') stopAutoOtpFillFlow(); } catch (_) {}
     try { if (typeof cancelRegionCapture === 'function') cancelRegionCapture(); } catch (_) {}
+    try { clearTimeout(selectionPillTimer); } catch (_) {}
+    try { clearTimeout(orbTooltipTimer); } catch (_) {}
     try { clearTimeout(autoCloudPushTimer); } catch (_) {}
     try { clearTimeout(draftTimer); } catch (_) {}
     try { if (typeof teardownStorageSync === 'function') teardownStorageSync(); } catch (_) {}
@@ -38,6 +64,7 @@
 
   function restorePostUpgradeUiState() {
     let snap = window.__NQC_HOTSWAP_STATE__ || null;
+    let fromReload = false;
     delete window.__NQC_HOTSWAP_STATE__;
     if (!snap && typeof sessionStorage !== 'undefined') {
       try {
@@ -46,7 +73,11 @@
           sessionStorage.removeItem('nqc:reopen_after_update');
           const parsed = JSON.parse(raw);
           if (parsed && Date.now() - Number(parsed.at || 0) < 60000) {
-            snap = Object.assign({ panelOpen: true, upgradedTo: APP.version }, parsed);
+            const didUpgrade = !parsed.version || compareSemver(APP.version, String(parsed.version)) >= 0;
+            snap = Object.assign({ panelOpen: true }, parsed, {
+              upgradedTo: didUpgrade ? APP.version : ''
+            });
+            fromReload = true;
           }
         }
       } catch (_) {}
@@ -56,17 +87,21 @@
       openPanel(snap.tab || 'capture', { allowDisconnected: true });
       if (snap.view === 'settings') {
         if (snap.settingsPage) {
-          state.settingsNavStack = Array.isArray(snap.settingsNavStack) && snap.settingsNavStack.length
-            ? snap.settingsNavStack
+          const savedNavStack = Array.isArray(snap.settingsNavStack) && snap.settingsNavStack.length
+            ? snap.settingsNavStack.slice()
             : ['__SETTINGS_ROOT__'];
           openCFSettingsPage(snap.settingsPage);
+          state.settingsNavStack = savedNavStack;
         } else {
           openSettings();
         }
       }
     }
     if (snap.upgradedTo && !snap.silentToast) {
-      toast(L(`🎉 已自动热升级至 v${APP.version}（无需手动刷新页面）`, `🎉 Live-upgraded to v${APP.version} without page reload!`), {
+      const msg = fromReload
+        ? L(`🎉 已同步升级至 v${APP.version}`, `🎉 Updated to v${APP.version}!`)
+        : L(`🎉 已自动热升级至 v${APP.version}（无需手动刷新页面）`, `🎉 Live-upgraded to v${APP.version} without page reload!`);
+      toast(msg, {
         type: 'success',
         timeout: 4500
       });
@@ -81,17 +116,48 @@
       try {
         const hotBundle = storage.get(APP.hotBundleKey, null);
         if (hotBundle?.code && hotBundle?.version && compareSemver(String(hotBundle.version), APP.version) > 0) {
-          window.__NQC_BOOT_FROM_HOT__ = true;
-          const bootedNew = tryHotSwapWithCode(hotBundle.code, hotBundle.version, { silent: true });
-          window.__NQC_BOOT_FROM_HOT__ = false;
-          if (bootedNew?.ok) return;
+          let originValid = true;
+          if (hotBundle.sourceKind !== 'github' && hotBundle.origin) {
+            const rawSavedCfg = storage.get(APP.storageKey, null);
+            const storedWorkerOrigin = normalizeWorkerBase(rawSavedCfg?.cf?.workerUrl || APP.defaultUpdateOrigin || '');
+            if (storedWorkerOrigin && normalizeWorkerBase(hotBundle.origin) !== storedWorkerOrigin) {
+              originValid = false;
+            }
+          }
+          if (originValid) {
+            const prevHotswapSnap = window.__NQC_HOTSWAP_STATE__;
+            if (!state.mounted) {
+              delete window.__NQC_LOADED__;
+            }
+            window.__NQC_BOOT_FROM_HOT__ = true;
+            const bootedNew = tryHotSwapWithCode(hotBundle.code, hotBundle.version, { silent: true });
+            window.__NQC_BOOT_FROM_HOT__ = false;
+            if (bootedNew?.ok && window.__NQC_LOADED__) return;
+            window.__NQC_LOADED__ = true;
+            if (prevHotswapSnap !== undefined) {
+              window.__NQC_HOTSWAP_STATE__ = prevHotswapSnap;
+            } else {
+              delete window.__NQC_HOTSWAP_STATE__;
+            }
+            if (typeof ensureFreshLifecycleSignal === 'function') {
+              ensureFreshLifecycleSignal();
+            }
+          }
         }
       } catch (_) {
         window.__NQC_BOOT_FROM_HOT__ = false;
+        window.__NQC_LOADED__ = true;
+        if (typeof ensureFreshLifecycleSignal === 'function') {
+          ensureFreshLifecycleSignal();
+        }
       }
     }
     if (typeof window.__NQC_UNMOUNT__ === 'function') {
       try { window.__NQC_UNMOUNT__(true); } catch (_) {}
+    }
+    window.__NQC_LOADED__ = true;
+    if (typeof ensureFreshLifecycleSignal === 'function') {
+      ensureFreshLifecycleSignal();
     }
     try {
       state.config = loadConfig();
@@ -101,6 +167,7 @@
       state.composer.type = getType(state.config.lastUsedType || 'paragraph').id;
       state.composer.language = 'plain text';
       state.mini.highlightColor = state.config.highlightColor || 'yellow';
+      state.imgTranslate.target = state.config.imgTranslateTarget || 'en';
       restoreComposerDraft();
       state.setup.token = state.config.token || '';
       state.setup.databaseName = state.config.databaseTitle || '速记收件箱';
@@ -109,10 +176,16 @@
       setupStorageSync();
       window.__NQC_UNMOUNT__ = unmountCurrentInstance;
 
-      // Announce highest active version across tabs & clean stale hot bundle if Tampermonkey caught up
+      // Announce highest active version across tabs & clean stale hot bundle only once Tampermonkey itself caught up
       try {
         const hotBundle = storage.get(APP.hotBundleKey, null);
-        if (hotBundle?.version && compareSemver(APP.version, String(hotBundle.version)) >= 0) {
+        const tmVer = typeof GM_info !== 'undefined' ? String(GM_info?.script?.version || '').trim() : '';
+        if (
+          !window.__NQC_BOOT_FROM_HOT__
+          && hotBundle?.version
+          && tmVer
+          && compareSemver(tmVer, String(hotBundle.version)) >= 0
+        ) {
           storage.remove(APP.hotBundleKey);
         }
         const prevHighest = String(storage.get(APP.highestVerKey, '') || '');
@@ -124,12 +197,12 @@
       window.addEventListener('focus', onUpgradeWindowFocusReturn, sigOpt({ passive: true }));
       document.addEventListener('visibilitychange', onUpgradeWindowFocusReturn, sigOpt({ passive: true }));
       restorePostUpgradeUiState();
-      setTimeout(() => {
+      scheduleBootTimer(() => {
         const entry = currentPageStoreEntry();
         if (entry?.highlights?.length) {
           restorePageHighlights();
-          setTimeout(() => restorePageHighlights(), 1150);
-          setTimeout(() => restorePageHighlights(), 2950);
+          scheduleBootTimer(() => restorePageHighlights(), 1150);
+          scheduleBootTimer(() => restorePageHighlights(), 2950);
         }
         refreshPageContextBanners();
         const bm = entry?.bookmark;
@@ -143,23 +216,25 @@
         }
       }, 450);
       startTempMailAutoPoll();
-      setTimeout(async () => {
+      scheduleBootTimer(async () => {
         if (state.config.token && (!cfWorkerReady() || !state.config.databaseId) && typeof pullCFConfigFromNotion === 'function') {
           await pullCFConfigFromNotion(state.config.token, { silent: true });
         } else if (typeof cfWorkerReady === 'function' && cfWorkerReady() && typeof pullAndMergeAutoCloudSettings === 'function') {
           await pullAndMergeAutoCloudSettings({ silent: true, bootAuto: true });
+          if (!state.mounted) return;
           if (state.config.token && !state.config.notionConfigPageId && typeof syncCFConfigToNotion === 'function') {
             syncCFConfigToNotion({ silent: true });
           }
         }
       }, 650);
-      setTimeout(() => {
+      scheduleBootTimer(() => {
         if (typeof checkScriptVersion === 'function') {
           checkScriptVersion({ silent: true });
         }
       }, 900);
-      if (!state.config.databaseId && !state.config.welcomeDismissed && location.pathname !== '/setup') {
-        setTimeout(() => {
+      const isWorkerSetupRoute = () => /^\/(?:setup|guide|init)\/?$/.test(location.pathname || '');
+      if (!state.config.databaseId && !state.config.welcomeDismissed && !isWorkerSetupRoute()) {
+        scheduleBootTimer(() => {
           if (!state.setup.open && !state.panelOpen && document.visibilityState !== 'hidden') {
             openSetup(1);
           }
@@ -169,7 +244,7 @@
         try {
           document.documentElement.setAttribute('data-nqc-ready', '1');
           document.documentElement.setAttribute('data-nqc-version', APP.version);
-          if (location.pathname === '/setup') {
+          if (isWorkerSetupRoute()) {
             const sameWorker = typeof cfWorkerReady === 'function'
               && cfWorkerReady()
               && normalizeWorkerBase(state.config.cf?.workerUrl) === normalizeWorkerBase(location.origin);
@@ -177,24 +252,38 @@
           }
         } catch (_) {}
       };
+      let setupAutoConnectInflight = false;
+      let lastAutoConnectedKey = '';
       const handleSetupAutoConnectPayload = (detail) => {
         const workerUrl = normalizeWorkerBase(detail?.workerUrl || '');
         const workerToken = String(detail?.workerToken || '').trim();
         if (!workerUrl || !workerToken || workerUrl !== normalizeWorkerBase(location.origin)) return;
+        const connectKey = `${workerUrl}|${workerToken}`;
+        if (setupAutoConnectInflight || lastAutoConnectedKey === connectKey) return;
+        setupAutoConnectInflight = true;
         cfWorkerRequest('GET', '/api/ping', undefined, { workerUrl, workerToken })
-          .then(async () => {
-            saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2Enabled: true }) }, { fromCloudSync: true });
+          .then(async (pingRes) => {
+            if (!state.mounted) return;
+            lastAutoConnectedKey = connectKey;
+            const r2Enabled = Boolean(pingRes?.capabilities?.r2 || state.config.cf?.r2Enabled);
+            saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2Enabled }) }, { fromCloudSync: true });
             syncSetupDomFlags();
             await pullAndMergeAutoCloudSettings({ workerUrl, workerToken, onConnect: true, silent: true });
+            if (!state.mounted) return;
             if (state.config.token && typeof syncCFConfigToNotion === 'function') {
               syncCFConfigToNotion({ workerUrl, workerToken, silent: true });
             }
+            if (state.setup?.open) closeSetup({ silent: true });
             openPanel('tools', { allowDisconnected: true });
             renderToolsPane();
             toast(L('🎉 NCF 云端已自动连接成功！免费 AI 与云端设置保存已全部开启', 'NCF Cloud connected automatically!'), { type: 'success', duration: 6000 });
           })
           .catch((err) => {
+            if (!state.mounted) return;
             toast(err.message || L('自动连接验证失败', 'Auto-connect failed'), { type: 'error' });
+          })
+          .finally(() => {
+            setupAutoConnectInflight = false;
           });
       };
       window.addEventListener('ncf:auto-connect', (ev) => {
@@ -257,23 +346,27 @@
 
   function registerMenuCommands() {
     if (typeof GM_registerMenuCommand !== 'function') return;
+    if (window.__NQC_MENU_REGISTERED__) return;
     try {
-      GM_registerMenuCommand(L('打开 / 关闭速记', 'Open / close capture'), () => togglePanel());
-      GM_registerMenuCommand(L('✂️ 框选网页截图识别（图表转表格 / 公式转 LaTeX）', '✂️ Region capture (Chart to Table / Formula to LaTeX)'), () => startRegionCapture('auto'));
-      GM_registerMenuCommand(L('✨ AI 总结当前网页', '✨ Summarize current page'), () => summarizeCurrentPage());
-      GM_registerMenuCommand(L('🌐 开启 / 关闭整页双语对照翻译', '🌐 Toggle bilingual page translation'), () => toggleImmersivePageTranslation());
+      window.__NQC_MENU_REGISTERED__ = true;
+      GM_registerMenuCommand(L('打开 / 关闭速记', 'Open / close capture'), () => window.__NQC__?.togglePanel?.());
+      GM_registerMenuCommand(L('✂️ 框选网页截图识别（图表转表格 / 公式转 LaTeX）', '✂️ Region capture (Chart to Table / Formula to LaTeX)'), () => window.__NQC__?.startRegionCapture?.('auto'));
+      GM_registerMenuCommand(L('✨ AI 总结当前网页', '✨ Summarize current page'), () => window.__NQC__?.summarizeCurrentPage?.());
+      GM_registerMenuCommand(L('🌐 开启 / 关闭整页双语对照翻译', '🌐 Toggle bilingual page translation'), () => window.__NQC__?.toggleImmersivePageTranslation?.());
       GM_registerMenuCommand(L('📦 跨端文件空投箱（R2 扫码快传）', '📦 Cross-device R2 Airdrop'), () => {
-        if (!state.panelOpen) openPanel('tools', { allowDisconnected: true });
-        openCFSettingsPage('cf-drop');
+        window.__NQC__?.openPanel?.('tools', { allowDisconnected: true });
+        window.__NQC__?.openCFSettingsPage?.('cf-drop');
       });
-      GM_registerMenuCommand(L('保存选中文字到 Notion', 'Save selection to Notion'), () => menuSaveSelection());
-      GM_registerMenuCommand(L('翻译选中文字', 'Translate selection'), () => menuTranslateSelection());
-      GM_registerMenuCommand(L('询问 AI', 'Ask AI'), () => menuAskSelection());
-      GM_registerMenuCommand(L('记录当前阅读进度书签', 'Save reading bookmark'), () => saveReadingProgressBookmark());
-      GM_registerMenuCommand(L('打开 CF 临时邮箱', 'Open CF Temp Mail'), () => openTempMailView());
-      GM_registerMenuCommand(L('版本管理 / 检查在线更新', 'Check for updates'), () => openVersionManager());
-      GM_registerMenuCommand(L('屏蔽当前网站', 'Block this site'), () => menuBlockSite());
-    } catch (_) {}
+      GM_registerMenuCommand(L('保存选中文字到 Notion', 'Save selection to Notion'), () => window.__NQC__?.menuSaveSelection?.());
+      GM_registerMenuCommand(L('翻译选中文字', 'Translate selection'), () => window.__NQC__?.menuTranslateSelection?.());
+      GM_registerMenuCommand(L('询问 AI', 'Ask AI'), () => window.__NQC__?.menuAskSelection?.());
+      GM_registerMenuCommand(L('记录当前阅读进度书签', 'Save reading bookmark'), () => window.__NQC__?.saveReadingProgressBookmark?.());
+      GM_registerMenuCommand(L('打开 CF 临时邮箱', 'Open CF Temp Mail'), () => window.__NQC__?.openTempMailView?.());
+      GM_registerMenuCommand(L('版本管理 / 检查在线更新', 'Check for updates'), () => window.__NQC__?.openVersionManager?.());
+      GM_registerMenuCommand(L('屏蔽当前网站', 'Block this site'), () => window.__NQC__?.menuBlockSite?.());
+    } catch (_) {
+      window.__NQC_MENU_REGISTERED__ = false;
+    }
   }
 
   function exposeApi() {
@@ -286,6 +379,7 @@
       closeSetup,
       openSettings,
       openCFSettingsPage,
+      openVersionManager: () => openVersionManager(),
       openTempMailView,
       startAutoOtpFillFlow,
       stopAutoOtpFillFlow,
@@ -318,6 +412,10 @@
       uploadFileToCFDrop,
       uploadTextToCFDrop,
       encodeQrSvg,
+      menuSaveSelection: () => menuSaveSelection(),
+      menuTranslateSelection: () => menuTranslateSelection(),
+      menuAskSelection: () => menuAskSelection(),
+      menuBlockSite: () => menuBlockSite(),
       showMini(text, rect) {
         const safeRect = rect || {
           left: Math.max(24, window.innerWidth / 2 - 120),

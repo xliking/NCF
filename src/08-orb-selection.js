@@ -37,7 +37,9 @@
       state.orb.dragging ||
       state.orb.pointerDown ||
       state.orb.hovered ||
-      state.orb.focused
+      state.orb.menuHovered ||
+      state.orb.focused ||
+      state.orb.menuFocused
     );
   }
 
@@ -110,17 +112,186 @@
     state.orb.centerY = top + ORB.size / 2;
   }
 
+  function getOrbQuickActions() {
+    return Array.isArray(state.config.orbQuickActions)
+      ? state.config.orbQuickActions
+      : [...DEFAULT_ORB_QUICK_ACTIONS];
+  }
+
+  function resolveOrbQuickAction(entry) {
+    if (typeof entry === 'string') {
+      const preset = ORB_QUICK_ACTION_PRESETS.find((item) => item.id === entry);
+      if (!preset) return null;
+      const isBilingualActive = preset.id === 'bilingual-page' && Boolean(state.immersiveTranslate?.active);
+      return {
+        id: preset.id,
+        isCustom: false,
+        icon: preset.icon,
+        label: isBilingualActive
+          ? L(preset.activeLabel || preset.label, preset.enActiveLabel || preset.enLabel)
+          : L(preset.label, preset.enLabel),
+        desc: L(preset.desc, preset.enDesc),
+        active: isBilingualActive
+      };
+    }
+    if (entry && typeof entry === 'object' && entry.id && entry.label) {
+      const isUrl = entry.kind === 'url';
+      return {
+        id: entry.id,
+        isCustom: true,
+        kind: entry.kind,
+        icon: isUrl ? 'external' : 'sparkle',
+        label: entry.label,
+        desc: isUrl ? entry.url : entry.prompt,
+        url: entry.url || '',
+        prompt: entry.prompt || '',
+        active: false
+      };
+    }
+    return null;
+  }
+
+  function renderOrbQuickMenuHtml() {
+    const shortcutLabel = formatShortcut(state.config.shortcuts?.panel || 'alt+shift+n');
+    const titleText = state.config.databaseId
+      ? `${state.config.databaseTitle || L('NCF', 'NCF')} · ${shortcutLabel}`
+      : L('连接 Notion，开始速记', 'Connect Notion to start capturing');
+    const items = getOrbQuickActions().map(resolveOrbQuickAction).filter(Boolean);
+    const listHtml = items.length
+      ? `<div class="orb-menu-list">${items.map((item) => `
+          <button class="orb-menu-item${item.active ? ' active' : ''}" type="button" role="menuitem" data-action="run-orb-quick-action" data-orb-action-id="${escapeAttr(item.id)}" title="${escapeAttr(item.desc || item.label)}">
+            <span class="orb-menu-item-icon">${icon(item.icon, 14)}</span>
+            <span class="orb-menu-item-label" data-i18n-skip>${escapeHTML(item.label)}</span>
+          </button>
+        `).join('')}</div>`
+      : '';
+    return {
+      compact: items.length === 0,
+      html: `
+        <div class="orb-menu-head">
+          <span class="orb-menu-title" data-i18n-skip>${escapeHTML(titleText)}</span>
+          <button class="orb-menu-config" type="button" data-action="open-orb-actions-settings" title="${escapeAttr(L('自定义快捷按钮与排序', 'Customize quick buttons & order'))}" aria-label="${escapeAttr(L('自定义快捷按钮', 'Customize quick buttons'))}">${icon('settings', 13)}</button>
+        </div>
+        ${listHtml}
+      `
+    };
+  }
+
+  async function runCustomPageAIPrompt(titleLabel, customPrompt) {
+    if (!aiConfigReady('general')) {
+      openAISettings('chat');
+      toast(L('请先连接 Cloudflare Worker 或配置 AI 模型', 'Configure AI or CF Worker first'), { type: 'error' });
+      return;
+    }
+    const extracted = typeof extractReadablePageContent === 'function'
+      ? extractReadablePageContent(11500)
+      : { title: document.title || location.hostname, url: location.href, text: String(document.body?.innerText || '').trim().slice(0, 10000) };
+    if (!extracted.text || extracted.text.length < 20) {
+      toast(L('当前页面可提取的正文内容过少', 'Not enough readable content on this page'), { type: 'error' });
+      return;
+    }
+    openAIWorkspace('ask', { text: extracted.text });
+    state.ai.context = {
+      text: extracted.text,
+      title: extracted.title || document.title || location.hostname,
+      url: extracted.url || location.href
+    };
+    const prompt = `${customPrompt}\n\n${L(`网页标题：《${state.ai.context.title}》`, `Webpage title: "${state.ai.context.title}"`)}`;
+    state.ai.messages = [{ role: 'user', content: `✨ ${titleLabel}：${state.ai.context.title}`, fullPrompt: prompt }];
+    await aiRunAnswer({ clearInput: true, overrideUserPrompt: prompt });
+  }
+
+  function runOrbQuickAction(actionId) {
+    hideOrbTooltip();
+    state.orb.hovered = false;
+    state.orb.menuHovered = false;
+    state.orb.focused = false;
+    state.orb.menuFocused = false;
+    applyOrbPosition();
+
+    const entries = getOrbQuickActions();
+    const matched = entries.find((entry) => (typeof entry === 'string' ? entry === actionId : entry?.id === actionId));
+    if (!matched) return;
+
+    if (typeof matched === 'object') {
+      if (matched.kind === 'url') {
+        openExternal(matched.url);
+      } else if (matched.kind === 'ai-prompt') {
+        runCustomPageAIPrompt(matched.label, matched.prompt);
+      }
+      return;
+    }
+
+    switch (matched) {
+      case 'region-ocr-text':
+        startRegionCapture('ocr');
+        break;
+      case 'region-ocr':
+        startRegionCapture('translate');
+        break;
+      case 'region-table':
+        startRegionCapture('table');
+        break;
+      case 'region-latex':
+        startRegionCapture('latex');
+        break;
+      case 'region-auto':
+        startRegionCapture('auto');
+        break;
+      case 'ai-summarize':
+        summarizeCurrentPage();
+        break;
+      case 'bilingual-page':
+        toggleImmersivePageTranslation();
+        break;
+      case 'open-ai-chat':
+        openAIWorkspace('ask');
+        break;
+      case 'open-temp-mail':
+        openTempMailView();
+        break;
+      case 'open-r2-drop':
+        if (!state.panelOpen) openPanel('tools', { allowDisconnected: true });
+        openCFSettingsPage('cf-drop');
+        break;
+      case 'open-r2-gallery':
+        if (!state.panelOpen) openPanel('tools', { allowDisconnected: true });
+        openCFSettingsPage('cf-r2-gallery');
+        break;
+      case 'save-bookmark':
+        saveReadingProgressBookmark();
+        break;
+      case 'new-page':
+        openNewPageDialog();
+        break;
+      case 'open-tools':
+        openPanel('tools', { allowDisconnected: true });
+        break;
+      case 'open-settings':
+        openSettings();
+        break;
+      default:
+        break;
+    }
+  }
+
   function scheduleOrbTooltip(show) {
     clearTimeout(orbTooltipTimer);
     if (!show) {
-      positionOrbTooltip(false);
+      orbTooltipTimer = setTimeout(() => {
+        if (state.orb.hovered || state.orb.menuHovered || state.orb.focused || state.orb.menuFocused) return;
+        positionOrbTooltip(false);
+        if (!state.orb.dragging) applyOrbPosition();
+      }, 210);
       return;
     }
     orbTooltipTimer = setTimeout(() => {
       if (!state.config.showOrb || state.panelOpen || state.orb.dragging) return;
-      if (!ui.orb.matches(':hover') && ui.shadow.activeElement !== ui.orb) return;
+      const activeEl = ui.shadow?.activeElement;
+      const hasFocus = activeEl === ui.orb || Boolean(ui.orbTooltip && activeEl && ui.orbTooltip.contains(activeEl));
+      if (!state.orb.hovered && !state.orb.menuHovered && !hasFocus) return;
       positionOrbTooltip(true);
-    }, 280);
+    }, 140);
   }
 
   function updateOrbVisibility() {
@@ -141,12 +312,13 @@
     const pinned = Boolean(state.config?.panelPinned);
     ui.panel.classList.toggle('pinned', pinned);
     const label = pinned
-      ? L('取消固定（当前已固定在页面，按住顶部栏可任意拖动）', 'Unpin panel (currently pinned & draggable)')
-      : L('固定面板（点击固定在页面，按住顶部可拖动，点击空白处不消失）', 'Pin panel (keep on page & drag freely)');
+      ? L('取消固定（当前可拖动）', 'Unpin panel (draggable)')
+      : L('固定面板 · 按住顶部可拖动', 'Pin panel · Drag top bar');
     ui.root?.querySelectorAll('.pin-btn').forEach((btn) => {
       btn.classList.toggle('pinned', pinned);
       btn.setAttribute('aria-pressed', String(pinned));
-      btn.setAttribute('title', label);
+      btn.setAttribute('data-tip', label);
+      btn.removeAttribute('title');
       btn.setAttribute('aria-label', label);
     });
   }
@@ -317,22 +489,32 @@
     if (!ui.orbTooltip) return;
     if (!show) {
       ui.orbTooltip.classList.remove('show');
+      setInert(ui.orbTooltip, true);
       return;
     }
-    const shortcutLabel = formatShortcut(state.config.shortcuts?.panel || 'alt+shift+n');
-    ui.orbTooltip.textContent = state.config.databaseId
-      ? `${state.config.databaseTitle || L('NCF', 'NCF')} · ${shortcutLabel}`
-      : L('连接 Notion，开始速记', 'Connect Notion to start capturing');
+    const rendered = renderOrbQuickMenuHtml();
+    ui.orbTooltip.innerHTML = rendered.html;
+    ui.orbTooltip.classList.toggle('compact', rendered.compact);
+    setInert(ui.orbTooltip, false);
     ui.orbTooltip.classList.add('show');
-    const orbRect = ui.orb.getBoundingClientRect();
-    const tooltipRect = ui.orbTooltip.getBoundingClientRect();
+
     const viewport = orbViewport();
-    let left = orbRect.left - tooltipRect.width - 9;
-    let top = orbRect.top + (orbRect.height - tooltipRect.height) / 2;
-    if (left < 8) {
-      left = orbRect.right + 9;
+    const orbLeft = Number.isFinite(state.orb.left) ? state.orb.left : ui.orb.getBoundingClientRect().left;
+    const orbTop = Number.isFinite(state.orb.top) ? state.orb.top : ui.orb.getBoundingClientRect().top;
+    const orbWidth = state.orb.width || ORB.size;
+    const orbHeight = state.orb.height || ORB.size;
+    const tooltipRect = ui.orbTooltip.getBoundingClientRect();
+    const gap = 8;
+    const preferRight = state.orb.side === 'left' || (!state.orb.side && orbLeft + orbWidth / 2 < viewport.width / 2);
+    let left = preferRight
+      ? orbLeft + orbWidth + gap
+      : orbLeft - tooltipRect.width - gap;
+    if (left < 8) left = orbLeft + orbWidth + gap;
+    if (left + tooltipRect.width > viewport.width - 8) {
+      left = Math.max(8, orbLeft - tooltipRect.width - gap);
     }
-    top = clamp(top, 8, viewport.height - tooltipRect.height - 8);
+    let top = orbTop + (orbHeight - tooltipRect.height) / 2;
+    top = clamp(top, 8, Math.max(8, viewport.height - tooltipRect.height - 8));
     ui.orbTooltip.style.left = `${Math.round(left)}px`;
     ui.orbTooltip.style.top = `${Math.round(top)}px`;
   }
@@ -547,6 +729,8 @@
     setInert(ui.panel, true);
     applyOrbPosition();
     ui.panel.setAttribute('aria-hidden', 'true');
+    if (typeof closeActionMoreMenu === 'function') closeActionMoreMenu();
+    if (typeof hidePanelTooltip === 'function') hidePanelTooltip(true);
     closeTypeSheet();
     closeSubView();
     closeMini();
@@ -567,6 +751,8 @@
   }
 
   function switchTab(tab, options = {}) {
+    if (typeof closeActionMoreMenu === 'function') closeActionMoreMenu();
+    if (typeof hidePanelTooltip === 'function') hidePanelTooltip(true);
     state.tab = tab === 'records' ? 'records' : tab === 'tools' ? 'tools' : 'capture';
     for (const button of ui.tabs) {
       const active = button.dataset.tab === state.tab;
@@ -593,7 +779,12 @@
 
   function hideOrbTooltip() {
     clearTimeout(orbTooltipTimer);
-    if (ui.orbTooltip) ui.orbTooltip.classList.remove('show');
+    state.orb.menuHovered = false;
+    state.orb.menuFocused = false;
+    if (ui.orbTooltip) {
+      ui.orbTooltip.classList.remove('show');
+      setInert(ui.orbTooltip, true);
+    }
   }
 
   // ---------------------------------------------------------------------------

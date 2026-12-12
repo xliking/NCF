@@ -31,30 +31,66 @@ for (const file of files) {
     if (content.includes('`') || content.includes('${')) {
       throw new Error(`[build] CSS file ${file} must not contain backticks or template expressions.`);
     }
-    const noStringsCss = content.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""');
     let inComment = false;
-    for (let i = 0; i < noStringsCss.length - 1; i += 1) {
-      if (!inComment && noStringsCss[i] === '/' && noStringsCss[i + 1] === '*') {
+    let inSingleQuote = false;
+    let inDoubleQuote = false;
+    let braceDepth = 0;
+    for (let i = 0; i < content.length; i += 1) {
+      const ch = content[i];
+      const next = content[i + 1];
+      if (inComment) {
+        if (ch === '*' && next === '/') {
+          inComment = false;
+          i += 1;
+        }
+        continue;
+      }
+      if (inSingleQuote) {
+        if (ch === '\\') {
+          i += 1;
+        } else if (ch === '\'') {
+          inSingleQuote = false;
+        }
+        continue;
+      }
+      if (inDoubleQuote) {
+        if (ch === '\\') {
+          i += 1;
+        } else if (ch === '"') {
+          inDoubleQuote = false;
+        }
+        continue;
+      }
+      if (ch === '/' && next === '*') {
         inComment = true;
         i += 1;
-      } else if (inComment && noStringsCss[i] === '*' && noStringsCss[i + 1] === '/') {
-        inComment = false;
-        i += 1;
-      } else if (!inComment && noStringsCss[i] === '*' && noStringsCss[i + 1] === '/') {
+        continue;
+      }
+      if (ch === '*' && next === '/') {
         throw new Error(`[build] CSS file ${file} has an unmatched closing '*/' near offset ${i}.`);
+      }
+      if (ch === '\'') {
+        inSingleQuote = true;
+        continue;
+      }
+      if (ch === '"') {
+        inDoubleQuote = true;
+        continue;
+      }
+      if (ch === '{') {
+        braceDepth += 1;
+      } else if (ch === '}') {
+        braceDepth -= 1;
+        if (braceDepth < 0) {
+          throw new Error(`[build] CSS file ${file} has an unmatched closing '}' near offset ${i}.`);
+        }
       }
     }
     if (inComment) {
       throw new Error(`[build] CSS file ${file} has an unclosed '/*' comment.`);
     }
-    const strippedCss = noStringsCss.replace(/\/\*[\s\S]*?\*\//g, '');
-    let braceDepth = 0;
-    for (let i = 0; i < strippedCss.length; i += 1) {
-      if (strippedCss[i] === '{') braceDepth += 1;
-      else if (strippedCss[i] === '}') braceDepth -= 1;
-      if (braceDepth < 0) {
-        throw new Error(`[build] CSS file ${file} has an unmatched closing '}' near offset ${i}.`);
-      }
+    if (inSingleQuote || inDoubleQuote) {
+      throw new Error(`[build] CSS file ${file} has an unclosed ${inSingleQuote ? "'" : '"'} string.`);
     }
     if (braceDepth !== 0) {
       throw new Error(`[build] CSS file ${file} has ${braceDepth} unclosed '{' block(s).`);

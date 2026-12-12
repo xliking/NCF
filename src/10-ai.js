@@ -16,8 +16,46 @@
     en: 'English',
     ja: '日本語',
     ko: '한국어',
-    'zh-tw': '繁體中文'
+    'zh-tw': '繁體中文',
+    fr: 'Français',
+    de: 'Deutsch',
+    es: 'Español',
+    ru: 'Русский'
   });
+
+  const IMG_TRANSLATE_TARGETS = Object.freeze([
+    { id: 'en', label: '译为英语 (English)' },
+    { id: 'zh', label: '译为中文 (简体中文)' },
+    { id: 'auto', label: '智能双向互译（按源语言自动切换）' },
+    { id: 'zh-tw', label: '繁體中文' },
+    { id: 'ko', label: '韩语 (한국어)' },
+    { id: 'fr', label: '法语 (Français)' },
+    { id: 'de', label: '德语 (Deutsch)' },
+    { id: 'es', label: '西班牙语 (Español)' },
+    { id: 'ru', label: '俄语 (Русский)' },
+    { id: 'custom', label: '自定义语言…' }
+  ]);
+
+  const IMG_TRANSLATE_EXTRA_TARGETS = Object.freeze([
+    { id: 'zh-tw', label: '繁體中文' },
+    { id: 'ko', label: '韩语' },
+    { id: 'fr', label: '法语' },
+    { id: 'de', label: '德语' },
+    { id: 'es', label: '西班牙语' },
+    { id: 'ru', label: '俄语' },
+    { id: 'custom', label: '自定义语言…' }
+  ]);
+
+  const IMG_TRANSLATE_PAIR_LANGS = Object.freeze([
+    { id: 'zh', label: '简体中文' },
+    { id: 'en', label: '英语 (English)' },
+    { id: 'zh-tw', label: '繁體中文' },
+    { id: 'ko', label: '韩语' },
+    { id: 'fr', label: '法语' },
+    { id: 'de', label: '德语' },
+    { id: 'es', label: '西班牙语' },
+    { id: 'ru', label: '俄语' }
+  ]);
 
   const YOUDAO_LANGUAGE_CODES = Object.freeze({
     auto: 'auto',
@@ -684,7 +722,11 @@
 
     return (async () => {
       const controller = new AbortController();
-      const connectTimer = setTimeout(() => controller.abort(), 25000);
+      let timedOut = false;
+      const connectTimer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, 25000);
       options.onCancelRegister?.(() => {
         clearTimeout(connectTimer);
         controller.abort();
@@ -699,6 +741,9 @@
         });
       } catch (err) {
         if (err?.name === 'AbortError') {
+          if (timedOut) {
+            throw new Error(L('AI 连接超时，请检查接口地址或网络', 'AI connection timed out'));
+          }
           const aborted = new Error(L('AI 回答已停止', 'Generation stopped'));
           aborted.aborted = true;
           throw aborted;
@@ -708,39 +753,78 @@
         clearTimeout(connectTimer);
       }
       if (!response.ok) {
-        const err = new Error(friendlyAIError(response.status, {}));
+        const errData = await response.json().catch(() => ({}));
+        const err = new Error(friendlyAIError(response.status, errData));
         err.status = response.status;
         throw err;
+      }
+      const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
+      if (contentType.includes('application/json')) {
+        const json = await response.json().catch(() => ({}));
+        let direct = json?.choices?.[0]?.message?.content;
+        if (Array.isArray(direct)) direct = direct.map((part) => part?.text || '').join('');
+        const textOut = String(direct || '').trim();
+        if (textOut) {
+          options.onDelta?.(textOut);
+          return textOut;
+        }
+        throw new Error(L('模型没有返回内容，请换个模型或稍后重试。', 'Model returned an empty response.'));
       }
       if (!response.body || !response.body.getReader) throw new Error('Stream reader unavailable');
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
       let full = '';
+      let sawEventStream = false;
+      const processSSELine = (rawLine) => {
+        const line = rawLine.replace(/\r$/, '');
+        if (!line.startsWith('data:')) return;
+        sawEventStream = true;
+        const data = line.slice(5).trim();
+        if (!data || data === '[DONE]') return;
+        try {
+          const payload = JSON.parse(data);
+          const content = payload.choices?.[0]?.delta?.content;
+          if (content) {
+            full += content;
+            options.onDelta?.(full);
+          }
+        } catch (_) {}
+      };
       try {
         while (true) {
           const { value, done } = await reader.read();
-          if (done) break;
+          if (done) {
+            buffer += decoder.decode();
+            if (buffer.trim()) {
+              for (const remLine of buffer.split('\n')) {
+                if (remLine.trim()) processSSELine(remLine);
+              }
+              if (!sawEventStream && !full && buffer.trim().startsWith('{')) {
+                try {
+                  const json = JSON.parse(buffer.trim());
+                  let direct = json?.choices?.[0]?.message?.content;
+                  if (Array.isArray(direct)) direct = direct.map((part) => part?.text || '').join('');
+                  if (direct) full = String(direct);
+                } catch (_) {}
+              }
+              buffer = '';
+            }
+            break;
+          }
           buffer += decoder.decode(value, { stream: true });
           let index;
           while ((index = buffer.indexOf('\n')) >= 0) {
-            const line = buffer.slice(0, index).replace(/\r$/, '');
+            const rawLine = buffer.slice(0, index);
             buffer = buffer.slice(index + 1);
-            if (!line.startsWith('data:')) continue;
-            const data = line.slice(5).trim();
-            if (!data || data === '[DONE]') continue;
-            try {
-              const payload = JSON.parse(data);
-              const content = payload.choices?.[0]?.delta?.content;
-              if (content) {
-                full += content;
-                options.onDelta?.(full);
-              }
-            } catch (_) {}
+            processSSELine(rawLine);
           }
         }
       } catch (err) {
         if (err?.name === 'AbortError') {
+          if (timedOut) {
+            throw new Error(L('AI 连接超时，请检查接口地址或网络', 'AI connection timed out'));
+          }
           const aborted = new Error(L('AI 回答已停止', 'Generation stopped'));
           aborted.aborted = true;
           throw aborted;
@@ -837,9 +921,94 @@
       return `\u0000${code.length - 1}\u0000`;
     });
     html = html
+      .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a class="ai-md-link" href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
       .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/~~([^~\n]+)~~/g, '<del>$1</del>')
       .replace(/(^|[\s(（])\*([^*\n]+)\*/g, '$1<em>$2</em>');
     return html.replace(/\u0000(\d+)\u0000/g, (_match, index) => `<code>${code[Number(index)] || ''}</code>`);
+  }
+
+  function renderAIMarkdownBlocks(rawSegment) {
+    const lines = String(rawSegment || '').replace(/\r\n?/g, '\n').split('\n');
+    const out = [];
+    let listType = '';
+    let listItems = [];
+    let quoteLines = [];
+    let paraLines = [];
+
+    const flushPara = () => {
+      if (!paraLines.length) return;
+      out.push(`<p class="ai-md-p">${paraLines.map((l) => aiMarkdownInline(escapeHTML(l))).join('<br />')}</p>`);
+      paraLines = [];
+    };
+    const flushList = () => {
+      if (!listItems.length) return;
+      const tag = listType === 'ol' ? 'ol' : 'ul';
+      out.push(`<${tag} class="ai-md-${tag}">${listItems.map((item) => `<li>${aiMarkdownInline(escapeHTML(item))}</li>`).join('')}</${tag}>`);
+      listItems = [];
+      listType = '';
+    };
+    const flushQuote = () => {
+      if (!quoteLines.length) return;
+      out.push(`<blockquote class="ai-md-quote">${quoteLines.map((l) => aiMarkdownInline(escapeHTML(l))).join('<br />')}</blockquote>`);
+      quoteLines = [];
+    };
+    const flushAll = () => {
+      flushPara();
+      flushList();
+      flushQuote();
+    };
+
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) {
+        flushAll();
+        continue;
+      }
+      const hrMatch = /^(?:-{3,}|\*{3,}|_{3,})$/.exec(trimmed);
+      if (hrMatch) {
+        flushAll();
+        out.push('<hr class="ai-md-hr" />');
+        continue;
+      }
+      const headingMatch = /^(#{1,6})\s+(.+?)\s*#*$/.exec(trimmed);
+      if (headingMatch) {
+        flushAll();
+        const level = Math.min(4, Math.max(1, headingMatch[1].length));
+        out.push(`<div class="ai-md-h ai-md-h${level}">${aiMarkdownInline(escapeHTML(headingMatch[2]))}</div>`);
+        continue;
+      }
+      const quoteMatch = /^>\s?(.*)$/.exec(trimmed);
+      if (quoteMatch) {
+        flushPara();
+        flushList();
+        quoteLines.push(quoteMatch[1]);
+        continue;
+      }
+      const ulMatch = /^[-*+•]\s+(.+)$/.exec(trimmed);
+      if (ulMatch) {
+        flushPara();
+        flushQuote();
+        if (listType && listType !== 'ul') flushList();
+        listType = 'ul';
+        listItems.push(ulMatch[1]);
+        continue;
+      }
+      const olMatch = /^\d+[.)]\s+(.+)$/.exec(trimmed);
+      if (olMatch) {
+        flushPara();
+        flushQuote();
+        if (listType && listType !== 'ol') flushList();
+        listType = 'ol';
+        listItems.push(olMatch[1]);
+        continue;
+      }
+      flushList();
+      flushQuote();
+      paraLines.push(rawLine);
+    }
+    flushAll();
+    return out.join('');
   }
 
   function renderAIText(value) {
@@ -849,11 +1018,11 @@
     const pattern = /```([^\n`]*)\n?([\s\S]*?)```/g;
     let match;
     while ((match = pattern.exec(text))) {
-      html += aiMarkdownInline(escapeHTML(text.slice(last, match.index)));
+      html += renderAIMarkdownBlocks(text.slice(last, match.index));
       html += `<pre class="ai-code"><code>${escapeHTML(match[2].replace(/\n$/, ''))}</code></pre>`;
       last = pattern.lastIndex;
     }
-    html += aiMarkdownInline(escapeHTML(text.slice(last)));
+    html += renderAIMarkdownBlocks(text.slice(last));
     return html;
   }
 
@@ -914,16 +1083,17 @@
 
   function aiContextCard() {
     const context = state.ai.context;
-    if (!context?.text) return '';
+    if (!context?.text && !context?.imageDataUrl) return '';
     return `
       <div class="ai-context">
         <div class="ai-context-head">
-          ${icon('quote', 12)}
-          <span class="ctx-title">${escapeHTML(truncate(context.title || '当前网页', 56))}</span>
-          <button class="ai-mini-btn" data-action="ai-copy-context" title="复制原文">${icon('copy', 11)} 复制</button>
+          ${icon(context.imageDataUrl ? 'image' : 'quote', 12)}
+          <span class="ctx-title">${escapeHTML(truncate(context.title || (context.imageDataUrl ? L('当前图片', 'Current image') : '当前网页'), 56))}</span>
+          ${context.text ? `<button class="ai-mini-btn" data-action="ai-copy-context" title="复制原文">${icon('copy', 11)} 复制</button>` : ''}
           <button class="ai-mini-btn" data-action="ai-clear-context" title="移除上下文">${icon('close', 11)} 移除</button>
         </div>
-        <div class="ai-context-text">${escapeHTML(context.text)}</div>
+        ${context.imageDataUrl ? `<div class="ai-context-img-wrap" style="margin-top:6px"><img src="${escapeAttr(context.imageDataUrl)}" alt="" style="max-width:100%;max-height:150px;border-radius:8px;display:block;object-fit:contain;border:1px solid var(--line)" /></div>` : ''}
+        ${context.text ? `<div class="ai-context-text">${escapeHTML(context.text)}</div>` : ''}
       </div>
     `;
   }
@@ -945,11 +1115,11 @@
   function aiHeader(title) {
     return `
       <div class="subview-head">
-        <button class="back-btn" data-action="ai-back" aria-label="返回">${icon('chevronLeft', 17)}</button>
+        <button class="back-btn" data-action="ai-back" data-tip="返回" aria-label="返回">${icon('chevronLeft', 17)}</button>
         <div class="subview-title">${title}</div>
         ${renderPinBtnHtml()}
-        <button class="icon-btn quiet" data-action="open-ai-settings" data-from="chat" title="AI 设置" aria-label="AI 设置">${icon('settings', 15)}</button>
-        <button class="icon-btn quiet" data-action="close-panel" title="关闭" aria-label="关闭">${icon('close', 15)}</button>
+        <button class="icon-btn quiet" data-action="open-ai-settings" data-from="chat" data-tip="AI 设置" aria-label="AI 设置">${icon('settings', 15)}</button>
+        <button class="icon-btn quiet" data-action="close-panel" data-tip="关闭面板" aria-label="关闭面板">${icon('close', 15)}</button>
       </div>
     `;
   }
@@ -1045,11 +1215,16 @@
 
   function aiAskBody() {
     const ai = state.ai;
-    const ready = aiConfigReady('general');
-    const effCfg = aiConfigOf('general');
-    const model = effCfg._viaCFWorker ? `CF · ${shortCFModelLabel(effCfg.model)}` : effCfg.model;
+    const hasImgCtx = Boolean(ai.context?.imageDataUrl);
+    const visionCfgList = hasImgCtx && typeof visionModelConfigs === 'function' ? visionModelConfigs() : [];
+    const ready = aiConfigReady('general') || visionCfgList.length > 0;
+    const effCfg = (hasImgCtx && visionCfgList.length) ? visionCfgList[0] : aiConfigOf('general');
+    const model = effCfg._viaCFWorker
+      ? `CF · ${shortCFModelLabel(effCfg.model)}`
+      : (effCfg.model ? (effCfg.model.startsWith('@cf/') ? shortCFModelLabel(effCfg.model) : effCfg.model) : '');
     const messages = ai.messages || [];
-    const hasContext = Boolean(ai.context?.text);
+    const hasImageContext = hasImgCtx;
+    const hasContext = Boolean(ai.context?.text || hasImageContext);
     let content = '';
 
     if (!ready) {
@@ -1065,18 +1240,24 @@
         </div>
       `;
     } else if (!messages.length && !ai.askBusy) {
-      const prompts = hasContext
-        ? AI_QUICK_PROMPTS
-        : [
-            { label: '写三个标题', labelEn: 'Suggest titles', prompt: '帮我为当前网页内容想三个吸引人的标题。', promptEn: 'Suggest three compelling titles for this page.' },
-            { label: '列一个提纲', labelEn: 'Outline', prompt: '根据当前网页内容，给我一个清晰的写作提纲。', promptEn: 'Give me a clear writing outline based on this page.' },
-            { label: '解释一个概念', labelEn: 'Explain a concept', prompt: '请用通俗的语言解释一个你觉得我会感兴趣的概念。', promptEn: 'Explain an interesting concept in plain language.' }
-          ];
+      const prompts = hasImageContext
+        ? [
+            { label: '详细解读图片', labelEn: 'Explain image', prompt: '请详细解读这张图片里的内容和核心信息。', promptEn: 'Explain this image in detail.' },
+            { label: '提取并翻译文字', labelEn: 'Extract & translate', prompt: '请提取这张图片中的所有文字，并翻译成流畅的中文。', promptEn: 'Extract all text from this image and translate it.' },
+            { label: '提取提示词/要点', labelEn: 'Key points', prompt: '请提炼这张图的关键要点、参数或可复用的内容。', promptEn: 'Summarize the key points or reusable details from this image.' }
+          ]
+        : hasContext
+          ? AI_QUICK_PROMPTS
+          : [
+              { label: '写三个标题', labelEn: 'Suggest titles', prompt: '帮我为当前网页内容想三个吸引人的标题。', promptEn: 'Suggest three compelling titles for this page.' },
+              { label: '列一个提纲', labelEn: 'Outline', prompt: '根据当前网页内容，给我一个清晰的写作提纲。', promptEn: 'Give me a clear writing outline based on this page.' },
+              { label: '解释一个概念', labelEn: 'Explain a concept', prompt: '请用通俗的语言解释一个你觉得我会感兴趣的概念。', promptEn: 'Explain an interesting concept in plain language.' }
+            ];
       content = `
         <div class="ai-empty">
-          <div class="ai-empty-icon">${icon('sparkle', 21)}</div>
-          <div class="ai-empty-title">${hasContext ? L('关于这段内容，想知道什么？', 'What would you like to know?') : L('问点什么', 'Ask anything')}</div>
-          <div class="ai-empty-copy">${hasContext ? L('已带上选中的文字作为上下文，可以直接提问或追问。', 'Selected text is attached as context. Ask a question or follow up.') : L('选中网页文字后再打开，会自动带上上下文。', 'Select text before opening to include it as context.')}</div>
+          <div class="ai-empty-icon">${icon(hasImageContext ? 'image' : 'sparkle', 21)}</div>
+          <div class="ai-empty-title">${hasImageContext ? L('关于这张图片，想问点什么？', 'What would you like to ask about this image?') : hasContext ? L('关于这段内容，想知道什么？', 'What would you like to know?') : L('问点什么', 'Ask anything')}</div>
+          <div class="ai-empty-copy">${hasImageContext ? L('已附上当前图片作为多模态上下文，可直接自由提问或追问。', 'Image attached as multimodal context. Ask anything about it.') : hasContext ? L('已带上选中的文字作为上下文，可以直接提问或追问。', 'Selected text is attached as context. Ask a question or follow up.') : L('选中网页文字后再打开，会自动带上上下文。', 'Select text before opening to include it as context.')}</div>
           <div class="ai-prompts">
             ${!hasContext ? `<button class="ai-prompt" style="border-color:rgba(221,104,72,0.45);background:var(--accent-soft);color:var(--accent-strong);font-weight:650" data-action="ai-summarize-page">${icon('sparkle', 12)} ${L('✨ 总结当前网页', '✨ Summarize this page')}</button>` : ''}
             ${prompts.map((item) => `<button class="ai-prompt" data-action="ai-prompt" data-prompt="${escapeAttr(L(item.prompt, item.promptEn))}">${L(item.label, item.labelEn)}</button>`).join('')}
@@ -1099,7 +1280,7 @@
         : '';
       return `
         <div class="ai-msg assistant">
-          <div class="ai-msg-label">${icon('sparkle', 11)} AI · ${escapeHTML(truncate(model || '已连接', 28))}</div>
+          <div class="ai-msg-label">${icon('sparkle', 11)} AI · ${escapeHTML(truncate(message.modelLabel || model || '已连接', 28))}</div>
           <div class="ai-msg-body">${renderAIText(message.content)}</div>
           ${cites}
           <div class="ai-msg-actions">
@@ -1153,7 +1334,9 @@
           </button>
           ${ready ? `<button class="ai-rag-chip" type="button" data-action="ai-summarize-page" title="${L('自动提取当前网页正文并生成结构化精读总结', 'Extract & summarize current webpage')}">${icon('page', 11)}<span>${L('总结本页', 'Summarize page')}</span></button>` : ''}
         </div>
-        ${effCfg._viaCFWorker ? `
+        ${hasImgCtx && visionCfgList.length ? `
+          <span class="ai-rag-chip on" style="pointer-events:none" data-i18n-skip title="${escapeAttr(L('当前图片上下文使用多模态视觉模型', 'Vision model active for image context'))}">${icon('eye', 11)}<span>${escapeHTML(truncate(model || L('视觉模型', 'Vision'), 28))}</span></span>
+        ` : effCfg._viaCFWorker ? `
           <select class="ai-cf-quick-model" title="${L('切换 Cloudflare 免费 AI 模型', 'Switch Cloudflare free AI model')}" aria-label="Cloudflare 免费模型">
             ${CF_FREE_MODELS.map(([mId, mLabel]) => `<option value="${escapeAttr(mId)}" ${mId === effCfg.model ? 'selected' : ''}>☁️ ${escapeHTML(mLabel.split('（')[0].trim())}</option>`).join('')}
           </select>
@@ -1274,12 +1457,17 @@
       `;
     }).join('');
 
+    const curImgTarget = state.config.imgTranslateTarget || 'en';
+    const curImgCustom = String(state.config.imgTranslateCustomLang || '');
+    const curAutoEnTo = state.config.imgTranslateAutoEnTo || 'zh';
+    const curAutoZhTo = state.config.imgTranslateAutoZhTo || 'en';
+
     ui.subview.innerHTML = `
       <div class="subview-head">
-        <button class="back-btn" data-action="ai-back" aria-label="返回">${icon('chevronLeft', 17)}</button>
+        <button class="back-btn" data-action="ai-back" data-tip="返回" aria-label="返回">${icon('chevronLeft', 17)}</button>
         <div class="subview-title">AI 设置</div>
         <span class="row-badge${count === 2 ? ' on' : ''}">${count}/2</span>
-        <button class="icon-btn quiet" data-action="close-panel" title="关闭">${icon('close', 15)}</button>
+        <button class="icon-btn quiet" data-action="close-panel" data-tip="关闭面板" aria-label="关闭面板">${icon('close', 15)}</button>
       </div>
       <div class="subview-body">
         <div class="ai-settings-note">
@@ -1288,6 +1476,42 @@
         </div>
         <div style="height:10px"></div>
         ${cards}
+        <div class="settings-subhead" style="margin-top:14px">图片与框选翻译默认规则</div>
+        <div class="settings-card">
+          <div class="settings-row" style="flex-wrap:wrap;gap:8px">
+            <div class="row-main">
+              <div class="row-title">默认翻译模式</div>
+              <div class="row-sub">打开框选或图片翻译时默认使用的目标方向</div>
+            </div>
+            <select class="ai-img-trans-target-select r2-sort-select" aria-label="默认翻译模式">
+              ${IMG_TRANSLATE_TARGETS.map((item) => `<option value="${item.id}" ${curImgTarget === item.id ? 'selected' : ''}>${item.label}</option>`).join('')}
+            </select>
+            ${curImgTarget === 'custom' ? `
+              <div style="display:flex;align-items:center;gap:6px;width:100%;padding-top:4px">
+                <input class="ai-img-trans-custom-input blocklist-input" type="text" style="height:30px" placeholder="输入目标语言（如：阿拉伯语）" value="${escapeAttr(curImgCustom)}" />
+                <button type="button" class="tool-btn primary" style="height:30px;padding:0 11px;flex:none" data-action="save-ai-img-trans-custom-lang">保存</button>
+              </div>
+            ` : ''}
+          </div>
+          <div class="settings-row">
+            <div class="row-main">
+              <div class="row-title">英语 / 外语默认译为</div>
+              <div class="row-sub">双向互译模式下识别到英文或外文时的目标语言</div>
+            </div>
+            <select class="ai-img-trans-en-to-select r2-sort-select" aria-label="英语默认译为">
+              ${IMG_TRANSLATE_PAIR_LANGS.map((item) => `<option value="${item.id}" ${curAutoEnTo === item.id ? 'selected' : ''}>${item.label}</option>`).join('')}
+            </select>
+          </div>
+          <div class="settings-row">
+            <div class="row-main">
+              <div class="row-title">中文默认译为</div>
+              <div class="row-sub">双向互译模式下识别到中文时的目标语言</div>
+            </div>
+            <select class="ai-img-trans-zh-to-select r2-sort-select" aria-label="中文默认译为">
+              ${IMG_TRANSLATE_PAIR_LANGS.map((item) => `<option value="${item.id}" ${curAutoZhTo === item.id ? 'selected' : ''}>${item.label}</option>`).join('')}
+            </select>
+          </div>
+        </div>
       </div>
     `;
     if (prevTop > 0) {
@@ -1426,9 +1650,9 @@
 
     ui.subview.innerHTML = `
       <div class="subview-head">
-        <button class="back-btn" data-action="ai-back" aria-label="返回 AI 设置">${icon('chevronLeft', 17)}</button>
+        <button class="back-btn" data-action="ai-back" data-tip="返回 AI 设置" aria-label="返回 AI 设置">${icon('chevronLeft', 17)}</button>
         <div class="subview-title">${meta.title}配置</div>
-        <button class="icon-btn quiet" data-action="close-panel" title="关闭">${icon('close', 15)}</button>
+        <button class="icon-btn quiet" data-action="close-panel" data-tip="关闭面板" aria-label="关闭面板">${icon('close', 15)}</button>
       </div>
       <div class="subview-body">
         <div class="ai-form">
@@ -1473,7 +1697,14 @@
     ai.abortCurrent = null;
     ai.mode = mode === 'translate' ? 'translate' : 'ask';
     ai.view = 'chat';
-    ai.context = selection?.text ? { text: selection.text, title: page.title, url: page.url } : null;
+    ai.context = (selection?.text || selection?.imageDataUrl)
+      ? {
+          text: selection.text || '',
+          imageDataUrl: selection.imageDataUrl || '',
+          title: selection.title || page.title,
+          url: selection.url || page.url
+        }
+      : null;
     ai.source = selection?.text || '';
     const defaultTarget = aiConfigOf('translate').target;
     ai.target = AI_LANGUAGE_NAMES[defaultTarget] ? defaultTarget : 'auto';
@@ -1956,10 +2187,25 @@
   }
 
   function aiQuestionMessages(retrievedNotes = []) {
-    const history = state.ai.messages.slice(-20).map((message) => ({
-      role: message.role,
-      content: message.fullPrompt || message.content
-    }));
+    const imgUrl = state.ai.context?.imageDataUrl || '';
+    let attachedImage = false;
+    const history = state.ai.messages.slice(-20).map((message) => {
+      const textContent = message.fullPrompt || message.content;
+      if (imgUrl && !attachedImage && message.role === 'user') {
+        attachedImage = true;
+        return {
+          role: 'user',
+          content: [
+            { type: 'text', text: textContent },
+            { type: 'image_url', image_url: { url: imgUrl } }
+          ]
+        };
+      }
+      return {
+        role: message.role,
+        content: textContent
+      };
+    });
     return [{ role: 'system', content: aiSystemPrompt(retrievedNotes) }, ...history];
   }
 
@@ -2065,7 +2311,12 @@
     }
     renderAIView();
     try {
-      const config = aiConfigOf('general');
+      const hasImageCtx = Boolean(ai.context?.imageDataUrl);
+      const visionCandidates = hasImageCtx && typeof visionModelConfigs === 'function' ? visionModelConfigs() : [];
+      if (!hasImageCtx && !aiConfigReady('general')) {
+        throw new Error(L(`请先配置${AI_KIND_META.general.title}。`, 'Set up a model first.'));
+      }
+      const candidates = (hasImageCtx && visionCandidates.length) ? visionCandidates : [aiConfigOf('general')];
       let retrievedNotes = [];
       if (state.config.askWithNotes && typeof retrieveRelevantNotesForAI === 'function') {
         const lastUser = [...(ai.messages || [])].reverse().find((m) => m.role === 'user');
@@ -2075,50 +2326,79 @@
       }
       const reqMessages = aiQuestionMessages(retrievedNotes);
       let answer = '';
-      if (state.config.streaming !== false && config.baseUrl) {
+      let activeModelLabel = '';
+      let lastCandidateError = null;
+      for (let cIdx = 0; cIdx < candidates.length; cIdx += 1) {
+        const candidateCfg = candidates[cIdx];
+        ai.streamText = '';
+        const candLabel = candidateCfg._viaCFWorker
+          ? `CF · ${shortCFModelLabel(candidateCfg.model)}`
+          : (candidateCfg.model ? (candidateCfg.model.startsWith('@cf/') ? shortCFModelLabel(candidateCfg.model) : candidateCfg.model) : '');
         try {
-          let lastRender = 0;
-          answer = await aiRequestStreamWithConfig(config, reqMessages, {
-            maxTokens: 1600,
-            onCancelRegister: (fn) => {
-              if (seq === ai.requestSeq) ai.abortCurrent = fn;
-            },
-            onDelta: (text) => {
-              if (seq !== ai.requestSeq) return;
-              ai.streamText = text;
-              const now = Date.now();
-              if (now - lastRender > 55) {
-                lastRender = now;
-                updateAIStreamDom(text);
+          if (state.config.streaming !== false && candidateCfg.baseUrl) {
+            try {
+              let lastRender = 0;
+              answer = await aiRequestStreamWithConfig(candidateCfg, reqMessages, {
+                maxTokens: 1600,
+                onCancelRegister: (fn) => {
+                  if (seq === ai.requestSeq) ai.abortCurrent = fn;
+                },
+                onDelta: (text) => {
+                  if (seq !== ai.requestSeq) return;
+                  ai.streamText = text;
+                  const now = Date.now();
+                  if (now - lastRender > 55) {
+                    lastRender = now;
+                    updateAIStreamDom(text);
+                  }
+                }
+              });
+              if (!answer) throw new Error('Empty stream');
+            } catch (streamError) {
+              if (streamError?.aborted || seq !== ai.requestSeq) return;
+              const errStatus = Number(streamError?.status);
+              // Do not double-retry on HTTP auth/not-found/rate-limit/vision-unsupported errors
+              const skipNonStreamRetry = [401, 403, 404, 415, 422, 429].includes(errStatus)
+                || (errStatus === 400 && hasImageCtx && candidates.length > 1);
+              if (skipNonStreamRetry) {
+                throw streamError;
               }
+              ai.streamText = '';
+              answer = await aiRequestWithConfig(candidateCfg, reqMessages, {
+                maxTokens: 1600,
+                onCancelRegister: (fn) => {
+                  if (seq === ai.requestSeq) ai.abortCurrent = fn;
+                }
+              });
             }
-          });
-          if (!answer) throw new Error('Empty stream');
-        } catch (streamError) {
-          if (streamError?.aborted || seq !== ai.requestSeq) return;
-          // Do not double-retry on 401/403/404/429 HTTP errors where non-streaming will also fail
-          if ([401, 403, 404, 429].includes(Number(streamError?.status))) {
-            throw streamError;
+          } else {
+            answer = await aiRequestWithConfig(candidateCfg, reqMessages, {
+              maxTokens: 1600,
+              onCancelRegister: (fn) => {
+                if (seq === ai.requestSeq) ai.abortCurrent = fn;
+              }
+            });
           }
-          ai.streamText = '';
-          answer = await aiRequest('general', reqMessages, {
-            maxTokens: 1600,
-            onCancelRegister: (fn) => {
-              if (seq === ai.requestSeq) ai.abortCurrent = fn;
-            }
-          });
+          if (answer) {
+            activeModelLabel = candLabel;
+            break;
+          }
+        } catch (candErr) {
+          if (candErr?.aborted || seq !== ai.requestSeq) return;
+          lastCandidateError = candErr;
         }
-      } else {
-        answer = await aiRequest('general', reqMessages, {
-          maxTokens: 1600,
-          onCancelRegister: (fn) => {
-            if (seq === ai.requestSeq) ai.abortCurrent = fn;
-          }
-        });
+      }
+      if (!answer) {
+        throw lastCandidateError || new Error(L('AI 暂时没有回应，请稍后重试。', 'AI did not respond. Try again later.'));
       }
       if (seq !== ai.requestSeq) return;
       const citations = retrievedNotes.map((n) => ({ id: n.id, title: n.title || '速记', typeLabel: n.typeLabel || '' }));
-      ai.messages.push({ role: 'assistant', content: answer, ...(citations.length ? { citations } : {}) });
+      ai.messages.push({
+        role: 'assistant',
+        content: answer,
+        ...(activeModelLabel ? { modelLabel: activeModelLabel } : {}),
+        ...(citations.length ? { citations } : {})
+      });
       notifyAIResult(true);
     } catch (error) {
       if (error?.aborted || seq !== ai.requestSeq) return;
@@ -2144,7 +2424,9 @@
     const activeAskInput = ui.subview?.querySelector('.ai-ask-input');
     const question = String(questionOverride ?? (ai.question || activeAskInput?.value || '')).trim();
     if (!question) return;
-    if (!aiConfigReady('general')) {
+    const hasImgCtx = Boolean(ai.context?.imageDataUrl);
+    const visionCfgList = hasImgCtx && typeof visionModelConfigs === 'function' ? visionModelConfigs() : [];
+    if (!aiConfigReady('general') && !visionCfgList.length) {
       ai.question = question;
       openAISettings('chat');
       return;

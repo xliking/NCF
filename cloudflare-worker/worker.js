@@ -22,7 +22,7 @@
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key, X-NQC-Filename, X-NQC-Content-Type, X-NQC-Version, X-NQC-Changelog, X-NCF-Filename, X-NCF-Content-Type, X-NCF-TTL, X-NCF-Burn, X-NCF-Version, X-NCF-Changelog',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key, X-NQC-Filename, X-NQC-Content-Type, X-NQC-TTL, X-NQC-Burn, X-NQC-Version, X-NQC-Changelog, X-NCF-Filename, X-NCF-Content-Type, X-NCF-TTL, X-NCF-Burn, X-NCF-Version, X-NCF-Changelog',
   'Access-Control-Max-Age': '86400'
 };
 
@@ -50,6 +50,57 @@ function escapeHTML(value) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function safeHttpUrl(u) {
+  const s = String(u || '').trim();
+  return /^https?:\/\//i.test(s) ? s : '';
+}
+
+function safeDecodeURIComponent(val) {
+  if (val == null) return '';
+  try {
+    return decodeURIComponent(String(val));
+  } catch (_) {
+    return String(val || '');
+  }
+}
+
+function sanitizeMailDomain(val) {
+  const cleaned = String(val || '')
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/[/?#].*$/, '')
+    .replace(/^.*@/, '')
+    .replace(/:\d+$/, '')
+    .replace(/^\.+|\.+$/g, '')
+    .toLowerCase();
+  if (!cleaned || cleaned.length > 253) return '';
+  if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(cleaned)) {
+    return '';
+  }
+  return cleaned;
+}
+
+async function getWorkerMailConfig(env) {
+  const envDom = sanitizeMailDomain(env?.MAIL_DOMAIN || '');
+  let stored = null;
+  if (env?.KV) {
+    try {
+      stored = await env.KV.get('mail:config', 'json');
+    } catch (_) {}
+  }
+  const hasStoredDefault = stored && Object.prototype.hasOwnProperty.call(stored, 'defaultDomain');
+  const storedDefault = sanitizeMailDomain(stored?.defaultDomain || '');
+  const defaultDomain = hasStoredDefault ? (storedDefault || envDom) : envDom;
+  const rawDomains = Array.isArray(stored?.domains) ? stored.domains : [];
+  const hasStoredDomains = Array.isArray(stored?.domains);
+  const domains = [...new Set([
+    defaultDomain,
+    ...rawDomains.map(sanitizeMailDomain),
+    ...(!hasStoredDomains && envDom ? [envDom] : [])
+  ].filter(Boolean))].slice(0, 30);
+  return { defaultDomain, domains };
 }
 
 async function sha256Hex(input) {
@@ -175,31 +226,48 @@ async function decryptWorkerObject(envelope, secret) {
 function safeKvMeta(metaObj) {
   // Cloudflare KV limits metadata JSON to <= 1024 bytes
   if (!metaObj || typeof metaObj !== 'object') return undefined;
+  const enc = new TextEncoder();
   const str = JSON.stringify(metaObj);
-  if (new TextEncoder().encode(str).length <= 960) return metaObj;
+  if (enc.encode(str).length <= 960) return metaObj;
   const slim = Object.assign({}, metaObj);
-  for (const k of ['verifyUrl', 'subject', 'name', 'title', 'from', 'r2Key']) {
+  for (const k of ['verifyUrl', 'subject', 'name', 'title', 'from', 'r2Key', 'latestSubject']) {
     if (typeof slim[k] === 'string' && slim[k].length > 48) {
       slim[k] = slim[k].slice(0, 48);
     }
   }
-  return slim;
+  if (enc.encode(JSON.stringify(slim)).length <= 960) return slim;
+  return {
+    id: slim.id,
+    dueAt: slim.dueAt,
+    expiresAt: slim.expiresAt,
+    receivedAt: slim.receivedAt
+  };
+}
+
+async function kvListSafe(kv, prefix, maxTotal = 500) {
+  if (!kv || typeof kv.list !== 'function') return { keys: [], ok: false };
+  const keys = [];
+  let cursor;
+  try {
+    while (keys.length < maxTotal) {
+      const batchLimit = Math.min(1000, maxTotal - keys.length);
+      const res = await kv.list({ prefix, limit: batchLimit, ...(cursor ? { cursor } : {}) });
+      if (Array.isArray(res?.keys)) keys.push(...res.keys);
+      if (!res?.list_complete && res?.cursor) {
+        cursor = res.cursor;
+      } else {
+        break;
+      }
+    }
+    return { keys, ok: true };
+  } catch (err) {
+    console.warn(`[NCF KV.list degraded] prefix="${prefix}":`, err?.message || err);
+    return { keys, ok: false };
+  }
 }
 
 async function kvListAll(kv, prefix, maxTotal = 500) {
-  if (!kv || typeof kv.list !== 'function') return [];
-  const keys = [];
-  let cursor;
-  while (keys.length < maxTotal) {
-    const batchLimit = Math.min(1000, maxTotal - keys.length);
-    const res = await kv.list({ prefix, limit: batchLimit, ...(cursor ? { cursor } : {}) });
-    if (Array.isArray(res?.keys)) keys.push(...res.keys);
-    if (!res?.list_complete && res?.cursor) {
-      cursor = res.cursor;
-    } else {
-      break;
-    }
-  }
+  const { keys } = await kvListSafe(kv, prefix, maxTotal);
   return keys;
 }
 
@@ -222,9 +290,22 @@ async function readDigestConfig(kv, env) {
 
 const CRON_STATE_KEY = 'cron:state';
 
+function normalizePushTime(val, fallback = '08:30') {
+  const m = /^(\d{1,2}):(\d{1,2})$/.exec(String(val || '').trim());
+  if (!m) return fallback;
+  let hh = parseInt(m[1], 10);
+  const mm = parseInt(m[2], 10);
+  if (hh === 24) hh = 0;
+  if (!Number.isFinite(hh) || !Number.isFinite(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+    return fallback;
+  }
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
 function defaultCronState() {
   return {
     v: 1,
+    initialized: false,
     nextReminderAt: 0,
     digestEnabled: false,
     digestPushTime: '08:30',
@@ -262,14 +343,16 @@ async function patchCronState(kv, updater) {
 
 async function writeDigestConfig(kv, cfg, env) {
   const secret = String(env.AUTH_TOKEN || '').trim();
+  const normalizedPushTime = normalizePushTime(cfg.pushTime);
   const digestMeta = {
     digestEnabled: Boolean(cfg.enabled),
-    digestPushTime: String(cfg.pushTime || '08:30'),
+    digestPushTime: normalizedPushTime,
     digestTimezone: String(cfg.timezone || 'Asia/Shanghai'),
     digestLastSentDate: String(cfg.lastSentDate || '')
   };
   if (!secret) {
-    await kv.put('digest:config', JSON.stringify(cfg));
+    const plainCfg = Object.assign({}, cfg, { pushTime: normalizedPushTime });
+    await kv.put('digest:config', JSON.stringify(plainCfg));
     await patchCronState(kv, digestMeta);
     return;
   }
@@ -289,7 +372,7 @@ async function writeDigestConfig(kv, cfg, env) {
     version: 2,
     encrypted: true,
     enabled: Boolean(cfg.enabled),
-    pushTime: String(cfg.pushTime || '08:30'),
+    pushTime: normalizedPushTime,
     timezone: String(cfg.timezone || 'Asia/Shanghai'),
     lastSentDate: String(cfg.lastSentDate || ''),
     updatedAt: Number(cfg.updatedAt) || Date.now(),
@@ -327,12 +410,12 @@ function makeMailInvTs(ts = Date.now()) {
   return String(MAIL_INV_TS_MAX - safe).padStart(13, '0');
 }
 
-async function listMailboxMessages(kv, address = '', limit = 100) {
+async function listMailboxMessagesWithStatus(kv, address = '', limit = 100) {
   const cleanAddr = String(address || '').trim().toLowerCase();
   const prefix = cleanAddr ? `mail:msg:${cleanAddr}:` : 'mail:recentmsg:';
   const legacyKey = cleanAddr ? `mail:box:${cleanAddr}` : 'mail:recent';
-  const [listedKeys, legacyRaw] = await Promise.all([
-    kvListAll(kv, prefix, limit),
+  const [{ keys: listedKeys, ok: listOk }, legacyRaw] = await Promise.all([
+    kvListSafe(kv, prefix, limit),
     kv.get(legacyKey)
   ]);
   const perItemMsgs = await Promise.all(
@@ -357,14 +440,26 @@ async function listMailboxMessages(kv, address = '', limit = 100) {
     merged.push(m);
   }
   merged.sort((a, b) => (Number(b.receivedAt) || 0) - (Number(a.receivedAt) || 0));
-  return merged.slice(0, Math.max(limit, 100));
+  return { messages: merged.slice(0, Math.max(limit, 100)), ok: listOk };
 }
 
-async function listSavedMailAddresses(kv) {
-  const [addrKeys, legacyRaw] = await Promise.all([
-    kvListAll(kv, 'mail:addr:', 150),
-    kv.get('mail:addresses')
-  ]);
+async function listMailboxMessages(kv, address = '', limit = 100) {
+  const { messages } = await listMailboxMessagesWithStatus(kv, address, limit);
+  return messages;
+}
+
+async function listSavedMailAddressesInternal(kv) {
+  const legacyRaw = await kv.get('mail:addresses');
+  if (legacyRaw) {
+    try {
+      const parsed = JSON.parse(legacyRaw);
+      if (parsed && !Array.isArray(parsed) && parsed.v === 2 && Array.isArray(parsed.items)) {
+        return { items: parsed.items.slice(0, 100), complete: true };
+      }
+    } catch (_) {}
+  }
+
+  const { keys: addrKeys, ok: listOk } = await kvListSafe(kv, 'mail:addr:', 150);
   const map = new Map();
   for (const k of addrKeys) {
     const addr = String(k.metadata?.address || k.name.slice('mail:addr:'.length) || '').trim().toLowerCase();
@@ -380,20 +475,70 @@ async function listSavedMailAddresses(kv) {
   }
   if (legacyRaw) {
     try {
-      const legacyList = JSON.parse(legacyRaw);
-      if (Array.isArray(legacyList)) {
-        for (const entry of legacyList) {
-          const addr = String(entry?.address || entry || '').trim().toLowerCase();
-          if (addr && addr.includes('@') && !map.has(addr)) {
-            map.set(addr, { address: addr, createdAt: Number(entry?.createdAt) || Date.now() });
-          }
+      const parsed = JSON.parse(legacyRaw);
+      const legacyList = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.items) ? parsed.items : []);
+      for (const entry of legacyList) {
+        const addr = String(entry?.address || entry || '').trim().toLowerCase();
+        if (addr && addr.includes('@') && !map.has(addr)) {
+          map.set(addr, {
+            address: addr,
+            createdAt: Number(entry?.createdAt) || Date.now(),
+            metaCount: Number(entry?.metaCount ?? entry?.count) || 0,
+            metaLatestSubject: entry?.metaLatestSubject || entry?.latestSubject || '',
+            metaLatestCode: entry?.metaLatestCode || entry?.latestCode || '',
+            metaLatestAt: Number(entry?.metaLatestAt ?? entry?.latestAt) || 0
+          });
         }
       }
     } catch (_) {}
   }
   const list = Array.from(map.values());
   list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-  return list.slice(0, 100);
+  const trimmed = list.slice(0, 100);
+  if (listOk) {
+    try {
+      await kv.put('mail:addresses', JSON.stringify({ v: 2, items: trimmed }));
+    } catch (_) {}
+  }
+  return { items: trimmed, complete: listOk };
+}
+
+async function listSavedMailAddresses(kv) {
+  const { items } = await listSavedMailAddressesInternal(kv);
+  return items;
+}
+
+async function upsertMailAddressIndex(kv, patchEntry) {
+  const addr = String(patchEntry?.address || '').trim().toLowerCase();
+  if (!kv || !addr || !addr.includes('@')) return [];
+  const { items: current, complete } = await listSavedMailAddressesInternal(kv);
+  const existing = current.find((x) => x.address === addr);
+  const mergedItem = {
+    address: addr,
+    createdAt: Number(patchEntry.createdAt || existing?.createdAt) || Date.now(),
+    metaCount: patchEntry.metaCount !== undefined ? Number(patchEntry.metaCount) || 0 : (Number(existing?.metaCount) || 0),
+    metaLatestSubject: patchEntry.metaLatestSubject !== undefined ? String(patchEntry.metaLatestSubject || '') : (existing?.metaLatestSubject || ''),
+    metaLatestCode: patchEntry.metaLatestCode !== undefined ? String(patchEntry.metaLatestCode || '') : (existing?.metaLatestCode || ''),
+    metaLatestAt: patchEntry.metaLatestAt !== undefined ? Number(patchEntry.metaLatestAt) || 0 : (Number(existing?.metaLatestAt) || 0)
+  };
+  const next = [mergedItem, ...current.filter((x) => x.address !== addr)];
+  next.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  const trimmed = next.slice(0, 100);
+  try {
+    await kv.put('mail:addresses', JSON.stringify({ v: complete ? 2 : 1, items: trimmed }));
+  } catch (_) {}
+  return trimmed;
+}
+
+async function removeMailAddressFromIndex(kv, address) {
+  const addr = String(address || '').trim().toLowerCase();
+  if (!kv || !addr) return [];
+  const { items: current, complete } = await listSavedMailAddressesInternal(kv);
+  const next = current.filter((x) => x.address !== addr);
+  try {
+    await kv.put('mail:addresses', JSON.stringify({ v: complete ? 2 : 1, items: next }));
+  } catch (_) {}
+  return next;
 }
 
 async function deleteAllMailKeysForAddress(kv, address, msgId = '') {
@@ -404,7 +549,8 @@ async function deleteAllMailKeysForAddress(kv, address, msgId = '') {
   if (!msgId) {
     await Promise.all([
       ...keys.map((k) => kv.delete(k.name)),
-      kv.delete(`mail:box:${cleanAddr}`)
+      kv.delete(`mail:box:${cleanAddr}`),
+      kv.delete(`mail:latest_otp:${cleanAddr}`)
     ]);
     deletedCount = keys.length;
     return { deletedCount };
@@ -427,6 +573,52 @@ async function deleteAllMailKeysForAddress(kv, address, msgId = '') {
     } catch (_) {}
   }
   return { deletedCount };
+}
+
+async function ensureR2MetaMerged(kv) {
+  if (!kv) return {};
+  let metaMap = {};
+  const legacyMetaRaw = await kv.get('r2:meta');
+  if (legacyMetaRaw) {
+    try {
+      const parsed = JSON.parse(legacyMetaRaw);
+      if (parsed && typeof parsed === 'object') metaMap = parsed;
+    } catch (_) {
+      metaMap = {};
+    }
+  }
+  if (!metaMap._ovMerged) {
+    const { keys: ovKeys, ok: ovOk } = await kvListSafe(kv, 'r2:ov:', 500);
+    for (const k of ovKeys) {
+      const ovKey = k.name.slice('r2:ov:'.length);
+      if (!ovKey) continue;
+      let ovPatch = null;
+      if (k.metadata?.name) {
+        ovPatch = { name: k.metadata.name };
+      } else {
+        try {
+          const raw = await kv.get(k.name);
+          if (raw) ovPatch = JSON.parse(raw);
+        } catch (_) {}
+      }
+      if (ovPatch && typeof ovPatch === 'object') {
+        const cur = metaMap[ovKey];
+        if (!cur?.updatedAt || (ovPatch.updatedAt && ovPatch.updatedAt > cur.updatedAt)) {
+          metaMap[ovKey] = Object.assign({}, cur || {}, ovPatch);
+        }
+      }
+    }
+    if (ovOk) {
+      metaMap._ovMerged = 1;
+      try {
+        await kv.put('r2:meta', JSON.stringify(metaMap));
+        if (ovKeys.length) {
+          await Promise.all(ovKeys.map((k) => kv.delete(k.name).catch(() => {})));
+        }
+      } catch (_) {}
+    }
+  }
+  return metaMap;
 }
 
 async function listAllReminders(kv) {
@@ -598,12 +790,13 @@ async function sendEmailNotification(channel, payload, env) {
   const from = String(channel.emailFrom || env.MAIL_FROM || `noreply@${env.MAIL_DOMAIN || 'example.com'}`).trim();
   const provider = String(channel.emailProvider || 'resend').toLowerCase();
   const subject = payload.title || 'Notion 速记提醒';
-  const plainText = `${payload.body || ''}${payload.url ? `\n\n查看链接: ${payload.url}` : ''}`;
+  const safeUrl = safeHttpUrl(payload.url);
+  const plainText = `${payload.body || ''}${safeUrl ? `\n\n查看链接: ${safeUrl}` : ''}`;
   const htmlBody = `
     <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;max-width:600px;margin:0 auto;padding:24px;background:#faf8f5;border:1px solid #ebe5dc;border-radius:14px;color:#1f1d1a">
       <h2 style="margin:0 0 14px;font-size:18px;color:#1f1d1a">${escapeHTML(subject)}</h2>
       <div style="white-space:pre-wrap;line-height:1.68;font-size:14px;color:#3d3831">${escapeHTML(payload.body || '')}</div>
-      ${payload.url ? `<div style="margin-top:18px"><a href="${escapeHTML(payload.url)}" style="display:inline-block;padding:8px 16px;background:#dd6848;color:#fff;text-decoration:none;border-radius:8px;font-size:13px;font-weight:600">打开链接查看 →</a></div>` : ''}
+      ${safeUrl ? `<div style="margin-top:18px"><a href="${escapeHTML(safeUrl)}" style="display:inline-block;padding:8px 16px;background:#dd6848;color:#fff;text-decoration:none;border-radius:8px;font-size:13px;font-weight:600">打开链接查看 →</a></div>` : ''}
       <div style="margin-top:20px;padding-top:12px;border-top:1px solid #ebe5dc;font-size:11px;color:#8c8479">由 NCF · Cloudflare Worker 自动发送</div>
     </div>
   `;
@@ -681,6 +874,9 @@ async function dispatchNotifications(channels = {}, payload = {}, env = {}) {
   }
 
   await Promise.all(tasks);
+  if (!sent.length && errors.length) {
+    throw new Error(errors.join('；'));
+  }
   if (!sent.length && !errors.length) {
     throw new Error('请至少开启并填写一个通知渠道（飞书 / 邮件 / 企业微信）');
   }
@@ -811,6 +1007,9 @@ function extractMimeBodies(contentType, transferEncoding, rawBody, fallbackChars
     return result;
   }
 
+  if (contentType && !/^text\/(plain|html)\b/i.test(String(contentType).trim())) {
+    return result;
+  }
   const decoded = decodeTransferBody(rawBody, transferEncoding, charset);
   if (/text\/html/i.test(contentType || '')) {
     result.htmlBody = decoded.trim();
@@ -904,7 +1103,8 @@ function summarizeNotionPage(page) {
   };
 }
 
-function localDateTimeParts(timezone = 'Asia/Shanghai') {
+function localDateTimeParts(timezone = 'Asia/Shanghai', dateInput = new Date()) {
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
   try {
     const fmt = new Intl.DateTimeFormat('en-CA', {
       timeZone: timezone,
@@ -913,15 +1113,17 @@ function localDateTimeParts(timezone = 'Asia/Shanghai') {
       day: '2-digit',
       hour: '2-digit',
       minute: '2-digit',
-      hour12: false
+      hourCycle: 'h23'
     });
-    const parts = Object.fromEntries(fmt.formatToParts(new Date()).map((p) => [p.type, p.value]));
+    const parts = Object.fromEntries(fmt.formatToParts(d).map((p) => [p.type, p.value]));
+    const rawH = parts.hour === '24' ? '00' : String(parts.hour || '00').padStart(2, '0');
+    const rawM = String(parts.minute || '00').padStart(2, '0');
     return {
       date: `${parts.year}-${parts.month}-${parts.day}`,
-      hm: `${parts.hour}:${parts.minute}`
+      hm: `${rawH}:${rawM}`
     };
   } catch (_) {
-    const iso = new Date(Date.now() + 8 * 3600 * 1000).toISOString();
+    const iso = new Date(d.getTime() + 8 * 3600 * 1000).toISOString();
     return { date: iso.slice(0, 10), hm: iso.slice(11, 16) };
   }
 }
@@ -1082,12 +1284,14 @@ function renderSharePageHTML(share, options = {}) {
     const tagsHtml = Array.isArray(share.tags) && share.tags.length
       ? `<div class="tags">${share.tags.map((t) => `<span class="tag">#${escapeHTML(t)}</span>`).join('')}</div>`
       : '';
-    const imagesHtml = Array.isArray(share.images) && share.images.length
-      ? `<div class="gallery">${share.images.map((u) => `<a href="${escapeHTML(u)}" target="_blank" rel="noopener"><img src="${escapeHTML(u)}" alt="" /></a>`).join('')}</div>`
+    const validImages = Array.isArray(share.images) ? share.images.map(safeHttpUrl).filter(Boolean) : [];
+    const imagesHtml = validImages.length
+      ? `<div class="gallery">${validImages.map((u) => `<a href="${escapeHTML(u)}" target="_blank" rel="noopener"><img src="${escapeHTML(u)}" alt="" /></a>`).join('')}</div>`
       : '';
     const contentHtml = share.typeId === 'code'
       ? `<pre class="code"><code>${escapeHTML(share.content || '')}</code></pre>`
       : `<div class="prose">${escapeHTML(share.content || '')}</div>`;
+    const safeSourceUrl = safeHttpUrl(share.sourceUrl);
 
     mainCard = `
       <article class="note-card">
@@ -1096,7 +1300,7 @@ function renderSharePageHTML(share, options = {}) {
         <div class="meta">
           <span>${escapeHTML(share.typeLabel || '速记')}</span>
           ${share.createdAt ? `<span>· ${escapeHTML(new Date(share.createdAt).toLocaleString('zh-CN'))}</span>` : ''}
-          ${share.sourceUrl ? `<span>· <a href="${escapeHTML(share.sourceUrl)}" target="_blank" rel="noopener">${escapeHTML(share.sourceTitle || '查看来源网页 ↗')}</a></span>` : ''}
+          ${safeSourceUrl ? `<span>· <a href="${escapeHTML(safeSourceUrl)}" target="_blank" rel="noopener">${escapeHTML(share.sourceTitle || '查看来源网页 ↗')}</a></span>` : ''}
         </div>
         ${tagsHtml}
         ${imagesHtml}
@@ -1147,6 +1351,21 @@ function renderSharePageHTML(share, options = {}) {
 // ============================================================================
 // [#Version] Online Userscript Hosting & Browser Code Viewer Helpers
 // ============================================================================
+
+async function readReleaseMetaOnly(env) {
+  if (env.KV) {
+    try {
+      const rawMeta = await env.KV.get('release:meta');
+      if (rawMeta) {
+        const meta = JSON.parse(rawMeta);
+        if (meta && typeof meta === 'object' && meta.version) {
+          return { meta, code: '' };
+        }
+      }
+    } catch (_) {}
+  }
+  return readReleaseBundle(env);
+}
 
 async function readReleaseBundle(env) {
   let meta = null;
@@ -2071,11 +2290,25 @@ async function destroySingleDrop(env, dropId, knownItem = null) {
   return { deletedR2Keys: Array.from(keysToDelete) };
 }
 
-async function cleanupExpiredDrops(env) {
-  if (!env.KV) return [];
+async function upsertDropIndexItem(kv, summary) {
+  if (!kv || !summary?.id) return;
+  try {
+    const now = Date.now();
+    const raw = await kv.get('drop:index');
+    const prev = raw ? JSON.parse(raw) : [];
+    const list = Array.isArray(prev)
+      ? prev.filter((x) => x && x.id && x.id !== summary.id && !(x.expiresAt > 0 && x.expiresAt <= now))
+      : [];
+    list.unshift(summary);
+    await kv.put('drop:index', JSON.stringify(list.slice(0, 200)));
+  } catch (_) {}
+}
+
+async function cleanupExpiredDropsWithStatus(env) {
+  if (!env.KV) return { active: [], ok: false };
   const now = Date.now();
-  const [itemKeys, legacyIdxRaw] = await Promise.all([
-    kvListAll(env.KV, 'drop:item:', 250),
+  const [{ keys: itemKeys, ok: kvListOk }, legacyIdxRaw] = await Promise.all([
+    kvListSafe(env.KV, 'drop:item:', 250),
     env.KV.get('drop:index')
   ]);
   const byId = new Map();
@@ -2131,17 +2364,29 @@ async function cleanupExpiredDrops(env) {
   if (env.R2_BUCKET && typeof env.R2_BUCKET.list === 'function' && typeof env.R2_BUCKET.delete === 'function') {
     try {
       const activeIds = new Set(active.map((x) => x.id));
+      const canSweepOrphans = kvListOk && itemKeys.length < 250;
       const listed = await env.R2_BUCKET.list({ prefix: 'drops/', include: ['customMetadata'] });
       for (const obj of (listed?.objects || [])) {
         if (!obj?.key) continue;
         const exp = Number(obj.customMetadata?.expiresAt || 0);
         const objDropId = obj.customMetadata?.dropId || obj.key.split('/')[1] || '';
-        if ((exp > 0 && exp <= now) || (objDropId && !activeIds.has(objDropId))) {
+        const uploadedMs = obj.uploaded ? new Date(obj.uploaded).getTime() : 0;
+        const isExpiredR2 = exp > 0 && exp <= now;
+        const isConfirmedOrphan = canSweepOrphans
+          && Boolean(objDropId)
+          && !activeIds.has(objDropId)
+          && (!uploadedMs || now - uploadedMs > 10 * 60 * 1000);
+        if (isExpiredR2 || isConfirmedOrphan) {
           await env.R2_BUCKET.delete(obj.key);
         }
       }
     } catch (_) {}
   }
+  return { active, ok: kvListOk };
+}
+
+async function cleanupExpiredDrops(env) {
+  const { active } = await cleanupExpiredDropsWithStatus(env);
   return active;
 }
 
@@ -2249,7 +2494,7 @@ export default {
       // Public Route 1: R2 Image CDN (`GET /r2/:key+`)
       if ((method === 'GET' || method === 'HEAD') && path.startsWith('/r2/')) {
         if (!env.R2_BUCKET) return jsonResponse({ error: 'R2_BUCKET not bound' }, 404);
-        const key = decodeURIComponent(path.slice(4));
+        const key = safeDecodeURIComponent(path.slice(4));
         if (key.startsWith('drops/') || key.startsWith('releases/') || key.startsWith('rag/')) {
           return new Response('Forbidden', { status: 403, headers: CORS_HEADERS });
         }
@@ -2258,6 +2503,11 @@ export default {
         const headers = new Headers(CORS_HEADERS);
         obj.writeHttpMetadata(headers);
         headers.set('etag', obj.httpEtag);
+        headers.set('X-Content-Type-Options', 'nosniff');
+        headers.set('Content-Security-Policy', "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox");
+        if (/html|xhtml/i.test(headers.get('content-type') || '')) {
+          headers.set('Content-Disposition', 'attachment');
+        }
         if (!headers.has('Cache-Control')) {
           headers.set('Cache-Control', 'public, max-age=31536000, immutable');
         }
@@ -2275,55 +2525,18 @@ export default {
           return htmlResponse(renderSharePageHTML(
             { title: '链接不存在或已失效', content: '该分享链接已过期、对应记录已被删除，或已被阅后即焚自动销毁。' },
             {}
-          ), 404);
+          ), 404, { 'Cache-Control': 'no-store' });
         }
         const share = JSON.parse(raw);
-
-        // Live Notion deletion check: if the source Notion page was trashed/archived (even directly inside Notion),
-        // automatically destroy this share link and return 404!
-        if (share.recordId) {
-          try {
-            const notionToken = await extractNotionTokenFromStoredSettings(kv, env);
-            if (notionToken) {
-              const pgResp = await fetch(`https://api.notion.com/v1/pages/${encodeURIComponent(share.recordId)}`, {
-                method: 'GET',
-                headers: {
-                  Authorization: `Bearer ${notionToken}`,
-                  'Notion-Version': '2022-06-28'
-                }
-              });
-              if (pgResp.status === 404) {
-                await kv.delete(shareKey);
-                await kv.delete(`share:record:${share.recordId}`);
-                return htmlResponse(renderSharePageHTML(
-                  { title: '链接已失效', content: '原速记记录已被删除，该分享链接已同步销毁。' },
-                  {}
-                ), 404);
-              }
-              if (pgResp.ok) {
-                const pgJson = await pgResp.json().catch(() => ({}));
-                if (pgJson.archived === true || pgJson.in_trash === true) {
-                  await kv.delete(shareKey);
-                  await kv.delete(`share:record:${share.recordId}`);
-                  return htmlResponse(renderSharePageHTML(
-                    { title: '链接已失效', content: '原速记记录已被移入回收站或删除，该分享链接已同步销毁。' },
-                    {}
-                  ), 404);
-                }
-              }
-            }
-          } catch (_) {}
-        }
-
         const hasPassword = Boolean(share.passwordHash);
 
-        // On GET, never auto-burn so chat app link preview bots can't destroy 1-time notes
+        // On GET, never auto-burn (and skip live Notion API + PBKDF2 work) so link preview bots can't burn or DoS shares
         if (method === 'GET' && (hasPassword || share.burnAfterRead)) {
           return htmlResponse(renderSharePageHTML(share, {
             needPassword: hasPassword,
             gateBurn: Boolean(share.burnAfterRead),
             shareUrl: url.pathname
-          }));
+          }), 200, { 'Cache-Control': 'no-store' });
         }
 
         if (hasPassword) {
@@ -2336,15 +2549,43 @@ export default {
               gateBurn: Boolean(share.burnAfterRead),
               errorMsg: '密码不正确，请重试',
               shareUrl: url.pathname
-            }), 403);
+            }), 403, { 'Cache-Control': 'no-store' });
           }
+        }
+
+        // Live Notion deletion check: if the source Notion page was trashed/archived (even directly inside Notion),
+        // automatically destroy this share link and return 404! (Do NOT destroy on 404 in case integration changed.)
+        if (share.recordId) {
+          try {
+            const notionToken = await extractNotionTokenFromStoredSettings(kv, env);
+            if (notionToken) {
+              const pgResp = await fetch(`https://api.notion.com/v1/pages/${encodeURIComponent(share.recordId)}`, {
+                method: 'GET',
+                headers: {
+                  Authorization: `Bearer ${notionToken}`,
+                  'Notion-Version': '2022-06-28'
+                }
+              });
+              if (pgResp.ok) {
+                const pgJson = await pgResp.json().catch(() => ({}));
+                if (pgJson.archived === true || pgJson.in_trash === true) {
+                  await kv.delete(shareKey);
+                  await kv.delete(`share:record:${share.recordId}`);
+                  return htmlResponse(renderSharePageHTML(
+                    { title: '链接已失效', content: '原速记记录已被移入回收站或删除，该分享链接已同步销毁。' },
+                    {}
+                  ), 404, { 'Cache-Control': 'no-store' });
+                }
+              }
+            }
+          } catch (_) {}
         }
 
         if (share.burnAfterRead) {
           await kv.delete(shareKey);
           share.burnedNow = true;
         }
-        return htmlResponse(renderSharePageHTML(share, {}));
+        return htmlResponse(renderSharePageHTML(share, {}), 200, { 'Cache-Control': 'no-store' });
       }
 
       // Public Route 2b: Cross-Device File & Text Airdrop (`/d/:id` and `/d/:id/raw`)
@@ -2372,7 +2613,7 @@ export default {
           if (item.burnAfterRead && method !== 'POST' && url.searchParams.get('confirm') !== '1') {
             return Response.redirect(`${url.origin}/d/${dropId}`, 302);
           }
-          const safeFile = String(item.name || 'download').replace(/["\r\n]/g, '_');
+          const safeFile = String(item.name || 'download').replace(/[\\"\r\n]/g, '_');
           const disp = `attachment; filename="${safeFile.replace(/[^\x20-\x7E]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(safeFile)}`;
           if (item.kind === 'text') {
             const textBytes = new TextEncoder().encode(item.text || '');
@@ -2436,7 +2677,7 @@ export default {
 
       // Public Route 3: Version Check & Online Userscript Code Viewer (`/api/version`, `/code`, `/script/raw.txt`, `/notion-quick-capture.user.js`)
       if (method === 'GET' && path === '/api/version') {
-        const { meta, code } = await readReleaseBundle(env);
+        const { meta, code } = await readReleaseMetaOnly(env);
         return jsonResponse({
           ok: true,
           hasRelease: Boolean(meta?.version || code),
@@ -2488,18 +2729,22 @@ export default {
 
       // Public Route 5: Temp Mail API Documentation (`/docs`, `/api/docs`, `/api/openapi.json`)
       if ((method === 'GET' || method === 'HEAD') && (path === '/docs' || path === '/api/docs')) {
-        return htmlResponse(renderTempMailApiDocsHTML(url.origin, env.MAIL_DOMAIN || 'example.com'), 200, { 'Cache-Control': 'no-cache' });
+        const mailCfg = await getWorkerMailConfig(env);
+        return htmlResponse(renderTempMailApiDocsHTML(url.origin, mailCfg.defaultDomain || 'example.com'), 200, { 'Cache-Control': 'no-cache' });
       }
 
       if ((method === 'GET' || method === 'HEAD') && path === '/api/openapi.json') {
-        return jsonResponse(buildTempMailOpenApiSpec(url.origin, env.MAIL_DOMAIN || 'example.com'), 200, { 'Cache-Control': 'no-cache' });
+        const mailCfg = await getWorkerMailConfig(env);
+        return jsonResponse(buildTempMailOpenApiSpec(url.origin, mailCfg.defaultDomain || 'example.com'), 200, { 'Cache-Control': 'no-cache' });
       }
 
       // Health ping
       if (path === '/' || path === '/api/ping') {
+        let mailCfg = { defaultDomain: sanitizeMailDomain(env.MAIL_DOMAIN || ''), domains: [] };
         if (path === '/api/ping') {
           const auth = verifyAuth(request, env);
           if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status);
+          mailCfg = await getWorkerMailConfig(env);
         }
         return jsonResponse({
           ok: true,
@@ -2513,7 +2758,8 @@ export default {
             ai: Boolean(env.AI),
             rag: Boolean(env.AI && (env.R2_BUCKET || env.KV || env.VECTORIZE)),
             vectorize: Boolean(env.VECTORIZE),
-            mailDomain: env.MAIL_DOMAIN || ''
+            mailDomain: mailCfg.defaultDomain || '',
+            ...(path === '/api/ping' ? { mailDomains: mailCfg.domains } : {})
           }
         });
       }
@@ -2531,8 +2777,8 @@ export default {
           return jsonResponse({ ok: false, error: 'Worker 尚未绑定 R2_BUCKET 存储桶' }, 400);
         }
         let bytes;
-        let contentType = request.headers.get('X-NQC-Content-Type') || request.headers.get('Content-Type') || 'image/png';
-        let filename = decodeURIComponent(request.headers.get('X-NQC-Filename') || 'image.png');
+        let contentType = request.headers.get('X-NCF-Content-Type') || request.headers.get('X-NQC-Content-Type') || request.headers.get('Content-Type') || 'image/png';
+        let filename = safeDecodeURIComponent(request.headers.get('X-NCF-Filename') || request.headers.get('X-NQC-Filename') || 'image.png');
 
         if (/multipart\/form-data/i.test(contentType)) {
           const form = await request.formData();
@@ -2545,11 +2791,14 @@ export default {
           filename = file.name || filename;
         } else if (/application\/json/i.test(contentType)) {
           const payload = await request.json();
-          const binary = atob(String(payload.base64 || ''));
+          const rawB64 = String(payload.base64 || '').trim();
+          const dataUrlMatch = /^data:([^;,]+)?(?:;[^,]*)?,/i.exec(rawB64);
+          const cleanB64 = rawB64.replace(/^data:[^,]+,/, '');
+          const binary = atob(cleanB64);
           const arr = new Uint8Array(binary.length);
           for (let i = 0; i < binary.length; i += 1) arr[i] = binary.charCodeAt(i);
           bytes = arr.buffer;
-          contentType = payload.contentType || 'image/png';
+          contentType = payload.contentType || (dataUrlMatch && dataUrlMatch[1]) || 'image/png';
           filename = payload.filename || filename;
         } else {
           bytes = await request.arrayBuffer();
@@ -2594,33 +2843,29 @@ export default {
         if (!env.R2_BUCKET) {
           return jsonResponse({ ok: false, error: 'Worker 尚未绑定 R2_BUCKET 存储桶' }, 400);
         }
-        let metaMap = {};
-        if (env.KV) {
-          const [ovKeys, legacyMetaRaw] = await Promise.all([
-            kvListAll(env.KV, 'r2:ov:', 500),
-            env.KV.get('r2:meta')
-          ]);
-          if (legacyMetaRaw) {
-            try { metaMap = JSON.parse(legacyMetaRaw) || {}; } catch (_) { metaMap = {}; }
-          }
-          for (const k of ovKeys) {
-            const ovKey = k.name.slice('r2:ov:'.length);
-            if (!ovKey) continue;
-            if (k.metadata?.name) {
-              metaMap[ovKey] = Object.assign({}, metaMap[ovKey] || {}, { name: k.metadata.name });
+        const metaMap = env.KV ? await ensureR2MetaMerged(env.KV) : {};
+        const publicBase = String(env.R2_PUBLIC_BASE || '').trim().replace(/\/+$/, '');
+        const objects = [];
+        if (typeof env.R2_BUCKET.list === 'function') {
+          const maxR2Objects = 1500;
+          let cursor;
+          while (objects.length < maxR2Objects) {
+            const batchLimit = Math.min(500, maxR2Objects - objects.length);
+            const listed = await env.R2_BUCKET.list({
+              limit: batchLimit,
+              include: ['httpMetadata', 'customMetadata'],
+              ...(cursor ? { cursor } : {})
+            });
+            if (Array.isArray(listed?.objects)) {
+              objects.push(...listed.objects);
+            }
+            if (listed?.truncated && listed?.cursor) {
+              cursor = listed.cursor;
             } else {
-              try {
-                const raw = await env.KV.get(k.name);
-                if (raw) metaMap[ovKey] = Object.assign({}, metaMap[ovKey] || {}, JSON.parse(raw));
-              } catch (_) {}
+              break;
             }
           }
         }
-        const publicBase = String(env.R2_PUBLIC_BASE || '').trim().replace(/\/+$/, '');
-        const listed = typeof env.R2_BUCKET.list === 'function'
-          ? await env.R2_BUCKET.list({ limit: 500, include: ['httpMetadata', 'customMetadata'] })
-          : { objects: [] };
-        const objects = Array.isArray(listed?.objects) ? listed.objects : [];
         const items = objects
           .filter((obj) => obj && obj.key && !obj.key.startsWith('releases/') && !obj.key.startsWith('drops/') && !obj.key.startsWith('rag/'))
           .map((obj) => {
@@ -2656,9 +2901,10 @@ export default {
           return jsonResponse({ ok: false, error: '缺少图片 key 或新名称' }, 400);
         }
         const updatedAt = Date.now();
-        await kv.put(`r2:ov:${key}`, JSON.stringify({ name, updatedAt }), {
-          metadata: safeKvMeta({ name: name.slice(0, 120), updatedAt })
-        });
+        const metaMap = await ensureR2MetaMerged(kv);
+        metaMap[key] = Object.assign({}, metaMap[key] || {}, { name, updatedAt });
+        await kv.put('r2:meta', JSON.stringify(metaMap));
+        try { await kv.delete(`r2:ov:${key}`); } catch (_) {}
         const publicBase = String(env.R2_PUBLIC_BASE || '').trim().replace(/\/+$/, '');
         const publicUrl = publicBase ? `${publicBase}/${key}` : `${url.origin}/r2/${key}`;
         return jsonResponse({
@@ -2675,7 +2921,7 @@ export default {
           return jsonResponse({ ok: false, error: 'Worker 尚未绑定 R2_BUCKET 存储桶' }, 400);
         }
         const key = String(url.searchParams.get('key') || '').trim();
-        if (!key || key.startsWith('releases/') || key.startsWith('rag/')) {
+        if (!key || key.startsWith('drops/') || key.startsWith('releases/') || key.startsWith('rag/')) {
           return jsonResponse({ ok: false, error: '无效的图片 key' }, 400);
         }
         if (typeof env.R2_BUCKET.delete === 'function') {
@@ -2689,7 +2935,8 @@ export default {
               const metaMap = JSON.parse(legacyRaw);
               if (metaMap && metaMap[key]) {
                 delete metaMap[key];
-                if (Object.keys(metaMap).length) await env.KV.put('r2:meta', JSON.stringify(metaMap));
+                const realKeys = Object.keys(metaMap).filter((k) => k !== '_ovMerged');
+                if (realKeys.length || metaMap._ovMerged) await env.KV.put('r2:meta', JSON.stringify(metaMap));
                 else await env.KV.delete('r2:meta');
               }
             }
@@ -2701,7 +2948,6 @@ export default {
       // [#Drop] Cross-Device R2 File & Text Airdrop (`/api/drop/upload`, `/api/drop/list`, `DELETE /api/drop/item`)
       if (method === 'POST' && path === '/api/drop/upload') {
         const kv = requireKV(env);
-        await cleanupExpiredDrops(env);
         const reqContentType = request.headers.get('Content-Type') || '';
         const dropId = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
         const now = Date.now();
@@ -2733,10 +2979,11 @@ export default {
             delete idxSummary.text;
             const kvOpts = Object.assign(
               {},
-              ttlSec >= 60 ? { expirationTtl: ttlSec + 120 } : {},
+              ttlSec >= 60 ? { expirationTtl: ttlSec + 900 } : {},
               { metadata: safeKvMeta(idxSummary) }
             );
             await kv.put(`drop:item:${dropId}`, JSON.stringify(record), kvOpts);
+            await upsertDropIndexItem(kv, idxSummary);
             if (expiresAt > 0) {
               await patchCronState(kv, (cur) => ({
                 nextDropExpireAt: cur.nextDropExpireAt > 0 ? Math.min(cur.nextDropExpireAt, expiresAt) : expiresAt
@@ -2757,10 +3004,10 @@ export default {
           return jsonResponse({ ok: false, error: 'Worker 尚未绑定 R2_BUCKET 存储桶，无法上传文件（可投递纯文本）' }, 400);
         }
         let bytes;
-        let contentType = request.headers.get('X-NCF-Content-Type') || reqContentType || 'application/octet-stream';
-        let filename = decodeURIComponent(request.headers.get('X-NCF-Filename') || 'file.bin');
-        let ttlSec = Math.max(0, Number(request.headers.get('X-NCF-TTL') ?? url.searchParams.get('ttl') ?? 86400) || 0);
-        let burnAfterRead = (request.headers.get('X-NCF-Burn') || url.searchParams.get('burn')) === '1';
+        let contentType = request.headers.get('X-NCF-Content-Type') || request.headers.get('X-NQC-Content-Type') || reqContentType || 'application/octet-stream';
+        let filename = safeDecodeURIComponent(request.headers.get('X-NCF-Filename') || request.headers.get('X-NQC-Filename') || 'file.bin');
+        let ttlSec = Math.max(0, Number(request.headers.get('X-NCF-TTL') ?? request.headers.get('X-NQC-TTL') ?? url.searchParams.get('ttl') ?? 86400) || 0);
+        let burnAfterRead = (request.headers.get('X-NCF-Burn') || request.headers.get('X-NQC-Burn') || url.searchParams.get('burn')) === '1';
 
         if (/multipart\/form-data/i.test(reqContentType)) {
           const form = await request.formData();
@@ -2803,10 +3050,11 @@ export default {
         };
         const kvOpts = Object.assign(
           {},
-          ttlSec >= 60 ? { expirationTtl: ttlSec + 300 } : {},
+          ttlSec >= 60 ? { expirationTtl: ttlSec + 900 } : {},
           { metadata: safeKvMeta(record) }
         );
         await kv.put(`drop:item:${dropId}`, JSON.stringify(record), kvOpts);
+        await upsertDropIndexItem(kv, record);
         if (expiresAt > 0) {
           await patchCronState(kv, (cur) => ({
             nextDropExpireAt: cur.nextDropExpireAt > 0 ? Math.min(cur.nextDropExpireAt, expiresAt) : expiresAt
@@ -2854,8 +3102,8 @@ export default {
           changelog = String(payload.changelog || '').trim();
         } else {
           code = await request.text();
-          version = String(request.headers.get('X-NQC-Version') || '').trim().replace(/^v/i, '');
-          changelog = decodeURIComponent(request.headers.get('X-NQC-Changelog') || '');
+          version = String(request.headers.get('X-NCF-Version') || request.headers.get('X-NQC-Version') || '').trim().replace(/^v/i, '');
+          changelog = safeDecodeURIComponent(request.headers.get('X-NCF-Changelog') || request.headers.get('X-NQC-Changelog') || '');
         }
         if (!code || code.length < 100) {
           return jsonResponse({ ok: false, error: '上传的脚本代码内容为空或无效' }, 400);
@@ -2896,20 +3144,49 @@ export default {
       }
 
       // [#4] Temp Mail Endpoints (Lock-free per-message & per-address KV keys + metadata fast-path)
+      if (path === '/api/mail/config' && method === 'GET') {
+        const mailCfg = await getWorkerMailConfig(env);
+        return jsonResponse({ ok: true, defaultDomain: mailCfg.defaultDomain, domains: mailCfg.domains });
+      }
+
+      if (path === '/api/mail/config' && method === 'PUT') {
+        const kv = requireKV(env);
+        const body = await request.json().catch(() => ({}));
+        const rawDefault = String(body.defaultDomain ?? body.mailDomain ?? '').trim();
+        const defaultDomain = rawDefault ? sanitizeMailDomain(rawDefault) : '';
+        if (rawDefault && !defaultDomain) {
+          return jsonResponse({ ok: false, error: '邮箱域名格式无效，请填写形如 example.com 的域名' }, 400);
+        }
+        const rawDomains = Array.isArray(body.domains) ? body.domains : [];
+        const domains = [...new Set([
+          defaultDomain,
+          ...rawDomains.map(sanitizeMailDomain)
+        ].filter(Boolean))].slice(0, 30);
+        await kv.put('mail:config', JSON.stringify({
+          defaultDomain,
+          domains,
+          updatedAt: Date.now()
+        }));
+        return jsonResponse({ ok: true, defaultDomain, domains });
+      }
+
       if (path === '/api/mail/addresses' && method === 'GET') {
         const kv = requireKV(env);
         const savedList = await listSavedMailAddresses(kv);
+        const nowTs = Date.now();
         // Use KV key metadata directly (1 KV.list total instead of N+1 per-address KV.list fan-out)
         const enriched = savedList.slice(0, 50).map((entry) => {
           const addr = String(entry.address || '').trim().toLowerCase();
           if (!addr) return null;
+          const latestAt = Number(entry.metaLatestAt || 0);
+          const isTtlExpired = latestAt > 0 && nowTs - latestAt > 604800 * 1000;
           return {
             address: addr,
-            createdAt: entry.createdAt || Date.now(),
-            count: Number(entry.metaCount) || (entry.metaLatestAt ? 1 : 0),
-            latestSubject: entry.metaLatestSubject || '',
-            latestCode: entry.metaLatestCode || '',
-            latestAt: Number(entry.metaLatestAt || 0)
+            createdAt: entry.createdAt || nowTs,
+            count: isTtlExpired ? 0 : (Number(entry.metaCount) || (latestAt ? 1 : 0)),
+            latestSubject: isTtlExpired ? '' : (entry.metaLatestSubject || ''),
+            latestCode: isTtlExpired ? '' : (entry.metaLatestCode || ''),
+            latestAt
           };
         }).filter(Boolean);
         return jsonResponse({ ok: true, addresses: enriched });
@@ -2919,21 +3196,50 @@ export default {
       if (path === '/api/mail/address' && method === 'POST') {
         const kv = requireKV(env);
         const body = await request.json().catch(() => ({}));
-        const domain = String(body.domain || url.searchParams.get('domain') || env.MAIL_DOMAIN || '').trim().replace(/^@+/, '').toLowerCase();
+        const reqDom = String(body.domain || url.searchParams.get('domain') || '').trim();
+        const fallbackDom = reqDom ? '' : (await getWorkerMailConfig(env)).defaultDomain;
+        const domain = sanitizeMailDomain(reqDom || fallbackDom || env.MAIL_DOMAIN || '');
         if (!domain) {
           return jsonResponse({ ok: false, error: '请先配置临时邮箱域名（如 example.com）并在 CF 开启 Email Routing Catch-All' }, 400);
         }
         const prefix = String(body.prefix || url.searchParams.get('prefix') || '').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '')
           || `nqc-${Math.random().toString(36).slice(2, 8)}`;
         const address = `${prefix}@${domain}`;
-        const createdAt = Date.now();
+        let createdAt = Date.now();
+        let count = 0;
+        let latestSubject;
+        let latestCode;
+        let latestAt;
+        try {
+          const existingAddrRaw = await kv.get(`mail:addr:${address}`);
+          if (existingAddrRaw) {
+            const parsedAddr = JSON.parse(existingAddrRaw);
+            if (Number(parsedAddr?.createdAt) > 0) createdAt = Number(parsedAddr.createdAt);
+            if (Number.isFinite(Number(parsedAddr?.count))) count = Math.max(0, Number(parsedAddr.count));
+            if (parsedAddr?.latestSubject !== undefined) latestSubject = String(parsedAddr.latestSubject || '');
+            if (parsedAddr?.latestCode !== undefined) latestCode = String(parsedAddr.latestCode || '');
+            if (parsedAddr?.latestAt !== undefined) latestAt = Number(parsedAddr.latestAt) || 0;
+          }
+        } catch (_) {}
+        const addrPayload = Object.assign(
+          { address, createdAt, count },
+          latestSubject !== undefined ? { latestSubject } : {},
+          latestCode !== undefined ? { latestCode } : {},
+          latestAt !== undefined ? { latestAt } : {}
+        );
         await Promise.all([
           kv.put(`mail:active:${address}`, JSON.stringify({ address, createdAt }), { expirationTtl: 604800 }),
-          kv.put(`mail:addr:${address}`, JSON.stringify({ address, createdAt, count: 0 }), {
-            metadata: safeKvMeta({ address, createdAt, count: 0 })
+          kv.put(`mail:addr:${address}`, JSON.stringify(addrPayload), {
+            metadata: safeKvMeta(addrPayload)
           })
         ]);
-        const nextAddresses = (await listSavedMailAddresses(kv)).map((x) => ({ address: x.address, createdAt: x.createdAt }));
+        const updatedList = await upsertMailAddressIndex(kv, Object.assign(
+          { address, createdAt, metaCount: count },
+          latestSubject !== undefined ? { metaLatestSubject: latestSubject } : {},
+          latestCode !== undefined ? { metaLatestCode: latestCode } : {},
+          latestAt !== undefined ? { metaLatestAt: latestAt } : {}
+        ));
+        const nextAddresses = updatedList.map((x) => ({ address: x.address, createdAt: x.createdAt }));
         return jsonResponse({ ok: true, address, domain, createdAt, addresses: nextAddresses });
       }
 
@@ -2947,18 +3253,11 @@ export default {
           kv.delete(`mail:addr:${address}`),
           kv.delete(`mail:active:${address}`),
           kv.delete(`mail:latest:${address}`),
+          kv.delete(`mail:latest_otp:${address}`),
           deleteAllMailKeysForAddress(kv, address)
         ]);
-        const legacyRaw = await kv.get('mail:addresses');
-        if (legacyRaw) {
-          try {
-            const existingList = JSON.parse(legacyRaw);
-            const nextLegacy = (Array.isArray(existingList) ? existingList : []).filter((item) => String(item?.address || item || '').toLowerCase() !== address);
-            if (nextLegacy.length) await kv.put('mail:addresses', JSON.stringify(nextLegacy));
-            else await kv.delete('mail:addresses');
-          } catch (_) {}
-        }
-        const nextAddresses = (await listSavedMailAddresses(kv)).map((x) => ({ address: x.address, createdAt: x.createdAt }));
+        const updatedList = await removeMailAddressFromIndex(kv, address);
+        const nextAddresses = updatedList.map((x) => ({ address: x.address, createdAt: x.createdAt }));
         return jsonResponse({
           ok: true,
           deletedAddress: address,
@@ -2987,6 +3286,17 @@ export default {
           const list = await listMailboxMessages(kv, address, 10);
           latest = list[0] || null;
         }
+        if (since > 0 && !latest?.code && !latest?.verifyUrl) {
+          try {
+            const otpRaw = await kv.get(`mail:latest_otp:${address}`);
+            if (otpRaw) {
+              const parsedOtp = JSON.parse(otpRaw);
+              if (parsedOtp && Number(parsedOtp.receivedAt || 0) > since && (parsedOtp.code || parsedOtp.verifyUrl)) {
+                latest = parsedOtp;
+              }
+            }
+          } catch (_) {}
+        }
         return jsonResponse({
           ok: true,
           address,
@@ -3001,6 +3311,18 @@ export default {
       if (path === '/api/mail/messages' && method === 'GET') {
         const kv = requireKV(env);
         const address = String(url.searchParams.get('address') || '').trim().toLowerCase();
+        if (!address) {
+          return jsonResponse({
+            ok: true,
+            address: '',
+            page: 1,
+            pageSize: 10,
+            total: 0,
+            totalPages: 1,
+            hasMore: false,
+            messages: []
+          });
+        }
         const allMessages = await listMailboxMessages(kv, address, 120);
         const rawPage = parseInt(url.searchParams.get('page') || '1', 10);
         const hasExplicitSize = url.searchParams.has('pageSize') || url.searchParams.has('limit');
@@ -3032,47 +3354,78 @@ export default {
         if (!address) return jsonResponse({ ok: false, error: '缺少 address 参数（目标邮箱地址）' }, 400);
         const syncAddrSummary = async (msgs) => {
           let createdAt = Date.now();
+          let hadAddrRecord = false;
           try {
             const existingRaw = await kv.get(`mail:addr:${address}`);
             if (existingRaw) {
+              hadAddrRecord = true;
               const existing = JSON.parse(existingRaw);
               if (Number(existing?.createdAt) > 0) createdAt = Number(existing.createdAt);
             }
           } catch (_) {}
           const top = msgs[0] || null;
-          const tasks = [
-            kv.put(`mail:addr:${address}`, JSON.stringify({
-              address,
-              createdAt,
-              updatedAt: Date.now(),
-              count: msgs.length
-            }), {
+          const summaryMeta = {
+            address,
+            createdAt,
+            count: msgs.length,
+            latestSubject: top?.subject || '',
+            latestCode: top?.code || '',
+            latestAt: Number(top?.receivedAt || 0)
+          };
+          const tasks = [];
+          if (hadAddrRecord) {
+            tasks.push(kv.put(`mail:addr:${address}`, JSON.stringify(Object.assign({}, summaryMeta, { updatedAt: Date.now() })), {
               expirationTtl: 604800 * 4,
-              metadata: safeKvMeta({
-                address,
-                createdAt,
-                count: msgs.length,
-                latestSubject: top?.subject || '',
-                latestCode: top?.code || '',
-                latestAt: Number(top?.receivedAt || 0)
-              })
-            })
-          ];
+              metadata: safeKvMeta(summaryMeta)
+            }));
+          }
           if (top) {
             tasks.push(kv.put(`mail:latest:${address}`, JSON.stringify(top), { expirationTtl: 604800 }));
           } else {
             tasks.push(kv.delete(`mail:latest:${address}`));
           }
           await Promise.all(tasks);
+          if (hadAddrRecord) {
+            await upsertMailAddressIndex(kv, {
+              address,
+              createdAt,
+              metaCount: msgs.length,
+              metaLatestSubject: top?.subject || '',
+              metaLatestCode: top?.code || '',
+              metaLatestAt: Number(top?.receivedAt || 0)
+            });
+          }
         };
         if (!msgId) {
           await deleteAllMailKeysForAddress(kv, address);
+          await kv.delete(`mail:latest_otp:${address}`);
           await syncAddrSummary([]);
           return jsonResponse({ ok: true, address, cleared: true, remaining: 0, messages: [] });
         }
+        try {
+          const otpRaw = await kv.get(`mail:latest_otp:${address}`);
+          if (otpRaw) {
+            const parsedOtp = JSON.parse(otpRaw);
+            if (parsedOtp?.id === msgId) {
+              await kv.delete(`mail:latest_otp:${address}`);
+            }
+          }
+        } catch (_) {}
         const { deletedCount } = await deleteAllMailKeysForAddress(kv, address, msgId);
-        const remainingMsgs = await listMailboxMessages(kv, address, 100);
-        await syncAddrSummary(remainingMsgs);
+        const { messages: remainingMsgs, ok: listOk } = await listMailboxMessagesWithStatus(kv, address, 100);
+        if (listOk || remainingMsgs.length > 0) {
+          await syncAddrSummary(remainingMsgs);
+        } else {
+          try {
+            const latestRaw = await kv.get(`mail:latest:${address}`);
+            if (latestRaw) {
+              const parsedLatest = JSON.parse(latestRaw);
+              if (parsedLatest?.id === msgId) {
+                await kv.delete(`mail:latest:${address}`);
+              }
+            }
+          } catch (_) {}
+        }
         return jsonResponse({
           ok: true,
           address,
@@ -3195,7 +3548,7 @@ export default {
       if (path === '/api/digest/config' && method === 'GET') {
         const kv = requireKV(env);
         const cfg = await readDigestConfig(kv, env);
-        return jsonResponse({ ok: true, config: { enabled: Boolean(cfg.enabled), pushTime: cfg.pushTime || '08:30', lastSentDate: cfg.lastSentDate || '' } });
+        return jsonResponse({ ok: true, config: { enabled: Boolean(cfg.enabled), pushTime: normalizePushTime(cfg.pushTime), lastSentDate: cfg.lastSentDate || '' } });
       }
 
       if (path === '/api/digest/config' && method === 'PUT') {
@@ -3204,7 +3557,7 @@ export default {
         const existing = await readDigestConfig(kv, env);
         const next = Object.assign({}, existing, {
           enabled: Boolean(body.enabled), // Strict opt-in switch!
-          pushTime: String(body.pushTime || '08:30'),
+          pushTime: normalizePushTime(body.pushTime || existing.pushTime || '08:30'),
           timezone: String(body.timezone || 'Asia/Shanghai'),
           randomCount: Number(body.randomCount) || 3,
           notionToken: body.notionToken ?? existing.notionToken ?? '',
@@ -3382,9 +3735,9 @@ export default {
           typeId: String(body.typeId || 'paragraph'),
           typeLabel: String(body.typeLabel || '文本'),
           tags: Array.isArray(body.tags) ? body.tags.slice(0, 12) : [],
-          images: Array.isArray(body.images) ? body.images.slice(0, 8) : [],
+          images: Array.isArray(body.images) ? body.images.map(safeHttpUrl).filter(Boolean).slice(0, 8) : [],
           sourceTitle: String(body.sourceTitle || ''),
-          sourceUrl: String(body.sourceUrl || ''),
+          sourceUrl: safeHttpUrl(body.sourceUrl),
           burnAfterRead: Boolean(body.burnAfterRead),
           salt,
           passwordHash,
@@ -3577,6 +3930,7 @@ export default {
           let buf = '';
           let thinkState = wantNoThink ? 'check' : 'pass';
           let thinkBuf = '';
+          let doneSent = false;
           const emitFilteredToken = (rawTok, controller) => {
             if (!rawTok) return;
             if (thinkState === 'pass') {
@@ -3609,33 +3963,63 @@ export default {
               }
             }
           };
+          const flushPendingThink = (controller) => {
+            if (!thinkBuf) return;
+            if (thinkState === 'check') {
+              controller.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: thinkBuf } }] })}\n\n`));
+              thinkBuf = '';
+              thinkState = 'pass';
+            } else if (thinkState === 'in_think') {
+              const remainder = thinkBuf.replace(/^\s*<think>\s*/i, '');
+              thinkBuf = '';
+              thinkState = 'pass';
+              if (remainder) {
+                controller.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: remainder } }] })}\n\n`));
+              }
+            }
+          };
+          const handleSseLine = (rawLine, controller) => {
+            const line = rawLine.trim();
+            if (!line.startsWith('data:')) return;
+            const payload = line.slice(5).trim();
+            if (payload === '[DONE]') {
+              flushPendingThink(controller);
+              if (!doneSent) {
+                controller.enqueue(enc.encode('data: [DONE]\n\n'));
+                doneSent = true;
+              }
+              return;
+            }
+            try {
+              const parsed = JSON.parse(payload);
+              const token = parsed.response ?? parsed.choices?.[0]?.delta?.content ?? '';
+              if (token) emitFilteredToken(token, controller);
+            } catch (_) {}
+          };
 
           const transform = new TransformStream({
             transform(chunk, controller) {
               buf += dec.decode(chunk, { stream: true });
               let idx;
               while ((idx = buf.indexOf('\n')) >= 0) {
-                const line = buf.slice(0, idx).trim();
+                const line = buf.slice(0, idx);
                 buf = buf.slice(idx + 1);
-                if (!line.startsWith('data:')) continue;
-                const payload = line.slice(5).trim();
-                if (payload === '[DONE]') {
-                  controller.enqueue(enc.encode('data: [DONE]\n\n'));
-                  continue;
-                }
-                try {
-                  const parsed = JSON.parse(payload);
-                  const token = parsed.response ?? parsed.choices?.[0]?.delta?.content ?? '';
-                  if (token) emitFilteredToken(token, controller);
-                } catch (_) {}
+                handleSseLine(line, controller);
               }
             },
             flush(controller) {
-              if (thinkState === 'check' && thinkBuf) {
-                controller.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: thinkBuf } }] })}\n\n`));
-                thinkBuf = '';
+              buf += dec.decode();
+              if (buf.trim()) {
+                for (const remLine of buf.split('\n')) {
+                  handleSseLine(remLine, controller);
+                }
+                buf = '';
               }
-              controller.enqueue(enc.encode('data: [DONE]\n\n'));
+              flushPendingThink(controller);
+              if (!doneSent) {
+                controller.enqueue(enc.encode('data: [DONE]\n\n'));
+                doneSent = true;
+              }
             }
           });
           return new Response(cfStream.pipeThrough(transform), {
@@ -3686,14 +4070,26 @@ export default {
 
       let prevCreatedAt = item.receivedAt;
       let prevCount = 0;
+      let existingAddrRaw = null;
       try {
-        const existingAddrRaw = await env.KV.get(`mail:addr:${toAddress}`);
+        existingAddrRaw = await env.KV.get(`mail:addr:${toAddress}`);
         if (existingAddrRaw) {
           const parsedAddr = JSON.parse(existingAddrRaw);
           if (Number(parsedAddr?.createdAt) > 0) prevCreatedAt = Number(parsedAddr.createdAt);
           if (Number.isFinite(Number(parsedAddr?.count))) prevCount = Math.max(0, Number(parsedAddr.count));
         }
       } catch (_) {}
+      let isKnownMailbox = Boolean(existingAddrRaw);
+      if (!isKnownMailbox) {
+        try {
+          const activeRaw = await env.KV.get(`mail:active:${toAddress}`);
+          if (activeRaw) {
+            isKnownMailbox = true;
+            const parsedActive = JSON.parse(activeRaw);
+            if (Number(parsedActive?.createdAt) > 0) prevCreatedAt = Number(parsedActive.createdAt);
+          }
+        } catch (_) {}
+      }
       const nextCount = prevCount + 1;
 
       const invTs = makeMailInvTs(item.receivedAt);
@@ -3706,35 +4102,53 @@ export default {
         verifyUrl: item.verifyUrl,
         receivedAt: item.receivedAt
       });
-      await Promise.all([
+      const kvWrites = [
         env.KV.put(`mail:msg:${toAddress}:${invTs}:${item.id}`, JSON.stringify(item), {
-          expirationTtl: 604800,
-          metadata: msgMeta
-        }),
-        env.KV.put(`mail:recentmsg:${invTs}:${item.id}`, JSON.stringify(item), {
           expirationTtl: 604800,
           metadata: msgMeta
         }),
         env.KV.put(`mail:latest:${toAddress}`, JSON.stringify(item), {
           expirationTtl: 604800
-        }),
-        env.KV.put(`mail:addr:${toAddress}`, JSON.stringify({
+        })
+      ];
+      if (item.code || item.verifyUrl) {
+        kvWrites.push(env.KV.put(`mail:latest_otp:${toAddress}`, JSON.stringify(item), {
+          expirationTtl: 604800
+        }));
+      }
+      if (isKnownMailbox) {
+        const addrSummary = {
           address: toAddress,
           createdAt: prevCreatedAt,
           updatedAt: item.receivedAt,
-          count: nextCount
-        }), {
-          expirationTtl: 604800 * 4,
-          metadata: safeKvMeta({
+          count: nextCount,
+          latestSubject: item.subject,
+          latestCode: item.code,
+          latestAt: item.receivedAt
+        };
+        kvWrites.push(
+          env.KV.put(`mail:addr:${toAddress}`, JSON.stringify(addrSummary), {
+            expirationTtl: 604800 * 4,
+            metadata: safeKvMeta({
+              address: toAddress,
+              createdAt: prevCreatedAt,
+              count: nextCount,
+              latestSubject: item.subject,
+              latestCode: item.code,
+              latestAt: item.receivedAt
+            })
+          }),
+          upsertMailAddressIndex(env.KV, {
             address: toAddress,
             createdAt: prevCreatedAt,
-            count: nextCount,
-            latestSubject: item.subject,
-            latestCode: item.code,
-            latestAt: item.receivedAt
+            metaCount: nextCount,
+            metaLatestSubject: item.subject,
+            metaLatestCode: item.code,
+            metaLatestAt: item.receivedAt
           })
-        })
-      ]);
+        );
+      }
+      await Promise.all(kvWrites);
     } catch (err) {
       console.error('[NQC Email Worker] Failed to parse incoming email:', err);
     }
@@ -3747,7 +4161,7 @@ export default {
 
     // Fast gatekeeper: 1 single KV.get when idle -> 0 KV.list, 0 KV.put, 0 R2.list!
     const existingCronState = await readCronState(env.KV);
-    const isFirstInit = !existingCronState;
+    const isFirstInit = !existingCronState || !existingCronState.initialized;
     const nextState = existingCronState ? Object.assign({}, existingCronState) : defaultCronState();
 
     const needReminders = isFirstInit || (Number(nextState.nextReminderAt) > 0 && Number(nextState.nextReminderAt) <= now);
@@ -3755,7 +4169,7 @@ export default {
     let needDigest = isFirstInit;
     if (!needDigest && nextState.digestEnabled) {
       const { date, hm } = localDateTimeParts(nextState.digestTimezone || 'Asia/Shanghai');
-      needDigest = nextState.digestLastSentDate !== date && hm >= String(nextState.digestPushTime || '08:30');
+      needDigest = nextState.digestLastSentDate !== date && hm >= normalizePushTime(nextState.digestPushTime);
     }
 
     if (!needReminders && !needDigest && !needDrops) {
@@ -3771,7 +4185,7 @@ export default {
           if (n > 0 && (minRemainingDue === 0 || n < minRemainingDue)) minRemainingDue = n;
         };
 
-        const remKeys = await kvListAll(env.KV, 'rem:item:', 250);
+        const { keys: remKeys, ok: remListOk } = await kvListSafe(env.KV, 'rem:item:', 250);
         for (const k of remKeys) {
           const metaDue = Number(k.metadata?.dueAt || 0);
           if (metaDue > now) {
@@ -3831,7 +4245,9 @@ export default {
           }
           for (const rem of remaining) trackDue(rem?.dueAt);
         }
-        nextState.nextReminderAt = minRemainingDue;
+        if (remListOk || minRemainingDue > 0) {
+          nextState.nextReminderAt = minRemainingDue;
+        }
       } catch (err) {
         console.error('[NQC Cron] Reminder error:', err);
       }
@@ -3842,17 +4258,17 @@ export default {
       try {
         const cfg = await readDigestConfig(env.KV, env);
         nextState.digestEnabled = Boolean(cfg?.enabled);
-        nextState.digestPushTime = String(cfg?.pushTime || '08:30');
+        nextState.digestPushTime = normalizePushTime(cfg?.pushTime);
         nextState.digestTimezone = String(cfg?.timezone || 'Asia/Shanghai');
         nextState.digestLastSentDate = String(cfg?.lastSentDate || '');
         if (cfg && cfg.enabled === true) {
           const { date, hm } = localDateTimeParts(cfg.timezone || 'Asia/Shanghai');
-          const targetHm = String(cfg.pushTime || '08:30');
+          const targetHm = normalizePushTime(cfg.pushTime);
           if (cfg.lastSentDate !== date && hm >= targetHm) {
+            await generateAndSendDigest(cfg, env, { force: false });
             cfg.lastSentDate = date;
             nextState.digestLastSentDate = date;
             await writeDigestConfig(env.KV, cfg, env);
-            await generateAndSendDigest(cfg, env, { force: false });
           }
         }
       } catch (err) {
@@ -3863,18 +4279,21 @@ export default {
     // 3. Physically clean up expired R2 Airdrop files (`drops/*`)
     if (needDrops) {
       try {
-        const activeDrops = await cleanupExpiredDrops(env);
+        const { active: activeDrops, ok: dropsListOk } = await cleanupExpiredDropsWithStatus(env);
         let minDropExpire = 0;
         for (const d of (Array.isArray(activeDrops) ? activeDrops : [])) {
           const exp = Number(d?.expiresAt || 0);
           if (exp > 0 && (minDropExpire === 0 || exp < minDropExpire)) minDropExpire = exp;
         }
-        nextState.nextDropExpireAt = minDropExpire;
+        if (dropsListOk || minDropExpire > 0) {
+          nextState.nextDropExpireAt = minDropExpire;
+        }
       } catch (err) {
         console.error('[NQC Cron] Drop cleanup error:', err);
       }
     }
 
+    nextState.initialized = true;
     if (isFirstInit || JSON.stringify(nextState) !== JSON.stringify(existingCronState)) {
       try {
         await env.KV.put(CRON_STATE_KEY, JSON.stringify(nextState));

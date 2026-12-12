@@ -8,8 +8,50 @@
   // ===========================================================================
 
   let ragSyncTimer = 0;
-  const ragSyncedHashMap = new Map();
+  let ragSyncInflight = null;
+  const ragPendingItems = new Map();
   const ragPendingPruneIds = new Set();
+
+  function getRagHashesStorageKey() {
+    return APP.ragHashesKey || 'ncf.rag.hashes.v1';
+  }
+
+  function readWorkerRagHashes(workerBase) {
+    const key = normalizeWorkerBase(workerBase || state.config?.cf?.workerUrl);
+    if (!key) return new Map();
+    const raw = storage.get(getRagHashesStorageKey(), null);
+    const bucket = raw && typeof raw === 'object' && raw[key] && typeof raw[key] === 'object' ? raw[key] : {};
+    return new Map(Object.entries(bucket));
+  }
+
+  function writeWorkerRagHashes(workerBase, updates = [], pruneIds = []) {
+    const key = normalizeWorkerBase(workerBase || state.config?.cf?.workerUrl);
+    if (!key) return;
+    const storageKey = getRagHashesStorageKey();
+    const raw = storage.get(storageKey, null);
+    const root = raw && typeof raw === 'object' ? Object.assign({}, raw) : {};
+    const map = new Map(Object.entries(root[key] && typeof root[key] === 'object' ? root[key] : {}));
+    for (const pid of pruneIds) {
+      if (pid) map.delete(pid);
+    }
+    for (const it of updates) {
+      if (it?.id && it.hash) {
+        map.delete(it.id);
+        map.set(it.id, it.hash);
+      }
+    }
+    while (map.size > 300) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey === undefined) break;
+      map.delete(oldestKey);
+    }
+    root[key] = Object.fromEntries(map);
+    const workerKeys = Object.keys(root);
+    while (workerKeys.length > 8) {
+      delete root[workerKeys.shift()];
+    }
+    storage.set(storageKey, root);
+  }
 
   function quickRecordHash(rec) {
     const raw = `${rec?.title || ''}\n${recordTagsOf(rec).join(',')}\n${rec?.sourceTitle || ''}\n${String(rec?.content || '').slice(0, 1800)}`;
@@ -21,42 +63,86 @@
     return (h >>> 0).toString(36);
   }
 
+  function buildRagSyncItem(rec) {
+    if (!rec?.id) return null;
+    return {
+      id: rec.id,
+      title: rec.title || '',
+      content: String(rec.content || '').slice(0, 1800),
+      tags: recordTagsOf(rec),
+      sourceTitle: rec.sourceTitle || '',
+      updatedAt: Date.parse(rec.lastEditedAt || rec.createdAt || '') || Date.now(),
+      hash: quickRecordHash(rec)
+    };
+  }
+
   function scheduleRagIndexSync(records = state.records, pruneIds = []) {
     if (typeof cfWorkerReady !== 'function' || !cfWorkerReady()) return;
+    const workerBase = normalizeWorkerBase(state.config?.cf?.workerUrl);
+    if (!workerBase) return;
+    const syncedMap = readWorkerRagHashes(workerBase);
+    const askEnabled = Boolean(state.config?.askWithNotes);
+
     for (const pid of pruneIds) {
-      if (pid) {
+      if (!pid) continue;
+      ragPendingItems.delete(pid);
+      if (askEnabled || syncedMap.has(pid)) {
         ragPendingPruneIds.add(pid);
-        ragSyncedHashMap.delete(pid);
       }
     }
+
+    if (askEnabled && Array.isArray(records)) {
+      for (const rec of records.slice(0, 60)) {
+        const item = buildRagSyncItem(rec);
+        if (!item) continue;
+        ragPendingPruneIds.delete(item.id);
+        if (syncedMap.get(item.id) === item.hash) continue;
+        ragPendingItems.set(item.id, item);
+      }
+    }
+
+    if (!ragPendingItems.size && !ragPendingPruneIds.size) return;
+
     clearTimeout(ragSyncTimer);
     ragSyncTimer = setTimeout(async () => {
       if (!cfWorkerReady()) return;
-      const list = Array.isArray(records) ? records.slice(0, 60) : [];
+      if (ragSyncInflight) {
+        await ragSyncInflight.catch(() => {});
+      }
+      const activeWorkerBase = normalizeWorkerBase(state.config?.cf?.workerUrl);
+      if (!activeWorkerBase) return;
+      const latestHashes = readWorkerRagHashes(activeWorkerBase);
       const items = [];
-      for (const rec of list) {
-        if (!rec?.id) continue;
-        const hash = quickRecordHash(rec);
-        if (ragSyncedHashMap.get(rec.id) === hash) continue;
-        items.push({
-          id: rec.id,
-          title: rec.title || '',
-          content: String(rec.content || '').slice(0, 1800),
-          tags: recordTagsOf(rec),
-          sourceTitle: rec.sourceTitle || '',
-          updatedAt: Date.parse(rec.lastEditedAt || rec.createdAt || '') || Date.now(),
-          hash
-        });
+      for (const [id, it] of ragPendingItems.entries()) {
+        if (latestHashes.get(id) === it.hash) {
+          ragPendingItems.delete(id);
+          continue;
+        }
+        items.push(it);
+        if (items.length >= 60) break;
       }
       const prunes = Array.from(ragPendingPruneIds);
       if (!items.length && !prunes.length) return;
-      ragPendingPruneIds.clear();
-      try {
+
+      const syncPromise = (async () => {
         await cfWorkerRequest('POST', '/api/rag/sync', { items, pruneIds: prunes }, { timeout: 25000 });
+        writeWorkerRagHashes(activeWorkerBase, items, prunes);
         for (const it of items) {
-          ragSyncedHashMap.set(it.id, it.hash);
+          if (ragPendingItems.get(it.id)?.hash === it.hash) {
+            ragPendingItems.delete(it.id);
+          }
         }
-      } catch (_) {}
+        for (const pid of prunes) {
+          ragPendingPruneIds.delete(pid);
+        }
+      })();
+      ragSyncInflight = syncPromise;
+      try {
+        await syncPromise;
+      } catch (_) {
+      } finally {
+        if (ragSyncInflight === syncPromise) ragSyncInflight = null;
+      }
     }, 1800);
   }
 
@@ -89,20 +175,38 @@
     const vectorTask = (typeof cfWorkerReady === 'function' && cfWorkerReady() && String(question || '').trim())
       ? (async () => {
           try {
-            if (state.records?.length) {
-              //Opportunistically push any unsynced local notes before querying if index hasn't synced yet
-              const unsynced = state.records.slice(0, 30).filter((r) => r?.id && ragSyncedHashMap.get(r.id) !== quickRecordHash(r));
-              if (unsynced.length) {
+            if (ragSyncInflight) {
+              await ragSyncInflight.catch(() => {});
+            }
+            const workerBase = normalizeWorkerBase(state.config?.cf?.workerUrl);
+            if (workerBase && (state.records?.length || ragPendingPruneIds.size)) {
+              const syncedMap = readWorkerRagHashes(workerBase);
+              const unsynced = (state.records || []).slice(0, 30).filter((r) => r?.id && syncedMap.get(r.id) !== quickRecordHash(r));
+              const prunes = Array.from(ragPendingPruneIds);
+              if (unsynced.length || prunes.length) {
                 const syncItems = unsynced.map((rec) => ({
                   id: rec.id,
                   title: rec.title || '',
                   content: String(rec.content || '').slice(0, 1800),
                   tags: recordTagsOf(rec),
                   sourceTitle: rec.sourceTitle || '',
+                  updatedAt: Date.parse(rec.lastEditedAt || rec.createdAt || '') || Date.now(),
                   hash: quickRecordHash(rec)
                 }));
-                await cfWorkerRequest('POST', '/api/rag/sync', { items: syncItems }, { timeout: 8000 });
-                for (const it of syncItems) ragSyncedHashMap.set(it.id, it.hash);
+                const inlineSync = (async () => {
+                  await cfWorkerRequest('POST', '/api/rag/sync', { items: syncItems, pruneIds: prunes }, { timeout: 8000 });
+                  writeWorkerRagHashes(workerBase, syncItems, prunes);
+                  for (const it of syncItems) {
+                    if (ragPendingItems.get(it.id)?.hash === it.hash) ragPendingItems.delete(it.id);
+                  }
+                  for (const pid of prunes) ragPendingPruneIds.delete(pid);
+                })();
+                ragSyncInflight = inlineSync;
+                try {
+                  await inlineSync;
+                } finally {
+                  if (ragSyncInflight === inlineSync) ragSyncInflight = null;
+                }
               }
             }
             const vRes = await cfWorkerRequest('POST', '/api/rag/query', { query: String(question).slice(0, 800), topK: 8 }, { timeout: 6500 });
@@ -312,7 +416,17 @@
     }
 
     const ds = imgEl?.dataset || {};
-    for (const candidate of [ds.original, ds.lazySrc, ds.actualsrc, ds.src, imgEl?.currentSrc, imgEl?.src]) {
+    for (const candidate of [
+      ds.zoomSrc,
+      ds.original,
+      ds.fullSrc,
+      ds.largeFile,
+      imgEl?.currentSrc,
+      ds.src,
+      ds.lazySrc,
+      ds.actualsrc,
+      imgEl?.src
+    ]) {
       pushCandidate(candidate);
     }
 
@@ -321,10 +435,20 @@
   }
 
   function extFromMime(mime) {
-    const sub = String(mime || 'image/png').split('/')[1]?.toLowerCase() || 'png';
+    const sub = String(mime || 'image/png').split(';')[0].split('/')[1]?.toLowerCase() || 'png';
     if (sub === 'jpeg' || sub === 'jpg') return 'jpg';
     if (sub.includes('svg')) return 'svg';
+    if (sub === 'x-icon' || sub === 'vnd.microsoft.icon') return 'ico';
     return sub.replace(/[^a-z0-9]/g, '') || 'png';
+  }
+
+  function mimeFromImageExt(ext) {
+    const clean = String(ext || '').toLowerCase().replace(/^\./, '');
+    if (clean === 'jpg' || clean === 'jpeg') return 'image/jpeg';
+    if (clean === 'svg') return 'image/svg+xml';
+    if (clean === 'ico') return 'image/x-icon';
+    if (['png', 'gif', 'webp', 'avif', 'bmp'].includes(clean)) return `image/${clean}`;
+    return '';
   }
 
   function sanitizeImageBaseName(rawTitle, ext = 'png') {
@@ -407,8 +531,12 @@
           return r.blob();
         })
         .then((blob) => {
-          const mime = blob.type || 'image/png';
-          return new File([blob], sanitizeImageBaseName(hintTitle, extFromMime(mime)), { type: mime });
+          const rawMime = String(blob.type || '').split(';')[0].trim().toLowerCase();
+          if (rawMime && !rawMime.startsWith('image/') && rawMime !== 'application/octet-stream') {
+            throw new Error(L('目标地址未返回有效图片数据', 'Response is not a valid image'));
+          }
+          const actualMime = rawMime.startsWith('image/') ? rawMime : 'image/png';
+          return new File([blob], sanitizeImageBaseName(hintTitle, extFromMime(actualMime)), { type: actualMime });
         });
     }
 
@@ -420,6 +548,25 @@
       safe = safeUrl(raw);
     }
     if (!safe) return Promise.reject(new Error(L('无效的图片地址', 'Invalid image URL')));
+
+    const urlExtMatch = /\.(png|jpe?g|gif|webp|avif|svg|bmp|ico)(?:[?#]|$)/i.exec(safe);
+    const urlImpliedMime = urlExtMatch ? mimeFromImageExt(urlExtMatch[1]) : '';
+
+    const buildVerifiedImageFile = (blob, fallbackName) => {
+      const rawMime = String(blob?.type || '').split(';')[0].trim().toLowerCase();
+      let actualMime = '';
+      if (rawMime.startsWith('image/')) {
+        actualMime = rawMime;
+      } else if ((!rawMime || rawMime === 'application/octet-stream') && urlImpliedMime) {
+        actualMime = urlImpliedMime;
+      } else {
+        throw new Error(L('目标地址未返回有效图片数据', 'Response is not a valid image'));
+      }
+      const ext = extFromMime(actualMime);
+      const stem = String(fallbackName || '').replace(/\.[a-z0-9]{2,5}$/i, '').trim();
+      const finalName = stem ? `${stem}.${ext}` : sanitizeImageBaseName(hintTitle, ext);
+      return new File([blob], finalName, { type: actualMime });
+    };
 
     return new Promise((resolve, reject) => {
       const fallbackName = (() => {
@@ -441,10 +588,11 @@
           timeout: 30000,
           onload(resp) {
             if (resp.status >= 200 && resp.status < 300 && resp.response instanceof Blob) {
-              const mime = resp.response.type || 'image/png';
-              const finalName = /\.[a-z0-9]{2,5}$/i.test(fallbackName) ? fallbackName : sanitizeImageBaseName(hintTitle, extFromMime(mime));
-              const file = new File([resp.response], finalName, { type: mime });
-              resolve(file);
+              try {
+                resolve(buildVerifiedImageFile(resp.response, fallbackName));
+              } catch (mimeErr) {
+                reject(mimeErr);
+              }
             } else {
               reject(new Error(`抓取图片失败 (HTTP ${resp.status})`));
             }
@@ -460,7 +608,7 @@
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
           return r.blob();
         })
-        .then((blob) => resolve(new File([blob], fallbackName, { type: blob.type || 'image/png' })))
+        .then((blob) => resolve(buildVerifiedImageFile(blob, fallbackName)))
         .catch((e) => reject(e));
     });
   }
@@ -542,7 +690,57 @@
   // ---------------------------------------------------------------------------
 
   async function fileToVisionDataUrl(file, maxSide = 1560) {
-    const mime = /^image\/(png|jpeg|jpg|webp|gif)$/i.test(file.type || '') ? file.type : 'image/jpeg';
+    const rawMime = String(file?.type || '').split(';')[0].trim().toLowerCase();
+    const isSvg = rawMime === 'image/svg+xml' || String(file?.name || '').toLowerCase().endsWith('.svg');
+    if (
+      isSvg
+      && typeof document !== 'undefined'
+      && typeof document.createElement === 'function'
+      && typeof URL !== 'undefined'
+      && typeof URL.createObjectURL === 'function'
+    ) {
+      let objUrl = '';
+      try {
+        objUrl = URL.createObjectURL(file);
+        const img = await new Promise((resolve, reject) => {
+          const el = new Image();
+          const timer = setTimeout(() => reject(new Error('SVG load timeout')), 4000);
+          el.onload = () => {
+            clearTimeout(timer);
+            resolve(el);
+          };
+          el.onerror = (err) => {
+            clearTimeout(timer);
+            reject(err);
+          };
+          el.src = objUrl;
+        });
+        const srcW = Number(img.naturalWidth || img.width || 800);
+        const srcH = Number(img.naturalHeight || img.height || 600);
+        const maxDim = Math.max(srcW, srcH, 1);
+        const scale = maxDim < 360 ? Math.min(2, maxSide / maxDim) : Math.min(1, maxSide / maxDim);
+        const cw = Math.max(1, Math.round(srcW * scale));
+        const ch = Math.max(1, Math.round(srcH * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = cw;
+        canvas.height = ch;
+        const ctx = canvas.getContext?.('2d');
+        if (ctx) {
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, cw, ch);
+          ctx.drawImage(img, 0, 0, cw, ch);
+          const pngOut = canvas.toDataURL('image/png');
+          if (typeof pngOut === 'string' && pngOut.startsWith('data:image/')) return pngOut;
+        }
+      } catch (_) {
+      } finally {
+        if (objUrl) {
+          try { URL.revokeObjectURL(objUrl); } catch (_) {}
+        }
+      }
+    }
+
+    const mime = /^image\/(png|jpeg|jpg|webp|gif)$/i.test(rawMime) ? rawMime : 'image/jpeg';
     if (typeof createImageBitmap === 'function' && typeof document.createElement === 'function') {
       try {
         const bmp = await createImageBitmap(file);
@@ -581,15 +779,24 @@
 
   function visionModelConfigs() {
     const list = [];
+    const seen = new Set();
+    const pushUnique = (cfg) => {
+      if (!cfg) return;
+      const key = `${String(cfg.baseUrl || '').trim().replace(/\/+$/, '')}|${String(cfg.model || '').trim()}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      list.push(cfg);
+    };
     const customGeneral = rawAiConfigOf('general');
     const customTranslate = rawAiConfigOf('translate');
     if (translationModelReady(customTranslate)) {
-      list.push(Object.assign({}, customTranslate, {
+      pushUnique(Object.assign({}, customTranslate, {
         model: normalizeVisionModelId(customTranslate.model),
         temperature: 0.15
       }));
-    } else if (translationModelReady(customGeneral)) {
-      list.push(Object.assign({}, customGeneral, {
+    }
+    if (translationModelReady(customGeneral)) {
+      pushUnique(Object.assign({}, customGeneral, {
         model: normalizeVisionModelId(customGeneral.model),
         temperature: 0.15
       }));
@@ -599,7 +806,7 @@
       const workerBase = normalizeWorkerBase(cf.workerUrl);
       const workerToken = String(cf.workerToken || '').trim();
       if (workerBase && workerToken) {
-        list.push({
+        pushUnique({
           baseUrl: `${workerBase}/api/ai/v1`,
           apiKey: workerToken,
           model: '@cf/meta/llama-4-scout-17b-16e-instruct',
@@ -707,12 +914,29 @@
     return text;
   }
 
+  function resolveImgTranslatePromptLang(targetCode) {
+    if (targetCode === 'custom') {
+      return String(state.config?.imgTranslateCustomLang || '').trim() || 'English';
+    }
+    return AI_LANGUAGE_NAMES[targetCode] || 'English';
+  }
+
+  function imgTranslateCacheLangKey(targetCode) {
+    if (targetCode === 'auto') {
+      return `auto:${state.config?.imgTranslateAutoEnTo || 'zh'}->${state.config?.imgTranslateAutoZhTo || 'en'}`;
+    }
+    if (targetCode === 'custom') {
+      return `custom:${String(state.config?.imgTranslateCustomLang || '').trim() || 'English'}`;
+    }
+    return String(targetCode || 'en');
+  }
+
   function positionImgTransPopover() {
     if (!ui.imgTransPopover || ui.imgTransPopover.hidden) return;
     const it = state.imgTranslate;
     const isWide = it.mode === 'table' || it.mode === 'latex' || it.sourceKind === 'region';
     ui.imgTransPopover.classList.toggle('wide', isWide);
-    const cardW = isWide ? Math.min(440, window.innerWidth - 20) : 364;
+    const cardW = isWide ? Math.min(456, window.innerWidth - 20) : Math.min(420, window.innerWidth - 20);
     const cardH = ui.imgTransPopover.offsetHeight > 40 ? ui.imgTransPopover.offsetHeight : 250;
     if (it.pos && Number.isFinite(it.pos.left) && Number.isFinite(it.pos.top)) {
       const left = clamp(it.pos.left, 8, Math.max(8, window.innerWidth - cardW - 8));
@@ -743,17 +967,17 @@
       ui.imgTransPopover.innerHTML = '';
       return;
     }
-    const mode = ['translate', 'analyze', 'table', 'latex'].includes(it.mode) ? it.mode : 'translate';
-    const langChoices = [
-      ['auto', L('自动', 'Auto')],
-      ['zh', '中文'],
-      ['en', 'EN'],
-      ['ja', '日本語']
-    ];
+    if (typeof ensurePanelStyles === 'function') ensurePanelStyles();
+    const mode = ['ocr', 'translate', 'analyze', 'table', 'latex'].includes(it.mode) ? it.mode : 'translate';
+    const curTarget = it.target || state.config?.imgTranslateTarget || 'en';
+    const curCustomLang = String(state.config?.imgTranslateCustomLang || '');
     let bodyHtml = '';
     const liveStreamRaw = it.busy && it.streamingText ? String(it.streamingText) : '';
     if (it.busy && liveStreamRaw) {
-      if (mode === 'analyze') {
+      if (mode === 'ocr') {
+        const cleanLive = liveStreamRaw.replace(/^```[a-z]*\s*/i, '').replace(/\s*```$/i, '').replace(/^\[\[OCR\]\]\s*/i, '').trim();
+        bodyHtml = `<div class="img-trans-text" data-i18n-skip>${escapeHTML(cleanLive || '…')}</div>`;
+      } else if (mode === 'analyze') {
         const cleanLive = liveStreamRaw.replace(/^```[a-z]*\s*/i, '').replace(/\s*```$/i, '').trim();
         bodyHtml = `<div class="img-trans-md" data-i18n-skip>${renderAIText(cleanLive)}</div>`;
       } else if (mode === 'table') {
@@ -773,20 +997,24 @@
     } else if (it.busy) {
       const stageTitle = it.stage === 'fetch'
         ? L('正在合成高清区域画面…', 'Capturing high-DPI image…')
+        : mode === 'ocr'
+          ? L('AI 正在精准提取图片文字…', 'AI is extracting text from image…')
+          : mode === 'table'
+            ? L('AI 正在提取图表/截图数据并生成表格…', 'Extracting chart/table data into Markdown table…')
+            : mode === 'latex'
+              ? L('AI 正在识别数学/物理公式并转为 LaTeX…', 'Converting formula screenshot to LaTeX…')
+              : mode === 'analyze'
+                ? L('AI 正在看图解析与提炼总结…', 'AI is analyzing & summarizing image…')
+                : L('AI 正在识别图片文字并翻译…', 'AI is extracting & translating text…');
+      const stageSub = mode === 'ocr'
+        ? L('忠实还原原图文字、大小写与段落换行，完成后可一键复制…', 'Preserving exact text, casing and line breaks for 1-click copy…')
         : mode === 'table'
-          ? L('AI 正在提取图表/截图数据并生成表格…', 'Extracting chart/table data into Markdown table…')
+          ? L('自动对齐行列结构与图表数值序列，完成后可直接存入 Notion 原生表格…', 'Aligning columns & chart values for native Notion table…')
           : mode === 'latex'
-            ? L('AI 正在识别数学/物理公式并转为 LaTeX…', 'Converting formula screenshot to LaTeX…')
+            ? L('正在提取上下标、分式、矩阵与积分符号，完成后可直存 Notion 公式块…', 'Recognizing symbols & expressions for native Notion equation…')
             : mode === 'analyze'
-              ? L('AI 正在看图解析与提炼总结…', 'AI is analyzing & summarizing image…')
-              : L('AI 正在识别图片文字并翻译…', 'AI is extracting & translating text…');
-      const stageSub = mode === 'table'
-        ? L('自动对齐行列结构与图表数值序列，完成后可直接存入 Notion 原生表格…', 'Aligning columns & chart values for native Notion table…')
-        : mode === 'latex'
-          ? L('正在提取上下标、分式、矩阵与积分符号，完成后可直存 Notion 公式块…', 'Recognizing symbols & expressions for native Notion equation…')
-          : mode === 'analyze'
-            ? L('正在识别画面重点、红框标注与核心信息，请稍候…', 'Identifying highlights, annotations & key takeaways…')
-            : L('多模态视觉模型正在提取排版与文字，请稍候…', 'Multimodal vision OCR & translation in progress…');
+              ? L('正在识别画面重点、红框标注与核心信息，请稍候…', 'Identifying highlights, annotations & key takeaways…')
+              : L('多模态视觉模型正在提取排版与文字，请稍候…', 'Multimodal vision OCR & translation in progress…');
       bodyHtml = `
         <div class="img-vision-loading" role="status" aria-live="polite">
           <div class="img-vision-loading-row">
@@ -830,6 +1058,8 @@
           </div>
         </div>
       `;
+    } else if (mode === 'ocr') {
+      bodyHtml = `<div class="img-trans-text" data-i18n-skip>${escapeHTML(it.ocrText)}</div>`;
     } else if (mode === 'table') {
       bodyHtml = renderMarkdownPipeTableHTML(it.tableMarkdown);
     } else if (mode === 'latex') {
@@ -859,21 +1089,25 @@
       `;
     }
 
-    const activeOutput = mode === 'table'
-      ? it.tableMarkdown
-      : mode === 'latex'
-        ? it.latexText
-        : mode === 'analyze'
-          ? it.analysisText
-          : it.translatedText;
+    const activeOutput = mode === 'ocr'
+      ? it.ocrText
+      : mode === 'table'
+        ? it.tableMarkdown
+        : mode === 'latex'
+          ? it.latexText
+          : mode === 'analyze'
+            ? it.analysisText
+            : it.translatedText;
     const showFoot = Boolean(!it.busy && !it.error && !it.missingConfig && activeOutput);
-    const copyBtnLabel = mode === 'table'
-      ? L('复制 MD 表格', 'Copy MD')
-      : mode === 'latex'
-        ? L('复制 LaTeX', 'Copy LaTeX')
-        : mode === 'analyze'
-          ? L('复制总结', 'Copy')
-          : L('复制译文', 'Copy');
+    const copyBtnLabel = mode === 'ocr'
+      ? L('复制文字', 'Copy text')
+      : mode === 'table'
+        ? L('复制 MD 表格', 'Copy MD')
+        : mode === 'latex'
+          ? L('复制 LaTeX', 'Copy LaTeX')
+          : mode === 'analyze'
+            ? L('复制总结', 'Copy')
+            : L('复制译文', 'Copy');
     const saveBtnLabel = mode === 'table'
       ? L('存 Notion 原生表格', 'Save Notion Table')
       : mode === 'latex'
@@ -881,28 +1115,67 @@
         : L('图文存 Notion', 'Save to Notion');
 
     ui.imgTransPopover.innerHTML = `
-      <div class="img-trans-head" title="${L('按住标题栏可自由拖动位置', 'Drag header to move')}">
+      <div class="img-trans-head" title="${L('按住标题栏空白处可拖动位置', 'Drag header to move')}">
         <div class="img-trans-modes" role="tablist" aria-label="${L('多模态视觉模式', 'Multimodal AI mode')}">
+          <button type="button" role="tab" aria-selected="${mode === 'ocr'}" class="img-trans-mode${mode === 'ocr' ? ' active' : ''}" data-action="img-trans-mode" data-mode="ocr" ${it.busy ? 'disabled' : ''}>
+            ${icon('text', 11.5)} <span>${L('提取文字', 'OCR')}</span>
+          </button>
           <button type="button" role="tab" aria-selected="${mode === 'translate'}" class="img-trans-mode${mode === 'translate' ? ' active' : ''}" data-action="img-trans-mode" data-mode="translate" ${it.busy ? 'disabled' : ''}>
-            ${icon('translate', 11)} <span>${L('翻译', 'Translate')}</span>
+            ${icon('translate', 11.5)} <span>${L('翻译', 'Translate')}</span>
           </button>
           <button type="button" role="tab" aria-selected="${mode === 'analyze'}" class="img-trans-mode${mode === 'analyze' ? ' active' : ''}" data-action="img-trans-mode" data-mode="analyze" ${it.busy ? 'disabled' : ''}>
-            ${icon('sparkle', 11)} <span>${L('总结', 'Analyze')}</span>
+            ${icon('sparkle', 11.5)} <span>${L('总结', 'Analyze')}</span>
           </button>
           <button type="button" role="tab" aria-selected="${mode === 'table'}" class="img-trans-mode${mode === 'table' ? ' active' : ''}" data-action="img-trans-mode" data-mode="table" ${it.busy ? 'disabled' : ''}>
-            ${icon('table', 11)} <span>${L('转表格', 'Table')}</span>
+            ${icon('table', 11.5)} <span>${L('转表格', 'Table')}</span>
           </button>
           <button type="button" role="tab" aria-selected="${mode === 'latex'}" class="img-trans-mode${mode === 'latex' ? ' active' : ''}" data-action="img-trans-mode" data-mode="latex" ${it.busy ? 'disabled' : ''}>
-            ${icon('sigma', 11)} <span>${L('公式', 'LaTeX')}</span>
+            ${icon('sigma', 11.5)} <span>${L('公式', 'LaTeX')}</span>
           </button>
         </div>
-        ${mode === 'translate' ? `
-          <div class="img-trans-langs" role="group" aria-label="${L('目标语言', 'Target language')}">
-            ${langChoices.map(([code, label]) => `<button type="button" class="img-trans-lang${it.target === code ? ' active' : ''}" data-action="img-trans-target" data-target="${code}" ${it.busy ? 'disabled' : ''}>${label}</button>`).join('')}
-          </div>
-        ` : `<span style="margin-left:auto;display:inline-flex;gap:4px">${it.sourceKind === 'region' ? `<button type="button" class="img-trans-lang" data-action="start-region-capture" title="${L('重新框选区域', 'Re-select region')}">${icon('crop', 10)}</button>` : ''}${it.sourceKind === 'region' && typeof navigator !== 'undefined' && navigator.mediaDevices?.getDisplayMedia ? `<button type="button" class="img-trans-lang" data-action="recapture-region-display" title="${L('使用浏览器屏幕共享接口对跨域 iframe / 复杂渲染区进行像素级重截', 'Pixel-exact screen capture for iframes/WebGL')}">HD</button>` : ''}</span>`}
-        <button type="button" class="img-trans-close" data-action="close-img-trans" title="${L('关闭 (Esc)', 'Close (Esc)')}" aria-label="${L('关闭', 'Close')}">${icon('close', 13)}</button>
+        <div class="img-trans-head-right">
+          ${it.sourceKind === 'region' ? `<button type="button" class="img-trans-icon-btn" data-action="start-region-capture" data-mode="${escapeAttr(mode)}" title="${L('重新框选区域', 'Re-select region')}" aria-label="${L('重新框选区域', 'Re-select region')}">${icon('crop', 12)}</button>` : ''}
+          ${it.sourceKind === 'region' && typeof navigator !== 'undefined' && navigator.mediaDevices?.getDisplayMedia && mode !== 'translate' ? `<button type="button" class="img-trans-icon-btn hd" data-action="recapture-region-display" title="${L('使用浏览器屏幕共享接口对跨域 iframe / 复杂渲染区进行像素级重截', 'Pixel-exact screen capture for iframes/WebGL')}">HD</button>` : ''}
+          <button type="button" class="img-trans-close" data-action="close-img-trans" title="${L('关闭 (Esc)', 'Close (Esc)')}" aria-label="${L('关闭', 'Close')}">${icon('close', 14)}</button>
+        </div>
       </div>
+      ${mode === 'translate' ? (() => {
+        const savedDefault = state.config?.imgTranslateTarget || 'en';
+        const isPrimaryPill = curTarget === 'en' || curTarget === 'zh' || curTarget === 'auto';
+        const isCurrentDefault = curTarget === savedDefault;
+        const autoEnTo = state.config?.imgTranslateAutoEnTo || 'zh';
+        const autoZhTo = state.config?.imgTranslateAutoZhTo || 'en';
+        const autoPillLabel = (autoEnTo === 'zh' && autoZhTo === 'en')
+          ? L('英↔中互译', 'EN↔ZH Auto')
+          : L('双向互译', 'Auto Pair');
+        return `
+        <div class="img-trans-langbar">
+          <div class="img-trans-langbar-main">
+            <div class="img-trans-langs" role="group" aria-label="${L('翻译方向', 'Translation target')}">
+              <button type="button" class="img-trans-lang${curTarget === 'en' ? ' active' : ''}" data-action="img-trans-target" data-target="en" title="${L('中文/其他语言 → 译为英语', 'Translate to English')}" ${it.busy ? 'disabled' : ''}>${L('译为英语', 'To EN')}</button>
+              <button type="button" class="img-trans-lang${curTarget === 'zh' ? ' active' : ''}" data-action="img-trans-target" data-target="zh" title="${L('英语/其他语言 → 译为简体中文', 'Translate to Chinese')}" ${it.busy ? 'disabled' : ''}>${L('译为中文', 'To 中文')}</button>
+              <button type="button" class="img-trans-lang${curTarget === 'auto' ? ' active' : ''}" data-action="img-trans-target" data-target="auto" title="${L('智能双向互译：识别源语言自动按默认规则互译', 'Bidirectional auto translation')}" ${it.busy ? 'disabled' : ''}>${autoPillLabel}</button>
+            </div>
+            <select class="img-trans-more-select${!isPrimaryPill ? ' active' : ''}" aria-label="${L('其他目标语言', 'Other languages')}" ${it.busy ? 'disabled' : ''}>
+              <option value="" ${isPrimaryPill ? 'selected' : ''} disabled>${L('其他语种…', 'More…')}</option>
+              ${IMG_TRANSLATE_EXTRA_TARGETS.map((item) => `<option value="${item.id}" ${curTarget === item.id ? 'selected' : ''}>${item.label}</option>`).join('')}
+            </select>
+            <div class="img-trans-langbar-right">
+              ${isCurrentDefault
+                ? `<span class="img-trans-default-badge" title="${L('当前翻译方向已是默认配置', 'Current target is default')}">${L('默认', 'Default')}</span>`
+                : `<button type="button" class="img-trans-default-btn" data-action="set-img-trans-default" title="${L('将当前翻译方向保存为默认', 'Save as default target')}" ${it.busy ? 'disabled' : ''}>${L('设为默认', 'Set default')}</button>`}
+              <button type="button" class="img-trans-icon-btn" data-action="open-img-trans-lang-settings" title="${L('配置默认翻译方向与英中双向规则', 'Translation language settings')}" aria-label="${L('翻译语言设置', 'Translation language settings')}">${icon('settings', 12)}</button>
+            </div>
+          </div>
+          ${curTarget === 'custom' ? `
+            <div class="img-trans-custom-row">
+              <input class="img-trans-custom-input" type="text" placeholder="${L('输入要翻译成的语言（如：法语 / 阿拉伯语）', 'Enter target language (e.g. Arabic)')}" value="${escapeAttr(curCustomLang)}" ${it.busy ? 'disabled' : ''} />
+              <button type="button" class="img-trans-btn primary" style="height:24px;padding:0 10px;flex:none" data-action="apply-img-trans-custom-lang" ${it.busy ? 'disabled' : ''}>${L('翻译并保存', 'Apply')}</button>
+            </div>
+          ` : ''}
+        </div>
+        `;
+      })() : ''}
       ${it.busy ? `<div class="img-vision-bar" role="progressbar" aria-label="${L('正在处理', 'Loading')}"><span class="img-vision-bar-fill"></span></div>` : ''}
       <div class="img-trans-body">${bodyHtml}</div>
       ${showFoot ? `
@@ -940,8 +1213,9 @@
 
   async function runWebImageVision(imgEl, options = {}) {
     const it = state.imgTranslate;
-    const nextMode = ['translate', 'analyze', 'table', 'latex'].includes(options.mode) ? options.mode : 'translate';
-    const nextTarget = options.target || it.target || 'auto';
+    const nextMode = ['ocr', 'translate', 'analyze', 'table', 'latex'].includes(options.mode) ? options.mode : 'translate';
+    const nextTarget = options.target || state.config?.imgTranslateTarget || it.target || 'en';
+    const nextCacheLangKey = imgTranslateCacheLangKey(nextTarget);
     const preloadedFile = options.preloadedFile || null;
     const sameImg = Boolean(imgEl && it.imgEl === imgEl && it.dataUrl && it.file);
     const reuseLoaded = Boolean(!preloadedFile && (options.reuseImage || sameImg) && it.dataUrl && it.file);
@@ -950,10 +1224,11 @@
 
     // Instant cache hit when switching tabs on the exact same already-processed image/region (unless forceRefresh)
     if (reuseLoaded && !options.forceRefresh) {
-      const hasCached = (nextMode === 'analyze' && it.analysisText)
+      const hasCached = (nextMode === 'ocr' && it.ocrText)
+        || (nextMode === 'analyze' && it.analysisText)
         || (nextMode === 'table' && it.tableMarkdown)
         || (nextMode === 'latex' && it.latexText)
-        || (nextMode === 'translate' && it.translatedText && it.translatedLang === nextTarget);
+        || (nextMode === 'translate' && it.translatedText && it.translatedLang === nextCacheLangKey);
       if (hasCached) {
         it.active = true;
         it.busy = false;
@@ -1028,7 +1303,15 @@
       }
 
       let visionPrompt = '';
-      if (nextMode === 'table') {
+      if (nextMode === 'ocr') {
+        visionPrompt = [
+          '请精准、完整地逐字提取这张图片中的所有文字内容（OCR）。',
+          '要求：',
+          '1. 忠实保留原文语言、标点符号、大小写、数字与原有的段落/换行排版，严禁翻译、改写、总结或补全不存在的内容。',
+          '2. 直接输出纯文本本身，不要添加任何开场白、说明文字或 Markdown 代码块反引号。',
+          '3. 仅当图片中完全没有任何可识别的文字时，才输出 [[EMPTY]]。'
+        ].join('\n');
+      } else if (nextMode === 'table') {
         visionPrompt = [
           '请仔细识别这张图片中的【统计图表（柱状图/折线图/饼图/散点图）或数据表格】，将其结构化还原为标准的 Markdown 管道表格（Pipe Table）。',
           '要求：',
@@ -1051,9 +1334,11 @@
           '2. **关键细节**：用 2～5 条精炼要点提炼图中的重要细节、数值/日期变化、功能对比或后续应对建议。'
         ].join('\n');
       } else {
+        const autoEnToLang = resolveImgTranslatePromptLang(state.config?.imgTranslateAutoEnTo || 'zh');
+        const autoZhToLang = resolveImgTranslatePromptLang(state.config?.imgTranslateAutoZhTo || 'en');
         const targetInstruction = nextTarget === 'auto'
-          ? '自动判断图片语言：若图片包含英文或其他外语（包括中英混排界面中的英文提示框、红框标注的英文段落或外文推文），请将外文准确翻译为自然流畅的简体中文（原有中文保持通顺）；仅当整张图片完全是纯中文且无外文段落时，才将其翻译为地道的 English。'
-          : `请将图片中的所有文字准确翻译为自然地道的${AI_LANGUAGE_NAMES[nextTarget] || '简体中文'}。`;
+          ? `自动判断图片主要语言并按双向互译规则翻译：若图片包含英文或其他非中文外语（包括中英混排界面中的英文提示框、红框标注的英文段落或外文推文），请将其准确翻译为自然流畅的 ${autoEnToLang}；若图片文字主要是中文（且无需要翻译的外文段落），请将其准确翻译为自然地道的 ${autoZhToLang}。`
+          : `请将图片中的所有文字准确翻译为自然地道的 ${resolveImgTranslatePromptLang(nextTarget)}。`;
 
         visionPrompt = [
           '请完整识别这张图片中的所有正文与提示框文字（忽略无关的浏览器按钮水印），并完成翻译（若图中有红框或箭头重点标注的文字，请务必完整准确翻译）。',
@@ -1080,6 +1365,9 @@
       let rawOutput = '';
       let lastModelErr = null;
       let lastStreamRenderAt = 0;
+      const registerCancel = (cancel) => {
+        if (seq === it.seq) imgVisionCancelFn = cancel;
+      };
       for (const modelCfg of candidates) {
         try {
           if (typeof aiRequestStreamWithConfig === 'function') {
@@ -1087,9 +1375,7 @@
               rawOutput = await aiRequestStreamWithConfig(modelCfg, messages, {
                 maxTokens: 1800,
                 timeout: 45000,
-                onCancelRegister(cancel) {
-                  if (seq === it.seq) imgVisionCancelFn = cancel;
-                },
+                onCancelRegister: registerCancel,
                 onDelta(partial) {
                   if (seq !== it.seq || !it.active) return;
                   it.streamingText = partial;
@@ -1100,14 +1386,23 @@
                   }
                 }
               });
+              if (!String(rawOutput || '').trim()) throw new Error('Empty stream');
             } catch (streamErr) {
               if (streamErr?.aborted || seq !== it.seq || !it.active) throw streamErr;
-              rawOutput = await aiRequestWithConfig(modelCfg, messages, { maxTokens: 1800, timeout: 45000 });
+              rawOutput = await aiRequestWithConfig(modelCfg, messages, {
+                maxTokens: 1800,
+                timeout: 45000,
+                onCancelRegister: registerCancel
+              });
             }
           } else {
-            rawOutput = await aiRequestWithConfig(modelCfg, messages, { maxTokens: 1800, timeout: 45000 });
+            rawOutput = await aiRequestWithConfig(modelCfg, messages, {
+              maxTokens: 1800,
+              timeout: 45000,
+              onCancelRegister: registerCancel
+            });
           }
-          if (rawOutput) break;
+          if (String(rawOutput || '').trim()) break;
         } catch (err) {
           if (err?.aborted) return;
           lastModelErr = err;
@@ -1120,7 +1415,18 @@
         throw lastModelErr || new Error(L('多模态视觉识别失败，请稍后重试', 'Multimodal vision recognition failed'));
       }
 
-      if (nextMode === 'table') {
+      if (nextMode === 'ocr') {
+        const cleanedOcr = String(rawOutput || '')
+          .replace(/^```[a-z]*\s*/i, '')
+          .replace(/\s*```$/i, '')
+          .replace(/^\[\[OCR\]\]\s*/i, '')
+          .trim();
+        if (!cleanedOcr || /^\[\[EMPTY\]\]$/i.test(cleanedOcr)) {
+          it.error = L('未在该图片中检测到可识别的文字内容，可切换至「总结」进行画面解读', 'No text detected — switch to Analyze tab');
+        } else {
+          it.ocrText = cleanedOcr;
+        }
+      } else if (nextMode === 'table') {
         const mdTable = parseVisionTableOutput(rawOutput);
         if (!mdTable) {
           it.error = L('未在该区域检测到可结构化的图表或表格数据，可切换至「总结」或「翻译」模式查看', 'No structured chart or table detected — try Analyze or Translate tab');
@@ -1143,7 +1449,7 @@
         } else {
           it.ocrText = parsed.ocrText;
           it.translatedText = parsed.translatedText;
-          it.translatedLang = nextTarget;
+          it.translatedLang = nextCacheLangKey;
         }
       }
     } catch (err) {
@@ -1159,6 +1465,10 @@
     }
   }
 
+  function ocrWebImage(imgEl, options = {}) {
+    return runWebImageVision(imgEl, Object.assign({}, options, { mode: 'ocr' }));
+  }
+
   function translateWebImage(imgEl, options = {}) {
     return runWebImageVision(imgEl, Object.assign({}, options, { mode: 'translate' }));
   }
@@ -1167,16 +1477,43 @@
     return runWebImageVision(imgEl, Object.assign({}, options, { mode: 'analyze' }));
   }
 
+  async function askWebImage(imgEl) {
+    if (!imgEl) return;
+    imgGrabSuppressUntil = Date.now() + 650;
+    hideImgGrabPill();
+    closeImgTransPopover();
+    const candidates = visionModelConfigs();
+    if (!candidates.length && !aiConfigReady('general')) {
+      openAISettings('chat');
+      toast(L('请先连接 Cloudflare Worker 或配置支持视觉的 AI 模型', 'Configure CF Worker or a vision AI model first'), { type: 'error' });
+      return;
+    }
+    try {
+      const file = await resolveWebImageFile(imgEl);
+      const dataUrl = await fileToVisionDataUrl(file);
+      const page = currentPageSource();
+      openAIWorkspace('ask', {
+        imageDataUrl: dataUrl,
+        title: L(`图片提问 · ${page.title || location.hostname}`, `Ask Image · ${page.title || location.hostname}`),
+        url: page.url
+      });
+    } catch (err) {
+      toast(err?.message || L('读取图片失败，请重试或使用框选识别', 'Failed to read image'), { type: 'error' });
+    }
+  }
+
   async function saveTranslatedImageToNotion() {
     const it = state.imgTranslate;
     const mode = it.mode || 'translate';
-    const mainBody = mode === 'table'
-      ? it.tableMarkdown
-      : mode === 'latex'
-        ? it.latexText
-        : mode === 'analyze'
-          ? it.analysisText
-          : it.translatedText;
+    const mainBody = mode === 'ocr'
+      ? it.ocrText
+      : mode === 'table'
+        ? it.tableMarkdown
+        : mode === 'latex'
+          ? it.latexText
+          : mode === 'analyze'
+            ? it.analysisText
+            : it.translatedText;
     if (!mainBody || it.savingNotion) return;
 
     let combinedMd = '';
@@ -1185,7 +1522,13 @@
     let titleEmoji = '🖼️';
     let fallbackTitle = '图片翻译摘录';
 
-    if (mode === 'table') {
+    if (mode === 'ocr') {
+      combinedMd = `### 📝 图片提取文字\n\n${it.ocrText}`;
+      extraBlocks = buildBlocks('paragraph', combinedMd);
+      noteTag = '图片提取文字';
+      titleEmoji = '📝';
+      fallbackTitle = '图片文字提取';
+    } else if (mode === 'table') {
       combinedMd = it.tableMarkdown;
       extraBlocks = [buildBlock('table', it.tableMarkdown)];
       noteTag = '图表转表格';
@@ -1248,13 +1591,15 @@
           tags: [noteTag]
         }
       );
-      const okMsg = mode === 'table'
-        ? L('截图与 Notion 原生表格已一并保存！', 'Screenshot & native Notion table saved!')
-        : mode === 'latex'
-          ? L('截图与 Notion 原生公式块已一并保存！', 'Screenshot & native Notion equation saved!')
-          : mode === 'analyze'
-            ? L('图片与解析总结已一并存入 Notion！', 'Image & analysis saved to Notion!')
-            : L('图片与译文已一并存入 Notion！', 'Image & translation saved to Notion!');
+      const okMsg = mode === 'ocr'
+        ? L('图片与提取的文字已一并存入 Notion！', 'Image & extracted text saved to Notion!')
+        : mode === 'table'
+          ? L('截图与 Notion 原生表格已一并保存！', 'Screenshot & native Notion table saved!')
+          : mode === 'latex'
+            ? L('截图与 Notion 原生公式块已一并保存！', 'Screenshot & native Notion equation saved!')
+            : mode === 'analyze'
+              ? L('图片与解析总结已一并存入 Notion！', 'Image & analysis saved to Notion!')
+              : L('图片与译文已一并存入 Notion！', 'Image & translation saved to Notion!');
       toast(okMsg, {
         type: 'success',
         actionLabel: L('查看记录', 'View'),
@@ -1281,9 +1626,11 @@
       it.ocrText ? `【图片原文】\n${it.ocrText}` : '',
       it.translatedText ? `【图片译文】\n${it.translatedText}` : ''
     ].filter(Boolean).join('\n\n');
+    const savedImgDataUrl = it.dataUrl || '';
     closeImgTransPopover();
     openAIWorkspace('ask', {
       text: ctxBody,
+      imageDataUrl: savedImgDataUrl,
       title: `多模态解读 · ${document.title || location.hostname}`,
       url: location.href
     });
@@ -1630,7 +1977,7 @@
 
   function startRegionCapture(preferredMode = 'auto') {
     if (!ui.regionOverlay) return;
-    regionPreferredMode = ['translate', 'analyze', 'table', 'latex', 'auto'].includes(preferredMode) ? preferredMode : 'auto';
+    regionPreferredMode = ['ocr', 'translate', 'analyze', 'table', 'latex', 'auto'].includes(preferredMode) ? preferredMode : 'auto';
     if (state.panelOpen && !state.config.panelPinned) closePanel();
     closeSelectionUi();
     hideImgGrabPill();
@@ -1671,28 +2018,24 @@
     }
   }
 
-  function showImgGrabPill(imgEl) {
-    if (!ui.imgGrabPill || !imgEl || Date.now() < imgGrabSuppressUntil) return;
-    const rect = imgEl.getBoundingClientRect();
-    if (rect.width < 130 || rect.height < 100 || rect.bottom < 48 || rect.top > window.innerHeight - 40) {
+  let imgPillPosRaf = 0;
+
+  function positionImgGrabPill() {
+    imgPillPosRaf = 0;
+    if (!ui.imgGrabPill || ui.imgGrabPill.hidden) return;
+    const imgEl = ui.imgGrabPill._targetImg || hoveredPageImg;
+    if (!imgEl || !imgEl.isConnected) {
       hideImgGrabPill();
       return;
     }
-    hoveredPageImg = imgEl;
-    ui.imgGrabPill._targetImg = imgEl;
+    const rect = imgEl.getBoundingClientRect();
+    if (rect.width < 130 || rect.height < 100 || rect.bottom < 48 || rect.top > window.innerHeight - 40 || rect.right < 24 || rect.left > window.innerWidth - 24) {
+      hideImgGrabPill();
+      return;
+    }
     const hasR2 = cfWorkerReady();
-    ui.imgGrabPill.innerHTML = `
-      <button type="button" data-action="grab-img-notion" title="${L('直接存入 Notion 速记库（出现在「记录」中）', 'Save directly into Notion database')}">${icon('logo', 11)} <span>存 Notion</span></button>
-      ${hasR2 ? `<button type="button" data-action="grab-img-r2" title="${L('仅存入 CF R2 图床并复制外链（出现在「图床管理」中）', 'Upload to CF R2 image host only')}">${icon('cloud', 11)} <span>存入图床</span></button>` : ''}
-      <span class="pill-sep" aria-hidden="true"></span>
-      <button type="button" data-action="grab-img-translate" title="${L('AI 识别图片中的文字并翻译（支持推文截图 / 英文弹窗）', 'OCR & translate text inside this image')}">${icon('translate', 11)} <span>翻译</span></button>
-      <button type="button" data-action="grab-img-analyze" title="${L('AI 深度看图解析并提炼核心结论与要点（优先解读红框 / 箭头标注）', 'Analyze image & summarize key points')}">${icon('sparkle', 11)} <span>总结</span></button>
-      <button type="button" data-action="grab-img-table" title="${L('将图表或数据截图提取为 Markdown / Notion 原生表格', 'Extract chart/table into Notion table')}">${icon('table', 11)} <span>转表</span></button>
-      <button type="button" data-action="grab-img-latex" title="${L('识别图片中的数学/论文公式并转为 LaTeX', 'Convert formula image to LaTeX')}">${icon('sigma', 11)} <span>公式</span></button>
-    `;
-    ui.imgGrabPill.hidden = false;
     const pillBox = ui.imgGrabPill.getBoundingClientRect();
-    const pillW = pillBox.width > 0 && pillBox.width < 355 ? pillBox.width : (hasR2 ? 298 : 210);
+    const pillW = pillBox.width > 0 && pillBox.width < 600 ? pillBox.width : (hasR2 ? 428 : 340);
     const pillH = pillBox.height > 0 && pillBox.height < 80 ? pillBox.height : 30;
     const maxTop = Math.min(window.innerHeight - pillH - 8, rect.bottom - pillH - 8);
     if (maxTop < 8) {
@@ -1709,7 +2052,41 @@
     ui.imgGrabPill.style.left = `${Math.round(left)}px`;
   }
 
+  function scheduleImgGrabPillPosition() {
+    if (!ui.imgGrabPill || ui.imgGrabPill.hidden || imgPillPosRaf) return;
+    imgPillPosRaf = requestAnimationFrame(positionImgGrabPill);
+  }
+
+  function showImgGrabPill(imgEl) {
+    if (!ui.imgGrabPill || !imgEl || Date.now() < imgGrabSuppressUntil) return;
+    const rect = imgEl.getBoundingClientRect();
+    if (rect.width < 130 || rect.height < 100 || rect.bottom < 48 || rect.top > window.innerHeight - 40 || rect.right < 24 || rect.left > window.innerWidth - 24) {
+      hideImgGrabPill();
+      return;
+    }
+    hoveredPageImg = imgEl;
+    ui.imgGrabPill._targetImg = imgEl;
+    const hasR2 = cfWorkerReady();
+    ui.imgGrabPill.innerHTML = `
+      <button type="button" data-action="grab-img-notion" title="${L('直接存入 Notion 速记库（出现在「记录」中）', 'Save directly into Notion database')}">${icon('logo', 11)} <span>存 Notion</span></button>
+      ${hasR2 ? `<button type="button" data-action="grab-img-r2" title="${L('仅存入 CF R2 图床并复制外链（出现在「图床管理」中）', 'Upload to CF R2 image host only')}">${icon('cloud', 11)} <span>存入图床</span></button>` : ''}
+      <span class="pill-sep" aria-hidden="true"></span>
+      <button type="button" data-action="grab-img-ocr" title="${L('原样 OCR 提取图片中的所有文字（不翻译，方便直接复制）', 'Extract exact text from this image (OCR only)')}">${icon('text', 11)} <span>提取文字</span></button>
+      <button type="button" data-action="grab-img-translate" title="${L('AI 识别图片中的文字并翻译（支持推文截图 / 英文弹窗）', 'OCR & translate text inside this image')}">${icon('translate', 11)} <span>翻译</span></button>
+      <button type="button" data-action="grab-img-analyze" title="${L('AI 深度看图解析并提炼核心结论与要点（优先解读红框 / 箭头标注）', 'Analyze image & summarize key points')}">${icon('sparkle', 11)} <span>总结</span></button>
+      <button type="button" data-action="grab-img-table" title="${L('将图表或数据截图提取为 Markdown / Notion 原生表格', 'Extract chart/table into Notion table')}">${icon('table', 11)} <span>转表</span></button>
+      <button type="button" data-action="grab-img-latex" title="${L('识别图片中的数学/论文公式并转为 LaTeX', 'Convert formula image to LaTeX')}">${icon('sigma', 11)} <span>公式</span></button>
+      <button type="button" data-action="grab-img-ask" title="${L('带着这张图片打开 AI 对话，自由提问或追问', 'Ask AI about this image')}">${icon('send', 11)} <span>问 AI</span></button>
+    `;
+    ui.imgGrabPill.hidden = false;
+    positionImgGrabPill();
+  }
+
   function hideImgGrabPill() {
+    if (imgPillPosRaf) {
+      cancelAnimationFrame(imgPillPosRaf);
+      imgPillPosRaf = 0;
+    }
     if (ui.imgGrabPill) {
       ui.imgGrabPill.hidden = true;
       ui.imgGrabPill._targetImg = null;
@@ -1723,7 +2100,17 @@
   // ===========================================================================
 
   const tempHighlightsMap = new Map();
+  const pageHighlightAttempts = new Map();
+  const MAX_HL_RESTORE_ATTEMPTS = 6;
+  let pageHighlightAttemptsUrl = '';
+  let suppressHighlightObserver = false;
   let hlRestoreTimer = 0;
+
+  function flushHighlightObserverRecords() {
+    if (hostDomObserver && typeof hostDomObserver.takeRecords === 'function') {
+      try { hostDomObserver.takeRecords(); } catch (_) {}
+    }
+  }
 
   function ensureHostHighlightStyle() {
     if (document.getElementById('nqc-host-hl-style')) return;
@@ -1745,54 +2132,66 @@
 
   function wrapRangeWithHighlightMark(range, hlId, color, options = {}) {
     if (!range || range.collapsed) return false;
-    ensureHostHighlightStyle();
-    const rootNode = range.commonAncestorContainer.nodeType === 3
-      ? range.commonAncestorContainer.parentNode
-      : range.commonAncestorContainer;
-    if (!rootNode) return false;
-    const walker = document.createTreeWalker(
-      rootNode,
-      NodeFilter.SHOW_TEXT,
-      {
-        acceptNode(node) {
-          if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
-          const parent = node.parentElement;
-          if (!parent || parent.closest?.(`#${HOST_ID}, script, style, textarea, input, mark[data-nqc-hl]`)) return NodeFilter.FILTER_REJECT;
-          return typeof range.intersectsNode === 'function'
-            ? (range.intersectsNode(node) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT)
-            : NodeFilter.FILTER_ACCEPT;
+    const prevSuppress = suppressHighlightObserver;
+    suppressHighlightObserver = true;
+    try {
+      ensureHostHighlightStyle();
+      const rootNode = range.commonAncestorContainer.nodeType === 3
+        ? range.commonAncestorContainer.parentNode
+        : range.commonAncestorContainer;
+      if (!rootNode) return false;
+      const walker = document.createTreeWalker(
+        rootNode,
+        NodeFilter.SHOW_TEXT,
+        {
+          acceptNode(node) {
+            if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+            const parent = node.parentElement;
+            if (!parent || parent.closest?.(`#${HOST_ID}, script, style, textarea, input, mark[data-nqc-hl], [data-nqc-imm]`)) return NodeFilter.FILTER_REJECT;
+            return typeof range.intersectsNode === 'function'
+              ? (range.intersectsNode(node) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT)
+              : NodeFilter.FILTER_ACCEPT;
+          }
+        }
+      );
+      const textNodes = [];
+      let current = walker.nextNode();
+      while (current) {
+        textNodes.push(current);
+        current = walker.nextNode();
+      }
+      if (!textNodes.length && range.startContainer?.nodeType === 3) {
+        const startParent = range.startContainer.parentElement;
+        if (startParent && !startParent.closest?.(`#${HOST_ID}, script, style, textarea, input, mark[data-nqc-hl], [data-nqc-imm]`)) {
+          textNodes.push(range.startContainer);
         }
       }
-    );
-    const textNodes = [];
-    let current = walker.nextNode();
-    while (current) {
-      textNodes.push(current);
-      current = walker.nextNode();
-    }
-    if (!textNodes.length && range.startContainer?.nodeType === 3) {
-      textNodes.push(range.startContainer);
-    }
-    let wrapped = false;
-    for (const node of textNodes) {
-      const start = node === range.startContainer ? range.startOffset : 0;
-      const end = node === range.endContainer ? range.endOffset : node.nodeValue.length;
-      if (end <= start) continue;
-      const targetNode = start > 0 && typeof node.splitText === 'function' ? node.splitText(start) : node;
-      if (end - start < targetNode.nodeValue.length && typeof targetNode.splitText === 'function') {
-        targetNode.splitText(end - start);
+      let wrapped = false;
+      for (const node of textNodes) {
+        const start = node === range.startContainer ? range.startOffset : 0;
+        const end = node === range.endContainer ? range.endOffset : node.nodeValue.length;
+        if (end <= start) continue;
+        const targetNode = start > 0 && typeof node.splitText === 'function' ? node.splitText(start) : node;
+        if (end - start < targetNode.nodeValue.length && typeof targetNode.splitText === 'function') {
+          targetNode.splitText(end - start);
+        }
+        const mark = document.createElement('mark');
+        mark.setAttribute('data-nqc-hl', color || 'yellow');
+        mark.setAttribute('data-nqc-hl-id', hlId);
+        if (options.temporary) {
+          mark.setAttribute('data-nqc-hl-temp', '1');
+        }
+        targetNode.parentNode?.insertBefore(mark, targetNode);
+        mark.appendChild(targetNode);
+        wrapped = true;
       }
-      const mark = document.createElement('mark');
-      mark.setAttribute('data-nqc-hl', color || 'yellow');
-      mark.setAttribute('data-nqc-hl-id', hlId);
-      if (options.temporary) {
-        mark.setAttribute('data-nqc-hl-temp', '1');
+      return wrapped;
+    } finally {
+      if (!prevSuppress) {
+        flushHighlightObserverRecords();
+        suppressHighlightObserver = false;
       }
-      targetNode.parentNode?.insertBefore(mark, targetNode);
-      mark.appendChild(targetNode);
-      wrapped = true;
     }
-    return wrapped;
   }
 
   function buildHighlightElementSelector(el) {
@@ -1834,7 +2233,7 @@
       const createContextWalker = () => document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
         acceptNode(node) {
           const p = node.parentElement;
-          if (!p || p.closest?.(`#${HOST_ID}, script, style, noscript, textarea, input`)) {
+          if (!p || p.closest?.(`#${HOST_ID}, script, style, noscript, textarea, input, [data-nqc-imm]`)) {
             return NodeFilter.FILTER_REJECT;
           }
           return NodeFilter.FILTER_ACCEPT;
@@ -1854,7 +2253,7 @@
           let last = range.startContainer;
           while (last.lastChild) last = last.lastChild;
           preWalker.currentNode = last;
-          if (last.nodeType === Node.TEXT_NODE && !last.parentElement?.closest?.(`#${HOST_ID}, script, style, noscript, textarea, input`)) {
+          if (last.nodeType === Node.TEXT_NODE && !last.parentElement?.closest?.(`#${HOST_ID}, script, style, noscript, textarea, input, [data-nqc-imm]`)) {
             prefixRaw = last.nodeValue || '';
           }
         }
@@ -1947,13 +2346,13 @@
     if (!exact || !document.body || typeof document.createRange !== 'function') return null;
     const needle = exact.replace(/\s+/g, ' ').trim();
     if (needle.length < 2) return null;
-    const snippet = needle.slice(0, 180);
+    const snippet = needle;
     const hasContext = Boolean(context && (context.prefix || context.suffix || context.selector));
 
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         const p = node.parentElement;
-        if (!p || p.closest?.(`#${HOST_ID}, script, style, noscript, textarea, input, mark[data-nqc-hl]`)) {
+        if (!p || p.closest?.(`#${HOST_ID}, script, style, noscript, textarea, input, mark[data-nqc-hl], [data-nqc-imm]`)) {
           return NodeFilter.FILTER_REJECT;
         }
         return node.nodeValue && node.nodeValue.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
@@ -2002,79 +2401,96 @@
       }
     }
 
-    const candidates = [];
-    let searchFrom = 0;
-    while (candidates.length < 200) {
-      const idx = normStr.indexOf(snippet, searchFrom);
-      if (idx < 0) break;
-      candidates.push(idx);
-      if (!hasContext) break;
-      searchFrom = idx + Math.max(1, snippet.length);
-    }
-
-    if (candidates.length > 0) {
-      let bestIdx = candidates[0];
-      if (candidates.length > 1 && hasContext) {
-        let bestScore = -1;
-        for (const cIdx of candidates) {
-          const sc = scoreQuoteCandidate(normStr, charMap, cIdx, snippet.length, context, false);
-          if (sc > bestScore) {
-            bestScore = sc;
-            bestIdx = cIdx;
-          }
-        }
-      }
-      const startEntry = charMap[bestIdx];
-      const endEntry = charMap[bestIdx + snippet.length - 1];
-      if (startEntry && endEntry) {
-        const range = document.createRange();
-        range.setStart(startEntry.node, startEntry.offset);
-        range.setEnd(endEntry.node, endEntry.offset + 1);
-        return range;
-      }
-    }
-
-    // Fallback: whitespace-stripped match in case inline spans have zero literal spaces between them (`<span>18.0</span><span>/</span>`)
-    const compactSnippet = snippet.replace(/\s+/g, '');
-    if (compactSnippet.length >= 2) {
-      let compactStr = '';
-      const compactMap = [];
+    let compactStr = null;
+    let compactMap = null;
+    const ensureCompact = () => {
+      if (compactStr !== null) return;
+      compactStr = '';
+      compactMap = [];
       for (let k = 0; k < normStr.length; k += 1) {
         if (normStr[k] !== ' ') {
           compactStr += normStr[k];
           compactMap.push(charMap[k]);
         }
       }
-      const compactCandidates = [];
-      let cSearch = 0;
-      while (compactCandidates.length < 200) {
-        const cIdx = compactStr.indexOf(compactSnippet, cSearch);
-        if (cIdx < 0) break;
-        compactCandidates.push(cIdx);
+    };
+
+    const matchSnippetInMap = (targetSnippet) => {
+      if (!targetSnippet || targetSnippet.length < 2) return null;
+      const candidates = [];
+      let searchFrom = 0;
+      while (candidates.length < 200) {
+        const idx = normStr.indexOf(targetSnippet, searchFrom);
+        if (idx < 0) break;
+        candidates.push(idx);
         if (!hasContext) break;
-        cSearch = cIdx + Math.max(1, compactSnippet.length);
+        searchFrom = idx + Math.max(1, targetSnippet.length);
       }
-      if (compactCandidates.length > 0) {
-        let bestCIdx = compactCandidates[0];
-        if (compactCandidates.length > 1 && hasContext) {
+
+      if (candidates.length > 0) {
+        let bestIdx = candidates[0];
+        if (candidates.length > 1 && hasContext) {
           let bestScore = -1;
-          for (const cIdx of compactCandidates) {
-            const sc = scoreQuoteCandidate(compactStr, compactMap, cIdx, compactSnippet.length, context, true);
+          for (const cIdx of candidates) {
+            const sc = scoreQuoteCandidate(normStr, charMap, cIdx, targetSnippet.length, context, false);
             if (sc > bestScore) {
               bestScore = sc;
-              bestCIdx = cIdx;
+              bestIdx = cIdx;
             }
           }
         }
-        const startPos = compactMap[bestCIdx];
-        const endPos = compactMap[bestCIdx + compactSnippet.length - 1];
-        if (startPos && endPos) {
+        const startEntry = charMap[bestIdx];
+        const endEntry = charMap[bestIdx + targetSnippet.length - 1];
+        if (startEntry && endEntry) {
           const range = document.createRange();
-          range.setStart(startPos.node, startPos.offset);
-          range.setEnd(endPos.node, endPos.offset + 1);
+          range.setStart(startEntry.node, startEntry.offset);
+          range.setEnd(endEntry.node, endEntry.offset + 1);
           return range;
         }
       }
+
+      // Fallback: whitespace-stripped match in case inline spans have zero literal spaces between them (`<span>18.0</span><span>/</span>`)
+      const compactSnippet = targetSnippet.replace(/\s+/g, '');
+      if (compactSnippet.length >= 2) {
+        ensureCompact();
+        const compactCandidates = [];
+        let cSearch = 0;
+        while (compactCandidates.length < 200) {
+          const cIdx = compactStr.indexOf(compactSnippet, cSearch);
+          if (cIdx < 0) break;
+          compactCandidates.push(cIdx);
+          if (!hasContext) break;
+          cSearch = cIdx + Math.max(1, compactSnippet.length);
+        }
+        if (compactCandidates.length > 0) {
+          let bestCIdx = compactCandidates[0];
+          if (compactCandidates.length > 1 && hasContext) {
+            let bestScore = -1;
+            for (const cIdx of compactCandidates) {
+              const sc = scoreQuoteCandidate(compactStr, compactMap, cIdx, compactSnippet.length, context, true);
+              if (sc > bestScore) {
+                bestScore = sc;
+                bestCIdx = cIdx;
+              }
+            }
+          }
+          const startPos = compactMap[bestCIdx];
+          const endPos = compactMap[bestCIdx + compactSnippet.length - 1];
+          if (startPos && endPos) {
+            const range = document.createRange();
+            range.setStart(startPos.node, startPos.offset);
+            range.setEnd(endPos.node, endPos.offset + 1);
+            return range;
+          }
+        }
+      }
+      return null;
+    };
+
+    const exactRange = matchSnippetInMap(snippet);
+    if (exactRange) return exactRange;
+    if (needle.length > 240) {
+      return matchSnippetInMap(needle.slice(0, 240));
     }
     return null;
   }
@@ -2164,6 +2580,7 @@
       createdAt: entry.createdAt
     };
     highlights.push(persistedEntry);
+    pageHighlightAttempts.delete(hlId);
     state.pageStore[pageKey] = Object.assign({}, prev, {
       highlights: highlights.slice(-120),
       updatedAt: Date.now()
@@ -2259,8 +2676,18 @@
       } catch (_) {}
     }
 
-    marks.forEach((m) => m.removeAttribute('data-nqc-hl-temp'));
+    const prevSuppress = suppressHighlightObserver;
+    suppressHighlightObserver = true;
+    try {
+      marks.forEach((m) => m.removeAttribute('data-nqc-hl-temp'));
+    } finally {
+      if (!prevSuppress) {
+        flushHighlightObserverRecords();
+        suppressHighlightObserver = false;
+      }
+    }
     tempHighlightsMap.delete(hlId);
+    pageHighlightAttempts.delete(hlId);
 
     const pageKey = normalizePageUrl(location.href);
     if (!pageKey) return;
@@ -2292,18 +2719,35 @@
 
   function restorePageHighlights() {
     if (state.config.webHighlight === false || !document.body) return;
+    const pageKey = normalizePageUrl(location.href);
+    if (pageKey !== pageHighlightAttemptsUrl) {
+      pageHighlightAttemptsUrl = pageKey;
+      pageHighlightAttempts.clear();
+    }
     const entry = currentPageStoreEntry();
     const list = entry?.highlights;
     if (!Array.isArray(list) || !list.length) return;
-    ensureHostHighlightStyle();
-    for (const hl of list) {
-      if (!hl?.id || !hl.exact) continue;
-      if (document.querySelector(`mark[data-nqc-hl-id="${hl.id}"]`)) continue;
-      const range = anchorTextQuoteInBody(hl.exact, hl);
-      if (range) {
-        try {
-          wrapRangeWithHighlightMark(range, hl.id, hl.color || 'yellow', { temporary: false });
-        } catch (_) {}
+    const prevSuppress = suppressHighlightObserver;
+    suppressHighlightObserver = true;
+    try {
+      ensureHostHighlightStyle();
+      for (const hl of list) {
+        if (!hl?.id || !hl.exact) continue;
+        if (document.querySelector(`mark[data-nqc-hl-id="${hl.id}"]`)) continue;
+        const attempts = pageHighlightAttempts.get(hl.id) || 0;
+        if (attempts >= MAX_HL_RESTORE_ATTEMPTS) continue;
+        pageHighlightAttempts.set(hl.id, attempts + 1);
+        const range = anchorTextQuoteInBody(hl.exact, hl);
+        if (range) {
+          try {
+            wrapRangeWithHighlightMark(range, hl.id, hl.color || 'yellow', { temporary: false });
+          } catch (_) {}
+        }
+      }
+    } finally {
+      if (!prevSuppress) {
+        flushHighlightObserverRecords();
+        suppressHighlightObserver = false;
       }
     }
   }
@@ -2317,14 +2761,24 @@
 
   function removeWebHighlightById(hlId) {
     if (!hlId) return;
-    document.querySelectorAll(`mark[data-nqc-hl-id="${hlId}"]`).forEach((mark) => {
-      const parent = mark.parentNode;
-      if (!parent) return;
-      while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
-      parent.removeChild(mark);
-      parent.normalize?.();
-    });
+    const prevSuppress = suppressHighlightObserver;
+    suppressHighlightObserver = true;
+    try {
+      document.querySelectorAll(`mark[data-nqc-hl-id="${hlId}"]`).forEach((mark) => {
+        const parent = mark.parentNode;
+        if (!parent) return;
+        while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
+        parent.removeChild(mark);
+        parent.normalize?.();
+      });
+    } finally {
+      if (!prevSuppress) {
+        flushHighlightObserverRecords();
+        suppressHighlightObserver = false;
+      }
+    }
     tempHighlightsMap.delete(hlId);
+    pageHighlightAttempts.delete(hlId);
     const pageKey = normalizePageUrl(location.href);
     const prev = state.pageStore[pageKey];
     if (prev && Array.isArray(prev.highlights)) {
@@ -2342,14 +2796,24 @@
   }
 
   function clearAllPageHighlights() {
-    document.querySelectorAll('mark[data-nqc-hl-id]').forEach((mark) => {
-      const parent = mark.parentNode;
-      if (!parent) return;
-      while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
-      parent.removeChild(mark);
-      parent.normalize?.();
-    });
+    const prevSuppress = suppressHighlightObserver;
+    suppressHighlightObserver = true;
+    try {
+      document.querySelectorAll('mark[data-nqc-hl-id]').forEach((mark) => {
+        const parent = mark.parentNode;
+        if (!parent) return;
+        while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
+        parent.removeChild(mark);
+        parent.normalize?.();
+      });
+    } finally {
+      if (!prevSuppress) {
+        flushHighlightObserverRecords();
+        suppressHighlightObserver = false;
+      }
+    }
     tempHighlightsMap.clear();
+    pageHighlightAttempts.clear();
     const pageKey = normalizePageUrl(location.href);
     const prev = state.pageStore[pageKey];
     if (prev) {
@@ -2362,6 +2826,8 @@
     }
     toast(L('已清空本页全部高亮', 'Cleared all highlights on this page'), { type: 'success' });
   }
+
+  const clearAllHighlightsOnCurrentPage = clearAllPageHighlights;
 
   function detectVisibleReadingAnchor() {
     const docEl = document.documentElement;
@@ -2783,7 +3249,7 @@
       ui.imgTransPopover.addEventListener('pointerdown', (event) => {
         if (event.button && event.button !== 0) return;
         const t = event.target instanceof Element ? event.target : null;
-        if (!t || !t.closest('.img-trans-head') || t.closest('button')) return;
+        if (!t || !t.closest('.img-trans-head') || t.closest('button, select, input')) return;
         const box = ui.imgTransPopover.getBoundingClientRect();
         dragState = {
           pointerId: event.pointerId,
@@ -2865,34 +3331,7 @@
       // [#20] Click on an in-page highlight `<mark data-nqc-hl-id>` -> show popover
       const mark = event.target instanceof Element ? event.target.closest('mark[data-nqc-hl-id]') : null;
       if (mark && ui.hlPopover) {
-        const hlId = mark.getAttribute('data-nqc-hl-id');
-        const entry = currentPageStoreEntry();
-        const persistedHl = (entry?.highlights || []).find((h) => h.id === hlId);
-        const tempHl = tempHighlightsMap.get(hlId);
-        const hl = persistedHl || tempHl || null;
-        const isTemp = Boolean(mark.getAttribute('data-nqc-hl-temp') === '1' || (!persistedHl && tempHl));
-        const rect = mark.getBoundingClientRect();
-        const activeCol = mark.getAttribute('data-nqc-hl') || hl?.color || 'yellow';
-        ui.hlPopover.innerHTML = `
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px">
-            <span style="display:inline-flex;align-items:center;gap:5px;font-weight:620">
-              <span>${L('网页荧光笔高亮', 'Web Highlight')}</span>
-              <span class="hl-mode-tag${isTemp ? '' : ' perm'}">${isTemp ? L('临时标记', 'Temp') : L('永久标记', 'Permanent')}</span>
-            </span>
-            <span style="display:inline-flex;gap:5px">
-              ${['yellow', 'green', 'blue', 'pink'].map((c) => `<button type="button" class="hl-dot ${c}${c === activeCol ? ' active' : ''}" data-action="change-web-hl-color" data-id="${escapeAttr(hlId)}" data-color="${c}" aria-label="${c}"></button>`).join('')}
-            </span>
-          </div>
-          <div style="color:var(--ink-2);max-height:72px;overflow:hidden;line-height:1.45" data-i18n-skip>“${escapeHTML(truncate(hl?.exact || mark.textContent || '', 90))}”</div>
-          <div class="hl-popover-actions">
-            ${hl?.recordId ? `<button type="button" class="tool-btn primary" style="height:26px;padding:0 9px;font-size:11px" data-action="open-cited-note" data-id="${escapeAttr(hl.recordId)}">${L('打开笔记', 'Open note')}</button>` : ''}
-            ${isTemp ? `<button type="button" class="tool-btn primary" style="height:26px;padding:0 9px;font-size:11px" data-action="upgrade-temp-hl" data-id="${escapeAttr(hlId)}">${icon('bookmark', 11)} ${L('转为永久', 'Make permanent')}</button>` : ''}
-            <button type="button" class="tool-btn" style="height:26px;padding:0 9px;font-size:11px" data-action="remove-web-hl" data-id="${escapeAttr(hlId)}">${icon('trash', 11)} ${L('移除高亮', 'Remove')}</button>
-          </div>
-        `;
-        ui.hlPopover.hidden = false;
-        ui.hlPopover.style.top = `${Math.round(clamp(rect.bottom + 6, 8, window.innerHeight - 120))}px`;
-        ui.hlPopover.style.left = `${Math.round(clamp(rect.left, 8, window.innerWidth - 290))}px`;
+        showHighlightPopover(mark);
         return;
       }
 
@@ -2922,14 +3361,18 @@
 
     window.addEventListener('scroll', () => {
       if (typeof scheduleMailPillPosition === 'function') scheduleMailPillPosition();
+      scheduleImgGrabPillPosition();
     }, sigOpt({ capture: true, passive: true }));
     window.addEventListener('resize', () => {
       if (typeof scheduleMailPillPosition === 'function') scheduleMailPillPosition();
+      scheduleImgGrabPillPosition();
     }, sigOpt({ passive: true }));
 
     // Re-apply permanent highlights when async SPA/table content renders — ONLY attach observer on pages that actually have saved highlights!
     syncHostHighlightObserver();
     const onSpaRouteChange = () => {
+      pageHighlightAttemptsUrl = normalizePageUrl(location.href);
+      pageHighlightAttempts.clear();
       syncHostHighlightObserver();
       if (currentPageStoreEntry()?.highlights?.length) scheduleRestoreHighlights(300);
     };
@@ -2937,8 +3380,48 @@
     window.addEventListener('popstate', onSpaRouteChange, sigOpt({ passive: true }));
   }
 
+  function showHighlightPopover(mark) {
+    if (!mark || !ui.hlPopover) return;
+    if (typeof ensurePanelStyles === 'function') ensurePanelStyles();
+    const hlId = mark.getAttribute('data-nqc-hl-id');
+    const entry = currentPageStoreEntry();
+    const persistedHl = (entry?.highlights || []).find((h) => h.id === hlId);
+    const tempHl = tempHighlightsMap.get(hlId);
+    const hl = persistedHl || tempHl || null;
+    const isTemp = Boolean(mark.getAttribute('data-nqc-hl-temp') === '1' || (!persistedHl && tempHl));
+    const rect = mark.getBoundingClientRect();
+    const activeCol = mark.getAttribute('data-nqc-hl') || hl?.color || 'yellow';
+    ui.hlPopover.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px">
+        <span style="display:inline-flex;align-items:center;gap:5px;font-weight:620">
+          <span>${L('网页荧光笔高亮', 'Web Highlight')}</span>
+          <span class="hl-mode-tag${isTemp ? '' : ' perm'}">${isTemp ? L('临时标记', 'Temp') : L('永久标记', 'Permanent')}</span>
+        </span>
+        <span style="display:inline-flex;gap:5px">
+          ${['yellow', 'green', 'blue', 'pink'].map((c) => `<button type="button" class="hl-dot ${c}${c === activeCol ? ' active' : ''}" data-action="change-web-hl-color" data-id="${escapeAttr(hlId)}" data-color="${c}" aria-label="${c}"></button>`).join('')}
+        </span>
+      </div>
+      <div style="color:var(--ink-2);max-height:72px;overflow:hidden;line-height:1.45" data-i18n-skip>“${escapeHTML(truncate(hl?.exact || mark.textContent || '', 90))}”</div>
+      <div class="hl-popover-actions">
+        ${hl?.recordId ? `<button type="button" class="tool-btn primary" style="height:26px;padding:0 9px;font-size:11px" data-action="open-cited-note" data-id="${escapeAttr(hl.recordId)}">${L('打开笔记', 'Open note')}</button>` : ''}
+        ${isTemp ? `<button type="button" class="tool-btn primary" style="height:26px;padding:0 9px;font-size:11px" data-action="upgrade-temp-hl" data-id="${escapeAttr(hlId)}">${icon('bookmark', 11)} ${L('转为永久', 'Make permanent')}</button>` : ''}
+        <button type="button" class="tool-btn" style="height:26px;padding:0 9px;font-size:11px" data-action="remove-web-hl" data-id="${escapeAttr(hlId)}">${icon('trash', 11)} ${L('移除高亮', 'Remove')}</button>
+      </div>
+    `;
+    ui.hlPopover.hidden = false;
+    ui.hlPopover.style.top = `${Math.round(clamp(rect.bottom + 6, 8, window.innerHeight - 120))}px`;
+    ui.hlPopover.style.left = `${Math.round(clamp(rect.left, 8, window.innerWidth - 290))}px`;
+  }
+
   let hostDomObserver = null;
   let hostDomObserving = false;
+
+  function isInternalHighlightOrHostElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.id === HOST_ID || el.id === 'nqc-host-hl-style' || el.id === 'nqc-imm-style') return true;
+    if (el.matches?.('mark[data-nqc-hl], [data-nqc-imm]')) return true;
+    return Boolean(el.closest?.(`#${HOST_ID}, mark[data-nqc-hl], [data-nqc-imm]`));
+  }
 
   function syncHostHighlightObserver() {
     const shouldObserve = Boolean(
@@ -2956,19 +3439,40 @@
     }
     if (!hostDomObserver) {
       hostDomObserver = new MutationObserver((mutations) => {
-        if (state.config.webHighlight === false) return;
+        if (suppressHighlightObserver || state.config.webHighlight === false) return;
+        const pageKey = normalizePageUrl(location.href);
+        if (pageKey !== pageHighlightAttemptsUrl) {
+          pageHighlightAttemptsUrl = pageKey;
+          pageHighlightAttempts.clear();
+        }
         const entry = currentPageStoreEntry();
         if (!entry?.highlights?.length) {
           syncHostHighlightObserver();
           return;
         }
+        const hasPendingUnmounted = entry.highlights.some((hl) => (
+          hl?.id
+          && hl.exact
+          && (pageHighlightAttempts.get(hl.id) || 0) < MAX_HL_RESTORE_ATTEMPTS
+          && !document.querySelector(`mark[data-nqc-hl-id="${hl.id}"]`)
+        ));
+        if (!hasPendingUnmounted) return;
+
         for (const m of mutations) {
-          if (m.addedNodes && m.addedNodes.length > 0) {
-            const first = m.addedNodes[0];
-            if (first?.nodeType === 1 && (first.id === HOST_ID || first.hasAttribute?.('data-nqc-hl') || first.closest?.(`#${HOST_ID}`))) continue;
-            scheduleRestoreHighlights(380);
-            break;
+          if (!m.addedNodes || m.addedNodes.length === 0) continue;
+          const targetEl = m.target?.nodeType === 1 ? m.target : m.target?.parentElement;
+          if (isInternalHighlightOrHostElement(targetEl)) continue;
+          let hasExternalAdded = false;
+          for (const node of m.addedNodes) {
+            const el = node.nodeType === 1 ? node : node.parentElement;
+            if (!isInternalHighlightOrHostElement(el)) {
+              hasExternalAdded = true;
+              break;
+            }
           }
+          if (!hasExternalAdded) continue;
+          scheduleRestoreHighlights(380);
+          break;
         }
       });
     }
@@ -3126,8 +3630,9 @@
       if (node.nodeType === 3) return node.nodeValue || '';
       if (node.nodeType !== 1) return '';
       if (node.hasAttribute?.('data-nqc-imm')) return '';
+      if (node.matches?.('[aria-hidden="true"], .katex-mathml, math, .MathJax_Preview, script, style, svg')) return '';
       const tag = String(node.tagName || '').toUpperCase();
-      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'SVG') return '';
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'SVG' || tag === 'MATH') return '';
       if (tag === 'BR') return '\n';
       if (tag === 'CODE' || tag === 'KBD' || tag === 'SAMP') {
         const codeTxt = String(node.textContent || '').trim();
@@ -3140,20 +3645,29 @@
     return walk(el).replace(/[ \t]+/g, ' ').trim();
   }
 
+  function resolveImmersiveContentRoot() {
+    if (!document.body) return null;
+    const mainRoot = document.querySelector?.('main, [role="main"], #main-outlet, .markdown-body, #content, .post-content, .article-content');
+    if (mainRoot && String(mainRoot.textContent || '').trim().length >= 8) return mainRoot;
+    const articles = document.querySelectorAll?.('article');
+    if (articles && articles.length === 1) return articles[0];
+    return document.body;
+  }
+
   function collectImmersiveTranslatableBlocks(targetLang) {
     if (!document.body) return [];
-    const root = document.querySelector?.('article, main, [role="main"], .markdown-body, #content') || document.body;
+    const root = resolveImmersiveContentRoot() || document.body;
     const skipSel = `#${HOST_ID}, pre, code, kbd, samp, script, style, noscript, svg, math, .katex, .MathJax, .highlight, .hljs, nav, footer, form, textarea, input, select, button, [contenteditable="true"], [data-nqc-imm]`;
     const candidates = Array.from(root.querySelectorAll?.('p, li, h1, h2, h3, h4, h5, blockquote, figcaption, dd') || []);
     const result = [];
     for (const el of candidates) {
       if (el.closest?.(skipSel)) continue;
-      if (el.querySelector?.('p, ul, ol, pre, table, blockquote')) continue;
+      if (el.querySelector?.('p, ul, ol, pre, table, blockquote, h1, h2, h3, h4, h5, div')) continue;
       if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) continue;
       if (el.querySelector?.(':scope > .nqc-imm-trans') || el.nextElementSibling?.classList?.contains('nqc-imm-trans')) continue;
       const text = extractBlockTextPreservingInlineCode(el);
       if (text.length < 4 || /^https?:\/\/\S+$/i.test(text)) continue;
-      if (isMostlyTargetLang(text, targetLang)) continue;
+      if (targetLang && isMostlyTargetLang(text, targetLang)) continue;
       result.push({ el, text: text.slice(0, 1400) });
       if (result.length >= 260) break;
     }
@@ -3227,17 +3741,38 @@
     const targetName = AI_LANGUAGE_NAMES[targetLang] || (targetLang === 'zh-CHT' ? '繁體中文' : '简体中文');
 
     if (engine === 'youdao') {
-      const joined = batchItems.map((it) => it.text.replace(/\n+/g, ' ')).join('\n');
-      const res = await youdaoTranslateWithConfig(config, joined, {
-        target: targetLang,
-        onCancelRegister: hooks.onCancelRegister
+      const YOUDAO_MAX_CHARS = 4200;
+      const outputs = new Array(batchItems.length).fill('');
+      const subBatches = [];
+      let curGroup = [];
+      let curLen = 0;
+      batchItems.forEach((it, idx) => {
+        const cleanLine = String(it.text || '').replace(/\n+/g, ' ').slice(0, YOUDAO_MAX_CHARS);
+        const addLen = curGroup.length > 0 ? cleanLine.length + 1 : cleanLine.length;
+        if (curGroup.length > 0 && curLen + addLen > YOUDAO_MAX_CHARS) {
+          subBatches.push(curGroup);
+          curGroup = [];
+          curLen = 0;
+        }
+        curGroup.push({ idx, line: cleanLine });
+        curLen += curGroup.length > 1 ? cleanLine.length + 1 : cleanLine.length;
       });
-      const lines = String(res || '').split('\n');
-      return batchItems.map((_, idx) => {
-        const val = (lines[idx] || (batchItems.length === 1 ? lines[0] : '') || '').trim();
-        if (val) hooks.onSegmentDone?.(idx, val);
-        return val;
-      });
+      if (curGroup.length) subBatches.push(curGroup);
+
+      for (const group of subBatches) {
+        const joined = group.map((g) => g.line).join('\n');
+        const res = await youdaoTranslateWithConfig(config, joined, {
+          target: targetLang,
+          onCancelRegister: hooks.onCancelRegister
+        });
+        const lines = String(res || '').split('\n');
+        group.forEach((g, localIdx) => {
+          const val = (lines[localIdx] || (group.length === 1 ? lines[0] : '') || '').trim();
+          outputs[g.idx] = val;
+          if (val) hooks.onSegmentDone?.(g.idx, val);
+        });
+      }
+      return outputs;
     }
 
     const promptBody = batchItems.map((it, idx) => `[[#${idx}]]\n${it.text}\n[[/#${idx}]]`).join('\n\n');
@@ -3309,12 +3844,30 @@
   async function processImmersiveQueue(runId, targetLang) {
     if (state.immersiveTranslate.runId !== runId || !state.immersiveTranslate.active) return;
     if (immPendingSet.size > 0) {
-      const pending = Array.from(immPendingSet).filter((item) => item && !item.translated && !item._queued);
+      const pending = Array.from(immPendingSet).filter((item) => item && !item.translated && !item._queued && !item._failed);
       immPendingSet.clear();
       for (const it of pending) it._queued = true;
-      for (let i = 0; i < pending.length; i += IMM_BATCH_SIZE) {
-        const chunk = pending.slice(i, i + IMM_BATCH_SIZE);
-        if (chunk.length) immChunkQueue.push(chunk);
+      const isYoudao = translationEngineOf(aiConfigOf('translate')) === 'youdao';
+      if (isYoudao) {
+        let curChunk = [];
+        let curLen = 0;
+        for (const it of pending) {
+          const itemLen = String(it.text || '').replace(/\n+/g, ' ').length;
+          const nextLen = curChunk.length > 0 ? curLen + 1 + itemLen : itemLen;
+          if (curChunk.length > 0 && (curChunk.length >= IMM_BATCH_SIZE || nextLen > 4200)) {
+            immChunkQueue.push(curChunk);
+            curChunk = [];
+            curLen = 0;
+          }
+          curChunk.push(it);
+          curLen = curChunk.length > 1 ? curLen + 1 + itemLen : itemLen;
+        }
+        if (curChunk.length) immChunkQueue.push(curChunk);
+      } else {
+        for (let i = 0; i < pending.length; i += IMM_BATCH_SIZE) {
+          const chunk = pending.slice(i, i + IMM_BATCH_SIZE);
+          if (chunk.length) immChunkQueue.push(chunk);
+        }
       }
     }
     if (!immChunkQueue.length) return;
@@ -3384,17 +3937,40 @@
         renderImmersiveFloatBar();
       } catch (err) {
         if (err?.aborted || state.immersiveTranslate.runId !== runId || !state.immersiveTranslate.active) return;
-        activeChunk.forEach((item) => {
-          if (!item.translated) {
-            item.node?.remove?.();
-            item.node = null;
-            item._queued = false;
-          }
-        });
-        if (!immErrorShown) {
-          immErrorShown = true;
+        const status = Number(err?.status) || 0;
+        const errMsg = String(err?.message || '');
+        const isAuthOrQuotaErr = [401, 403, 429].includes(status)
+          || /\b(?:401|403|429)\b/.test(errMsg)
+          || /(?:unauthorized|forbidden|rate.?limit|quota|insufficient.*balance|余额不足|频率受限|密钥)/i.test(errMsg);
+
+        if (isAuthOrQuotaErr) {
+          activeChunk.forEach((item) => {
+            if (!item.translated) {
+              item.node?.remove?.();
+              item.node = null;
+              item._queued = false;
+            }
+          });
           immChunkQueue.length = 0;
-          toast(err.message || L('沉浸式翻译请求失败', 'Immersive translation failed'), { type: 'error' });
+          immPendingSet.clear();
+          if (!immErrorShown) {
+            immErrorShown = true;
+            toast(err.message || L('沉浸式翻译已停止（鉴权或额度限制）', 'Immersive translation stopped (auth/quota error)'), { type: 'error' });
+          }
+        } else {
+          activeChunk.forEach((item) => {
+            if (!item.translated) {
+              item._failed = true;
+              if (item.node) {
+                item.node.classList.remove('loading');
+                item.node.textContent = L('⚠️ 该段翻译失败', '⚠️ Translation failed');
+              }
+            }
+          });
+          if (!immErrorShown) {
+            immErrorShown = true;
+            toast(err.message || L('部分段落翻译失败，继续翻译其余段落…', 'Some paragraphs failed; continuing remaining…'), { type: 'error' });
+          }
         }
       } finally {
         if (cancelThisBatch) immCancelFns.delete(cancelThisBatch);
@@ -3467,11 +4043,18 @@
     }
     stopImmersivePageTranslation({ silent: true });
     const cfgTarget = aiConfigOf('translate').target;
-    const sample = String(document.body?.innerText || document.body?.textContent || '').slice(0, 1200);
-    const defaultLang = (!cfgTarget || cfgTarget === 'auto')
-      ? ((sample.match(/[\u3400-\u9fff]/g) || []).length > sample.length * 0.25 ? 'en' : 'zh')
-      : cfgTarget;
-    const targetLang = customTarget || defaultLang;
+    let targetLang = customTarget || (cfgTarget && cfgTarget !== 'auto' ? cfgTarget : '');
+    if (!targetLang) {
+      const contentRoot = resolveImmersiveContentRoot() || document.body;
+      const sampleBlocks = collectImmersiveTranslatableBlocks('');
+      const sampleSource = sampleBlocks.length
+        ? sampleBlocks.slice(0, 16).map((b) => b.text).join(' ')
+        : String(contentRoot?.innerText || contentRoot?.textContent || '');
+      const sample = sampleSource.slice(0, 1600);
+      const cleanSample = sample.replace(/https?:\/\/\S+/g, '').replace(/[0-9\s\p{P}\p{S}]/gu, '');
+      const cjkCount = (cleanSample.match(/[\u3400-\u9fff]/g) || []).length;
+      targetLang = cleanSample.length > 0 && cjkCount > cleanSample.length * 0.25 ? 'en' : 'zh';
+    }
 
     const blocks = collectImmersiveTranslatableBlocks(targetLang);
     if (!blocks.length) {

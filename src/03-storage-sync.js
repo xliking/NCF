@@ -57,6 +57,22 @@
     };
   }
 
+  function sanitizeMailDomain(val) {
+    const cleaned = String(val || '')
+      .trim()
+      .replace(/^https?:\/\//i, '')
+      .replace(/[/?#].*$/, '')
+      .replace(/^.*@/, '')
+      .replace(/:\d+$/, '')
+      .replace(/^\.+|\.+$/g, '')
+      .toLowerCase();
+    if (!cleaned || cleaned.length > 253) return '';
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(cleaned)) {
+      return '';
+    }
+    return cleaned;
+  }
+
   function normalizeConfigObject(saved) {
     const config = Object.assign({}, DEFAULT_CONFIG, saved || {});
     config.ai = normalizeAIConfig(saved?.ai);
@@ -123,15 +139,34 @@
     const resolvedTranslateAiModel = (!translateModelCustomized && (!savedCf.translateAiModel || savedCf.translateAiModel === '@cf/meta/llama-4-scout-17b-16e-instruct'))
       ? CF_DEFAULTS.translateAiModel
       : (savedCf.translateAiModel || CF_DEFAULTS.translateAiModel);
+    const safeDigestTime = /^\d{2}:\d{2}$/.test(String(savedCf.digestTime || '').trim())
+      ? String(savedCf.digestTime).trim()
+      : '08:30';
+    const normMailDomain = sanitizeMailDomain(savedCf.mailDomain);
+    const hasExplicitMailDomains = Array.isArray(savedCf.mailDomains);
+    const seedMailDomains = hasExplicitMailDomains
+      ? savedCf.mailDomains.map(sanitizeMailDomain)
+      : [
+          normMailDomain,
+          ...normMailAddrs.map((item) => sanitizeMailDomain(item.address.split('@')[1] || ''))
+        ];
+    const normMailDomains = [...new Set([
+      ...(normMailDomain ? [normMailDomain] : []),
+      ...seedMailDomains
+    ].filter(Boolean))].slice(0, 30);
+
     config.cf = Object.assign({}, CF_DEFAULTS, savedCf, {
       translateAiModel: resolvedTranslateAiModel,
       translateModelCustomized,
       digestEnabled: Boolean(savedCf.digestEnabled), // Explicit opt-in only
+      digestTime: safeDigestTime,
       r2Enabled: Boolean(savedCf.r2Enabled),
       r2CompressWebp: savedCf.r2CompressWebp !== false,
       autoCloudSync: savedCf.autoCloudSync !== false,
       r2Layout: ['grid-2', 'grid-3', 'list'].includes(savedCf.r2Layout) ? savedCf.r2Layout : 'grid-2',
       r2SortBy: ['time-desc', 'time-asc', 'name-asc', 'name-desc', 'size-desc', 'size-asc'].includes(savedCf.r2SortBy) ? savedCf.r2SortBy : 'time-desc',
+      mailDomain: normMailDomain,
+      mailDomains: normMailDomains,
       mailAutoPoll: savedCf.mailAutoPoll !== false,
       mailAutoFillFlow: savedCf.mailAutoFillFlow !== false,
       mailActiveAddress: activeAddr || (normMailAddrs[0]?.address || ''),
@@ -146,6 +181,46 @@
     config.webHighlight = saved?.webHighlight !== false;
     config.highlightColor = ['yellow', 'green', 'blue', 'pink'].includes(saved?.highlightColor) ? saved.highlightColor : 'yellow';
     config.askWithNotes = Boolean(saved?.askWithNotes);
+    if (Array.isArray(saved?.orbQuickActions)) {
+      const presetIds = new Set(ORB_QUICK_ACTION_PRESETS.map((p) => p.id));
+      const seenActionIds = new Set();
+      const normActions = [];
+      for (const entry of saved.orbQuickActions) {
+        if (typeof entry === 'string') {
+          if (presetIds.has(entry) && !seenActionIds.has(entry)) {
+            seenActionIds.add(entry);
+            normActions.push(entry);
+          }
+        } else if (entry && typeof entry === 'object') {
+          const id = String(entry.id || '').trim();
+          const kind = entry.kind === 'url' ? 'url' : entry.kind === 'ai-prompt' ? 'ai-prompt' : '';
+          const label = String(entry.label || '').trim().slice(0, 32);
+          if (!id || !kind || !label || seenActionIds.has(id)) continue;
+          if (kind === 'url') {
+            const url = String(entry.url || '').trim();
+            if (!/^https?:\/\//i.test(url)) continue;
+            seenActionIds.add(id);
+            normActions.push({ id, kind: 'url', label, url: url.slice(0, 2000) });
+          } else {
+            const prompt = String(entry.prompt || '').trim();
+            if (!prompt) continue;
+            seenActionIds.add(id);
+            normActions.push({ id, kind: 'ai-prompt', label, prompt: prompt.slice(0, 4000) });
+          }
+        }
+        if (normActions.length >= 20) break;
+      }
+      const isLegacyDefault3 = !saved?.orbQuickActionsV145
+        && normActions.length === 3
+        && normActions[0] === 'region-ocr'
+        && normActions[1] === 'ai-summarize'
+        && normActions[2] === 'bilingual-page';
+      config.orbQuickActions = isLegacyDefault3 ? [...DEFAULT_ORB_QUICK_ACTIONS] : normActions;
+      config.orbQuickActionsV145 = true;
+    } else {
+      config.orbQuickActions = [...DEFAULT_ORB_QUICK_ACTIONS];
+      config.orbQuickActionsV145 = true;
+    }
     return config;
   }
 
@@ -177,27 +252,29 @@
     return {};
   }
 
-  function persistCredentialVault(config, options = {}) {
+  function persistCredentialVault(config, options = {}, patch = null) {
     if (!config || typeof config !== 'object') return;
     const prev = loadCredentialVault();
     const allowClear = Boolean(options.allowClearVault);
-    const keepOrUpdate = (nextVal, prevVal) => {
+    const patchObj = patch && typeof patch === 'object' ? patch : null;
+    const patchCf = patchObj?.cf && typeof patchObj.cf === 'object' ? patchObj.cf : null;
+    const keepOrUpdate = (nextVal, prevVal, explicitlyPatched = false) => {
       const s = String(nextVal ?? '').trim();
       if (s) return s;
-      return allowClear ? '' : String(prevVal ?? '').trim();
+      return (allowClear || explicitlyPatched) ? '' : String(prevVal ?? '').trim();
     };
     const nextVault = {
-      token: keepOrUpdate(config.token, prev.token),
-      databaseId: keepOrUpdate(config.databaseId, prev.databaseId),
-      databaseTitle: keepOrUpdate(config.databaseTitle, prev.databaseTitle),
-      databaseUrl: keepOrUpdate(config.databaseUrl, prev.databaseUrl),
-      parentPageId: keepOrUpdate(config.parentPageId, prev.parentPageId),
-      parentPageTitle: keepOrUpdate(config.parentPageTitle, prev.parentPageTitle),
-      notionConfigPageId: keepOrUpdate(config.notionConfigPageId, prev.notionConfigPageId),
-      workerUrl: keepOrUpdate(config.cf?.workerUrl, prev.workerUrl),
-      workerToken: keepOrUpdate(config.cf?.workerToken, prev.workerToken),
-      r2PublicBase: allowClear ? String(config.cf?.r2PublicBase || '').trim() : keepOrUpdate(config.cf?.r2PublicBase, prev.r2PublicBase),
-      mailDomain: keepOrUpdate(config.cf?.mailDomain, prev.mailDomain),
+      token: keepOrUpdate(config.token, prev.token, Boolean(patchObj && 'token' in patchObj)),
+      databaseId: keepOrUpdate(config.databaseId, prev.databaseId, Boolean(patchObj && 'databaseId' in patchObj)),
+      databaseTitle: keepOrUpdate(config.databaseTitle, prev.databaseTitle, Boolean(patchObj && 'databaseTitle' in patchObj)),
+      databaseUrl: keepOrUpdate(config.databaseUrl, prev.databaseUrl, Boolean(patchObj && 'databaseUrl' in patchObj)),
+      parentPageId: keepOrUpdate(config.parentPageId, prev.parentPageId, Boolean(patchObj && 'parentPageId' in patchObj)),
+      parentPageTitle: keepOrUpdate(config.parentPageTitle, prev.parentPageTitle, Boolean(patchObj && 'parentPageTitle' in patchObj)),
+      notionConfigPageId: keepOrUpdate(config.notionConfigPageId, prev.notionConfigPageId, Boolean(patchObj && 'notionConfigPageId' in patchObj)),
+      workerUrl: keepOrUpdate(config.cf?.workerUrl, prev.workerUrl, Boolean(patchCf && 'workerUrl' in patchCf)),
+      workerToken: keepOrUpdate(config.cf?.workerToken, prev.workerToken, Boolean(patchCf && 'workerToken' in patchCf)),
+      r2PublicBase: keepOrUpdate(config.cf?.r2PublicBase, prev.r2PublicBase, Boolean(patchCf && 'r2PublicBase' in patchCf)),
+      mailDomain: keepOrUpdate(config.cf?.mailDomain, prev.mailDomain, Boolean(patchCf && 'mailDomain' in patchCf)),
       updatedAt: Date.now()
     };
     storage.set(APP.vaultKey, nextVault);
@@ -205,11 +282,11 @@
 
   function hydrateConfigFromVault(config) {
     const vault = loadCredentialVault();
-    if (!vault || typeof vault !== 'object') return config;
+    if (!vault || typeof vault !== 'object') return normalizeConfigObject(config);
     const next = Object.assign({}, config);
     if (!next.token && vault.token) next.token = vault.token;
     if (!next.databaseId && vault.databaseId) next.databaseId = vault.databaseId;
-    if ((!next.databaseTitle || next.databaseTitle === '速记收件箱') && vault.databaseTitle) next.databaseTitle = vault.databaseTitle;
+    if (!next.databaseTitle && vault.databaseTitle) next.databaseTitle = vault.databaseTitle;
     if (!next.databaseUrl && vault.databaseUrl) next.databaseUrl = vault.databaseUrl;
     if (!next.parentPageId && vault.parentPageId) next.parentPageId = vault.parentPageId;
     if (!next.parentPageTitle && vault.parentPageTitle) next.parentPageTitle = vault.parentPageTitle;
@@ -224,8 +301,18 @@
   }
 
   function loadConfig() {
-    const base = normalizeConfigObject(storage.get(APP.storageKey, {}));
-    const hydrated = hydrateConfigFromVault(base);
+    const rawSaved = storage.get(APP.storageKey, null);
+    const hasSavedConfig = Boolean(
+      rawSaved && typeof rawSaved === 'object' && (
+        rawSaved.configUpdatedAt ||
+        rawSaved.token ||
+        rawSaved.databaseId ||
+        rawSaved.cf?.workerUrl
+      )
+    );
+    const hydrated = hasSavedConfig
+      ? normalizeConfigObject(rawSaved)
+      : hydrateConfigFromVault(rawSaved && typeof rawSaved === 'object' ? rawSaved : {});
     persistCredentialVault(hydrated);
     return hydrated;
   }
@@ -233,9 +320,28 @@
   let suppressStorageSync = false;
   let lastSelfSavedConfigRaw = '';
 
+  function mergeNestedConfigObject(prevSub, baseSub, patchSub) {
+    const isPlain = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
+    const sameVal = (a, b) => a === b || (typeof a === 'object' && typeof b === 'object' && JSON.stringify(a) === JSON.stringify(b));
+    if (!isPlain(patchSub)) return patchSub;
+    const prev = isPlain(prevSub) ? prevSub : {};
+    const base = isPlain(baseSub) ? baseSub : {};
+    const merged = Object.assign({}, prev, base);
+    const prevKeys = Object.keys(prev);
+    const isSpread = prevKeys.length > 0 && prevKeys.every((k) => k in patchSub);
+    for (const [k, val] of Object.entries(patchSub)) {
+      if (isPlain(val) && (isPlain(prev[k]) || isPlain(base[k]))) {
+        merged[k] = mergeNestedConfigObject(prev[k], base[k], val);
+      } else if (!isSpread || !(k in prev) || !sameVal(val, prev[k])) {
+        merged[k] = val;
+      }
+    }
+    return merged;
+  }
+
   function saveConfig(patch, options = {}) {
-    // Merge against latest stored config first so concurrent edits in other
-    // tabs (e.g. adding a template or blocklist entry) are never overwritten.
+    // Merge against latest stored config so concurrent edits in other tabs
+    // (e.g. adding a template, blocklist entry, or sibling CF setting) are preserved.
     const latestStored = storage.get(APP.storageKey, null);
     const base = latestStored && typeof latestStored === 'object'
       ? normalizeConfigObject(latestStored)
@@ -244,12 +350,17 @@
     if (!options.fromCloudSync) {
       stampedPatch.configUpdatedAt = Date.now();
     }
-    state.config = normalizeConfigObject(Object.assign({}, base, state.config, stampedPatch));
+    for (const subKey of ['cf', 'forwarders', 'shortcuts', 'ai']) {
+      if (stampedPatch[subKey] && typeof stampedPatch[subKey] === 'object' && !Array.isArray(stampedPatch[subKey])) {
+        stampedPatch[subKey] = mergeNestedConfigObject(state.config?.[subKey], base?.[subKey], stampedPatch[subKey]);
+      }
+    }
+    state.config = normalizeConfigObject(Object.assign({}, state.config, base, stampedPatch));
     lastSelfSavedConfigRaw = JSON.stringify(state.config);
     suppressStorageSync = true;
     try {
       storage.set(APP.storageKey, state.config);
-      persistCredentialVault(state.config, options);
+      persistCredentialVault(state.config, options, patch);
     } finally {
       suppressStorageSync = false;
     }
@@ -261,7 +372,9 @@
     if (typeof syncHostHighlightObserver === 'function') {
       syncHostHighlightObserver();
     }
-    if (!options.fromCloudSync && typeof scheduleAutoCloudSettingsPush === 'function') {
+    const patchKeys = Object.keys(patch || {});
+    const isLocalGeometryOnly = patchKeys.length > 0 && patchKeys.every((k) => k === 'orbPosition' || k === 'panelPosition');
+    if (!options.fromCloudSync && !isLocalGeometryOnly && typeof scheduleAutoCloudSettingsPush === 'function') {
       scheduleAutoCloudSettingsPush();
     }
   }
@@ -281,26 +394,59 @@
     }
   }
 
+  let knownPageStoreKeys = new Set();
+  let pageStoreLoadedAt = 0;
+
+  function isValidQueueItem(item) {
+    if (!item || !item.databaseId) return false;
+    if (item.typeId === 'divider' || item.typeId === 'table_of_contents') return true;
+    return Boolean(String(item.text || '').trim());
+  }
+
   function loadExtras() {
     const drafts = storage.get(APP.draftKey, {});
     const queue = storage.get(APP.queueKey, []);
     const meta = storage.get(APP.metaKey, {});
     const pageStore = storage.get(APP.highlightsKey, {});
     state.drafts = drafts && typeof drafts === 'object' ? drafts : {};
-    state.queue = Array.isArray(queue) ? queue.filter((item) => item && item.text && item.databaseId) : [];
+    state.queue = Array.isArray(queue) ? queue.filter(isValidQueueItem) : [];
     state.meta = meta && typeof meta === 'object' ? meta : {};
     state.pageStore = pageStore && typeof pageStore === 'object' ? pageStore : {};
+    knownPageStoreKeys = new Set(Object.keys(state.pageStore));
+    pageStoreLoadedAt = Date.now();
   }
 
   function persistPageStore(options = {}) {
-    const latest = storage.get(APP.highlightsKey, {});
-    const merged = Object.assign({}, latest && typeof latest === 'object' ? latest : {}, state.pageStore || {});
+    const rawLatest = storage.get(APP.highlightsKey, {});
+    const latest = rawLatest && typeof rawLatest === 'object' ? rawLatest : {};
+    const local = state.pageStore && typeof state.pageStore === 'object' ? state.pageStore : {};
+    const merged = {};
+    const allKeys = new Set([...Object.keys(latest), ...Object.keys(local)]);
+    for (const key of allKeys) {
+      const hasLocal = Object.prototype.hasOwnProperty.call(local, key) && local[key];
+      const hasRemote = Object.prototype.hasOwnProperty.call(latest, key) && latest[key];
+      if (hasLocal && hasRemote) {
+        merged[key] = (local[key]?.updatedAt || 0) >= (latest[key]?.updatedAt || 0)
+          ? local[key]
+          : latest[key];
+      } else if (hasLocal) {
+        merged[key] = local[key];
+      } else if (hasRemote) {
+        const deletedLocally = options.deletedKey === key
+          || (knownPageStoreKeys.has(key) && (latest[key]?.updatedAt || 0) <= pageStoreLoadedAt);
+        if (!deletedLocally) {
+          merged[key] = latest[key];
+        }
+      }
+    }
     // Keep at most 180 recent page entries to prevent storage bloat
     const entries = Object.entries(merged)
       .filter(([, val]) => val && ((Array.isArray(val.highlights) && val.highlights.length) || val.bookmark))
       .sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0))
       .slice(0, 180);
     state.pageStore = Object.fromEntries(entries);
+    knownPageStoreKeys = new Set(Object.keys(state.pageStore));
+    pageStoreLoadedAt = Date.now();
     suppressStorageSync = true;
     try {
       storage.set(APP.highlightsKey, state.pageStore);
@@ -354,6 +500,9 @@
       }
     }
     state.meta = merged;
+    if (JSON.stringify(merged) === JSON.stringify(base)) {
+      return;
+    }
     suppressStorageSync = true;
     try {
       storage.set(APP.metaKey, state.meta);
@@ -395,6 +544,11 @@
         state.ready = false;
         state.schema = null;
         state.recordsLoaded = false;
+        state.records = [];
+        state.serverResults = null;
+        state.nextCursor = null;
+        state.hasMore = false;
+        if (ui.recordList) renderRecords();
       }
       applyTheme();
       updateOrbVisibility();
@@ -413,7 +567,7 @@
     }
 
     if (key === APP.queueKey && Array.isArray(parsed)) {
-      state.queue = parsed.filter((item) => item && item.text && item.databaseId);
+      state.queue = parsed.filter(isValidQueueItem);
       updateConnectionUi();
       if (state.view === 'settings') refreshSettingsView();
       return;
@@ -431,6 +585,8 @@
 
     if (key === APP.highlightsKey && typeof parsed === 'object') {
       state.pageStore = parsed;
+      knownPageStoreKeys = new Set(Object.keys(state.pageStore));
+      pageStoreLoadedAt = Date.now();
       if (typeof restorePageHighlights === 'function') restorePageHighlights();
       if (typeof refreshPageContextBanners === 'function') refreshPageContextBanners();
       return;
@@ -592,10 +748,17 @@
     return (state.queue || []).filter((item) => !databaseId || item.databaseId === databaseId).length;
   }
 
+  const QUEUE_LOCK_KEY = 'nqc.queue.lock';
+  const QUEUE_LOCK_TTL_MS = 25000;
+  const TAB_QUEUE_OWNER_ID = `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
   function queueableError(error) {
-    const status = Number(error?.status);
-    if (!status) return true;
-    return status === 408 || status === 429 || status >= 500;
+    return Boolean(
+      error
+      && error.name === 'NotionError'
+      && error.code !== 'aborted'
+      && (error.status === 0 || error.status === 408 || error.status === 429 || error.status >= 500)
+    );
   }
 
   function enqueueRecord(item, error) {
@@ -612,22 +775,54 @@
       attempts: 0,
       lastError: error?.message || ''
     };
-    if (!entry.databaseId || !entry.text.trim()) return false;
+    if (!isValidQueueItem(entry)) return false;
     const latest = storage.get(APP.queueKey, []);
-    state.queue = (Array.isArray(latest) ? latest : state.queue || []).concat(entry);
+    state.queue = (Array.isArray(latest) ? latest.filter(isValidQueueItem) : state.queue || []).concat(entry);
     persistQueue();
     return true;
   }
 
   async function flushQueue(options = {}) {
+    if (!state.api && state.config.token) {
+      state.api = new NotionAPI(state.config.token);
+    }
     if (state.queueFlushing || !state.api || !state.config.databaseId) return;
+
+    const latestBefore = storage.get(APP.queueKey, null);
+    if (Array.isArray(latestBefore)) {
+      state.queue = latestBefore.filter(isValidQueueItem);
+    }
     const pending = (state.queue || []).filter((item) => item.databaseId === state.config.databaseId);
     if (!pending.length) return;
+
+    const existingLock = storage.get(QUEUE_LOCK_KEY, null);
+    if (existingLock && existingLock.owner && existingLock.owner !== TAB_QUEUE_OWNER_ID && Number(existingLock.expiresAt) > Date.now()) {
+      return;
+    }
+    const renewQueueLease = () => {
+      storage.set(QUEUE_LOCK_KEY, { owner: TAB_QUEUE_OWNER_ID, expiresAt: Date.now() + QUEUE_LOCK_TTL_MS });
+    };
+    renewQueueLease();
+    const verifyLock = storage.get(QUEUE_LOCK_KEY, null);
+    if (verifyLock && verifyLock.owner && verifyLock.owner !== TAB_QUEUE_OWNER_ID && Number(verifyLock.expiresAt) > Date.now()) {
+      return;
+    }
+
     state.queueFlushing = true;
     let sent = 0;
     let failed = 0;
+    let dropped = 0;
+    let lastDroppedMessage = '';
     try {
       for (const item of pending) {
+        const freshList = storage.get(APP.queueKey, null);
+        if (Array.isArray(freshList)) {
+          state.queue = freshList.filter(isValidQueueItem);
+          if (!state.queue.some((entry) => entry.id === item.id)) {
+            continue;
+          }
+        }
+        renewQueueLease();
         try {
           if (item.mode === 'append' && item.targetRecordId) {
             const target = findRecordById(item.targetRecordId) || { id: item.targetRecordId, content: '', title: '' };
@@ -635,25 +830,48 @@
           } else {
             await createRecord(item.typeId, item.text, item.source, Object.assign({}, item.options, { fromQueue: true }));
           }
-          state.queue = state.queue.filter((entry) => entry.id !== item.id);
+          const latestAfterSend = storage.get(APP.queueKey, null);
+          const baseQueue = Array.isArray(latestAfterSend) ? latestAfterSend.filter(isValidQueueItem) : (state.queue || []);
+          state.queue = baseQueue.filter((entry) => entry.id !== item.id);
           sent += 1;
           persistQueue();
         } catch (error) {
-          failed += 1;
           item.attempts = (item.attempts || 0) + 1;
           item.lastError = error?.message || '';
+          const latestAfterErr = storage.get(APP.queueKey, null);
+          const baseQueue = Array.isArray(latestAfterErr) ? latestAfterErr.filter(isValidQueueItem) : (state.queue || []);
+          if (!queueableError(error) || item.attempts >= 5) {
+            dropped += 1;
+            lastDroppedMessage = item.lastError;
+            state.queue = baseQueue.filter((entry) => entry.id !== item.id);
+            persistQueue();
+            continue;
+          }
+          failed += 1;
+          state.queue = baseQueue.map((entry) => entry.id === item.id
+            ? Object.assign({}, entry, { attempts: item.attempts, lastError: item.lastError })
+            : entry);
           persistQueue();
-          if (!queueableError(error)) break;
         }
       }
     } finally {
+      const heldLock = storage.get(QUEUE_LOCK_KEY, null);
+      if (!heldLock || heldLock.owner === TAB_QUEUE_OWNER_ID) {
+        storage.remove(QUEUE_LOCK_KEY);
+      }
       state.queueFlushing = false;
       updateConnectionUi();
       renderRecords();
     }
     if (sent && !options.silent) {
       toast(L(`已发送 ${sent} 条离线速记`, `Sent ${sent} queued note${sent === 1 ? '' : 's'}`), { type: 'success' });
-    } else if (failed && !options.silent) {
+    }
+    if (dropped && !options.silent) {
+      toast(L(
+        `已移除 ${dropped} 条无法发送的离线队列项${lastDroppedMessage ? `（${truncate(lastDroppedMessage, 48)}）` : ''}`,
+        `Removed ${dropped} permanently failed queued note${dropped === 1 ? '' : 's'}${lastDroppedMessage ? ` (${truncate(lastDroppedMessage, 48)})` : ''}`
+      ), { type: 'error' });
+    } else if (!sent && failed && !options.silent) {
       toast(L(`还有 ${queueCount()} 条待发送，稍后自动重试`, `${queueCount()} note${queueCount() === 1 ? '' : 's'} still queued`), { type: 'error' });
     }
   }

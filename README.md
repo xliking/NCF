@@ -4,7 +4,7 @@
 
 **运行在浏览器与个人 Cloudflare 免费边缘网络上的一体化知识捕捉、多模态 AI、永久图床、跨端空投与临时邮箱工作台**
 
-[![Version](https://img.shields.io/badge/version-v1.4.0-dd6848?style=flat-square)](updates/v1.4.0.md)
+[![Version](https://img.shields.io/badge/version-v1.5.8-dd6848?style=flat-square)](updates/v1.5.8.md)
 [![License](https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square)](LICENSE)
 [![Userscript](https://img.shields.io/badge/Tampermonkey-Manifest_V3-1f1d1a?style=flat-square)](notion-quick-capture.user.js)
 [![Cloudflare](https://img.shields.io/badge/Cloudflare-Workers_%7C_R2_%7C_KV_%7C_AI-f38020?style=flat-square)](cloudflare-worker/worker.js)
@@ -124,9 +124,9 @@ flowchart LR
 
 ## 🚀 快速部署指南
 
-### 方式一：GitHub Actions 全自动部署（推荐）
+### 方式一：GitHub Actions 全自动部署 + 自动追更（推荐）
 
-无需在本地配置 Node.js 或 Wrangler 环境，Actions 会自动创建并幂等绑定 Cloudflare KV、R2 存储桶、Workers AI 与 Cron 触发器。
+无需在本地配置 Node.js 或 Wrangler 环境，Actions 会自动创建并幂等绑定 Cloudflare KV、R2 存储桶、Workers AI 与 Cron 触发器，并在原作者发布新版本时**自动同步升级你的私有 Worker 与油猴脚本**。
 
 1. **Fork 仓库**：点击右上角 **Fork** 将本仓库复制到你的 GitHub 账号下。
 2. **配置仓库 Secrets**：进入 `Settings → Secrets and variables → Actions → New repository secret`，添加以下两项：
@@ -136,13 +136,21 @@ flowchart LR
      - `Zone` → `Email Routing Rules` → `Edit`（可选，用于临时邮箱）
    - **`AUTH_TOKEN`**：自定义的云端服务访问密钥（例如一串高强度随机字符串）。
 3. **运行部署工作流**：
-   - 打开仓库顶部的 **Actions** 标签页，选择左侧 **一键部署 NCF 到 Cloudflare**，点击 **Run workflow**（可按需选填自定义域名 `custom_domain` 与邮箱主域名 `mail_domain`，留空则默认使用免费 `workers.dev` 域名）。
+   - 打开仓库顶部的 **Actions** 标签页（首次进入 Fork 仓库需点击绿色按钮启用 Workflows），选择左侧 **一键部署与自动追更 NCF 到 Cloudflare**，点击 **Run workflow**（可按需选填自定义域名 `custom_domain` 与邮箱主域名 `mail_domain`，留空则默认使用免费 `workers.dev` 域名）。
 4. **一键安装与自动配对**：
    - 部署完成后打开 Actions 运行摘要中的 `https://<你的域名>/setup` 向导页（浏览器需提前安装 [Tampermonkey](https://www.tampermonkey.net/) 扩展）：
      1. 点击安装油猴脚本；
      2. 输入 `AUTH_TOKEN` 点击验证连接，页面将自动唤醒脚本并完成全套配置写入（或复制 `ncf://connect?...` 连接串在任意设备粘贴连接）。
+5. **后续全自动无感更新**：
+   - 工作流内置每 12 小时上游检查（无更新时 2 秒直接跳过，不消耗任何 Cloudflare / KV 配额）；当上游仓库发布新版本时，你的 Fork 会自动合并最新代码并升级你的 Cloudflare Worker，随后浏览器插件即会自动提示或热升级至最新版。（如你希望自行二开并关闭自动同步，可在仓库 `Actions → Variables` 新增 `DISABLE_UPSTREAM_SYNC=true`。）
 
-### 方式二：命令行一键部署
+### 方式二：仅安装浏览器油猴脚本（免部署 Cloudflare）
+
+如果只需使用网页划词存入 Notion、原位高亮、阅读书签及自定义 OpenAI / 有道翻译，可直接安装单文件脚本，后续自动跟随本仓库更新：
+
+- **一键直装 / 自动更新地址**：[`https://raw.githubusercontent.com/xliking/Notion_Quick_Capture/main/notion-quick-capture.user.js`](https://raw.githubusercontent.com/xliking/Notion_Quick_Capture/main/notion-quick-capture.user.js)
+
+### 方式三：命令行一键部署
 
 克隆仓库后，在本地执行单条命令即可通过 Cloudflare REST API 自动完成资源发现、创建与部署：
 

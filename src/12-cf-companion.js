@@ -6,6 +6,7 @@
   const PERF_CLOUD_PULL_COOLDOWN_MS = 5 * 60 * 1000;
   const PERF_MAIL_DOMAIN_CHECK_MS = 30 * 60 * 1000;
   const PERF_MAIL_HOT_WINDOW_MS = 10 * 60 * 1000;
+  const PERF_MAIL_ADDR_SYNC_MS = 5 * 60 * 1000;
 
   function readPerfState() {
     const raw = storage.get(APP.perfKey, null);
@@ -270,11 +271,12 @@
   }
 
   async function loadR2GalleryItems(options = {}) {
-    if (!cfWorkerReady()) return;
-    if (!options.silent) {
-      state.cfRuntime.r2Busy = true;
-      if (state.view === 'settings' && state.settingsPage === 'cf-r2-gallery') refreshSettingsView();
+    if (!cfWorkerReady() || state.cfRuntime.r2Busy) return;
+    state.cfRuntime.r2Busy = true;
+    if (!options.silent && state.view === 'settings' && state.settingsPage === 'cf-r2-gallery') {
+      refreshSettingsView();
     }
+    let didUpdate = false;
     try {
       const res = await cfWorkerRequest('GET', '/api/r2/list');
       const customBase = String(state.config.cf?.r2PublicBase || '').trim().replace(/\/+$/, '');
@@ -289,6 +291,7 @@
       }) : [];
       state.cfRuntime.r2Items = list;
       state.cfRuntime.r2Loaded = true;
+      didUpdate = true;
       if (
         !list.length
         || (state.cfRuntime.lastR2Key && !list.some((x) => x.key === state.cfRuntime.lastR2Key))
@@ -304,8 +307,12 @@
       }
     } finally {
       state.cfRuntime.r2Busy = false;
-      if (state.view === 'settings' && state.settingsPage === 'cf-r2-gallery') refreshSettingsView();
-      if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+      if (state.view === 'settings' && state.settingsPage === 'cf-r2-gallery' && (!options.silent || didUpdate)) {
+        refreshSettingsView();
+      }
+      if (didUpdate && state.tab === 'tools' && state.view === 'main') {
+        renderToolsPane();
+      }
     }
   }
 
@@ -352,7 +359,8 @@
         try {
           const res = await cfWorkerRequest('PATCH', '/api/r2/item', { key: item.key, name: nextName });
           const updatedMd = `![${nextName.replace(/[\[\]]/g, '')}](${item.url})`;
-          const finalMd = res.markdown || updatedMd;
+          const hasCustomBase = Boolean(String(state.config.cf?.r2PublicBase || '').trim());
+          const finalMd = hasCustomBase ? updatedMd : (res.markdown || updatedMd);
           state.cfRuntime.r2Items = (state.cfRuntime.r2Items || []).map((x) => (
             x.key === item.key ? Object.assign({}, x, { name: nextName, markdown: finalMd }) : x
           ));
@@ -447,6 +455,8 @@
 
   // [#4] CF Temp Mail Multi-Address Manager, Inbox, HTML Detail Transpiler & OTP Poller
   let tempMailPollTimer = 0;
+  const clientBootAt = Date.now();
+  const mailInboxSeeded = {};
 
   function getSavedMailAddresses() {
     const cf = state.config?.cf || {};
@@ -457,11 +467,11 @@
       const address = String(typeof item === 'string' ? item : item?.address || '').trim().toLowerCase();
       if (!address || !address.includes('@') || seen.has(address)) continue;
       seen.add(address);
-      out.push({ address, createdAt: Number(item?.createdAt) || Date.now() });
+      out.push({ address, createdAt: Number(item?.createdAt) || 0 });
     }
     const active = String(cf.mailActiveAddress || '').trim().toLowerCase();
     if (active && active.includes('@') && !seen.has(active)) {
-      out.unshift({ address: active, createdAt: Date.now() });
+      out.unshift({ address: active, createdAt: 0 });
     }
     return out;
   }
@@ -517,31 +527,50 @@
         const doc = new DOMParser().parseFromString(input, 'text/html');
         const body = doc.body;
         if (body) {
-          body.querySelectorAll('script, style, head, meta, link, iframe, frame, frameset, object, embed, applet, form, input, textarea, select, button, noscript, base').forEach((el) => el.remove());
+          body.querySelectorAll(
+            'script, style, head, meta, link, iframe, frame, frameset, object, embed, applet, form, input, textarea, select, button, noscript, base, svg, math, area, map, video, audio, source'
+          ).forEach((el) => el.remove());
           body.querySelectorAll('*').forEach((el) => {
+            const tag = String(el.tagName || '').toUpperCase();
             for (const attr of Array.from(el.attributes)) {
               const name = attr.name.toLowerCase();
               const val = String(attr.value || '').trim();
-              if (name.startsWith('on') || name === 'srcdoc' || name === 'formaction') {
+              if (
+                name.startsWith('on')
+                || name === 'srcdoc'
+                || name === 'formaction'
+                || name === 'xlink:href'
+                || name === 'ping'
+              ) {
+                el.removeAttribute(attr.name);
+                continue;
+              }
+              if ((name === 'src' || name === 'poster' || name === 'background' || name === 'action' || name === 'data') && tag !== 'IMG') {
                 el.removeAttribute(attr.name);
                 continue;
               }
               if (name === 'width') {
                 const num = parseInt(val, 10);
-                if (num > 320 && /^(TABLE|TD|TH|DIV|SECTION|IMG)$/i.test(el.tagName)) {
-                  el.removeAttribute('width');
+                if (num > 320 && /^(TABLE|TD|TH|DIV|SECTION|IMG)$/.test(tag)) {
+                  el.removeAttribute(attr.name);
                 }
               }
               if (name === 'style') {
                 const cleanedStyle = val
                   .replace(/expression\s*\([^)]*\)/gi, '')
+                  .replace(/url\s*\([^)]*\)/gi, '')
                   .replace(/javascript\s*:/gi, '')
+                  .replace(/-moz-binding\s*:[^;]*/gi, '')
+                  .replace(/behavior\s*:[^;]*/gi, '')
                   .replace(/position\s*:\s*(?:fixed|absolute|sticky)/gi, 'position:static')
                   .replace(/(?:min-)?width\s*:\s*([3-9]\d{2}|\d{4,})px/gi, 'max-width:100%');
                 el.setAttribute('style', cleanedStyle);
               }
             }
-            if (el.tagName === 'A') {
+            if (el.hasAttribute('xlink:href')) {
+              el.removeAttribute('xlink:href');
+            }
+            if (el.hasAttribute('href')) {
               const href = String(el.getAttribute('href') || '').trim();
               if (/^(?:https?:|mailto:)/i.test(href)) {
                 el.setAttribute('target', '_blank');
@@ -549,8 +578,10 @@
               } else {
                 el.removeAttribute('href');
               }
-            } else if (el.tagName === 'IMG') {
+            }
+            if (tag === 'IMG') {
               const src = String(el.getAttribute('src') || '').trim();
+              if (el.hasAttribute('srcset')) el.removeAttribute('srcset');
               const w = el.getAttribute('width');
               const h = el.getAttribute('height');
               if ((w === '1' && h === '1') || !/^(?:https?:|data:image\/)/i.test(src)) {
@@ -566,17 +597,93 @@
       } catch (_) {}
     }
 
-    return input
-      .replace(/<!--[\s\S]*?-->/g, '')
-      .replace(/<!doctype[^>]*>/gi, '')
-      .replace(/<(script|style|head|iframe|object|embed|form|noscript)[\s\S]*?<\/\1>/gi, '')
-      .replace(/<\/?(?:html|body|meta|link|base|input|button)[^>]*>/gi, '')
-      .replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-      .replace(/href\s*=\s*(["'])\s*javascript:[^"']*\1/gi, 'href="#"')
-      .replace(/<a\b([^>]*href=["']https?:\/\/[^"']+["'][^>]*)>/gi, (_m, attrs) => (
-        /target=/i.test(attrs) ? `<a${attrs}>` : `<a${attrs} target="_blank" rel="noopener noreferrer">`
-      ))
-      .trim();
+    const fallbackText = typeof stripHtmlToTextClient === 'function'
+      ? stripHtmlToTextClient(input)
+      : getDecodedEmailPlainText({ html: input });
+    return `<pre style="white-space:pre-wrap;word-break:break-word;margin:0;font-family:inherit">${escapeHTML(fallbackText || input)}</pre>`;
+  }
+
+  function getSavedMailDomains() {
+    const cf = state.config?.cf || CF_DEFAULTS;
+    const primary = sanitizeMailDomain(cf.mailDomain);
+    const list = Array.isArray(cf.mailDomains) ? cf.mailDomains.map(sanitizeMailDomain) : [];
+    return [...new Set([...(primary ? [primary] : []), ...list].filter(Boolean))].slice(0, 30);
+  }
+
+  async function syncWorkerMailConfig(defaultDomain, domains) {
+    if (!cfWorkerReady()) return;
+    try {
+      await cfWorkerRequest('PUT', '/api/mail/config', {
+        defaultDomain: sanitizeMailDomain(defaultDomain),
+        domains: Array.isArray(domains) ? domains.map(sanitizeMailDomain).filter(Boolean) : []
+      });
+    } catch (_) {}
+  }
+
+  function setDefaultMailDomain(rawDomain, options = {}) {
+    const rawTrimmed = String(rawDomain || '').trim();
+    if (!rawTrimmed && options.allowEmpty) {
+      const restDomains = getSavedMailDomains().filter((d) => d !== sanitizeMailDomain(state.config.cf?.mailDomain));
+      const nextCf = Object.assign({}, state.config.cf, {
+        mailDomain: '',
+        mailDomains: restDomains
+      });
+      saveConfig({ cf: nextCf }, { allowClearVault: true });
+      syncWorkerMailConfig('', restDomains);
+      if (state.config.token && typeof syncCFConfigToNotion === 'function') {
+        syncCFConfigToNotion({ silent: true });
+      }
+      if (!options.silent) {
+        toast(L('已清空默认邮箱域名', 'Cleared default email domain'), { type: 'success' });
+      }
+      return true;
+    }
+    const domain = sanitizeMailDomain(rawTrimmed);
+    if (!domain) {
+      if (!options.silent) {
+        toast(L('请输入有效的邮箱域名，例如 example.com', 'Enter a valid email domain, e.g. example.com'), { type: 'error' });
+      }
+      return false;
+    }
+    const nextDomains = [...new Set([domain, ...getSavedMailDomains()])].slice(0, 30);
+    saveConfig({
+      cf: Object.assign({}, state.config.cf, {
+        mailDomain: domain,
+        mailDomains: nextDomains
+      })
+    });
+    syncWorkerMailConfig(domain, nextDomains);
+    if (state.config.token && typeof syncCFConfigToNotion === 'function') {
+      syncCFConfigToNotion({ silent: true });
+    }
+    if (!options.silent) {
+      toast(L(`默认邮箱域名已设为 @${domain}`, `Default email domain set to @${domain}`), { type: 'success' });
+    }
+    return true;
+  }
+
+  function removeSavedMailDomain(rawDomain) {
+    const target = sanitizeMailDomain(rawDomain);
+    if (!target) return;
+    const prevDefault = sanitizeMailDomain(state.config.cf?.mailDomain);
+    const nextDomains = getSavedMailDomains().filter((d) => d !== target);
+    const nextDefault = prevDefault === target ? (nextDomains[0] || '') : prevDefault;
+    saveConfig({
+      cf: Object.assign({}, state.config.cf, {
+        mailDomain: nextDefault,
+        mailDomains: nextDomains
+      })
+    }, { allowClearVault: !nextDefault });
+    syncWorkerMailConfig(nextDefault, nextDomains);
+    if (state.config.token && typeof syncCFConfigToNotion === 'function') {
+      syncCFConfigToNotion({ silent: true });
+    }
+    toast(
+      nextDefault
+        ? L(`已移除 @${target}（当前默认：@${nextDefault}）`, `Removed @${target} (default: @${nextDefault})`)
+        : L(`已移除 @${target}`, `Removed @${target}`),
+      { type: 'success' }
+    );
   }
 
   function openTempMailView() {
@@ -585,21 +692,30 @@
   }
 
   async function syncTempMailAddresses(options = {}) {
-    if (!cfWorkerReady()) return;
+    if (!cfWorkerReady() || state.cfRuntime.mailAddrBusy) return;
+    if (options.silent && !options.force) {
+      const lastSyncAt = Number(readPerfState().lastMailAddrSyncAt || 0);
+      if (Date.now() - lastSyncAt < PERF_MAIL_ADDR_SYNC_MS) return;
+    }
+    state.cfRuntime.mailAddrBusy = true;
+    patchPerfState({ lastMailAddrSyncAt: Date.now() });
     if (!options.silent) {
       state.cfRuntime.mailBusy = true;
       if (state.view === 'settings' && state.settingsPage === 'cf-mail') refreshSettingsView();
     }
+    let didUpdate = false;
     try {
       const res = await cfWorkerRequest('GET', '/api/mail/addresses');
       const remoteList = Array.isArray(res.addresses) ? res.addresses : [];
       const localList = getSavedMailAddresses();
+      const now = Date.now();
       const map = new Map();
+      const nextCounts = {};
       for (const item of remoteList) {
         const addr = String(item?.address || '').trim().toLowerCase();
         if (!addr) continue;
-        map.set(addr, { address: addr, createdAt: Number(item.createdAt) || Date.now() });
-        state.cfRuntime.mailCounts[addr] = {
+        map.set(addr, { address: addr, createdAt: Number(item.createdAt) || now });
+        nextCounts[addr] = {
           count: Number(item.count) || 0,
           latestSubject: item.latestSubject || '',
           latestCode: item.latestCode || '',
@@ -607,12 +723,19 @@
         };
       }
       for (const item of localList) {
-        if (!map.has(item.address)) map.set(item.address, item);
+        if (!map.has(item.address) && now - Number(item.createdAt || 0) < 15000) {
+          map.set(item.address, item);
+          if (state.cfRuntime.mailCounts[item.address]) {
+            nextCounts[item.address] = state.cfRuntime.mailCounts[item.address];
+          }
+        }
       }
+      state.cfRuntime.mailCounts = nextCounts;
       const merged = Array.from(map.values()).slice(0, 100);
-      const active = state.config.cf?.mailActiveAddress || merged[0]?.address || '';
+      const prevActive = String(state.config.cf?.mailActiveAddress || '').trim().toLowerCase();
+      const active = (prevActive && map.has(prevActive)) ? prevActive : (merged[0]?.address || '');
       const prevAddrs = Array.isArray(state.config.cf?.mailAddresses) ? state.config.cf.mailAddresses : [];
-      const changed = active !== (state.config.cf?.mailActiveAddress || '')
+      const changed = active !== prevActive
         || merged.length !== prevAddrs.length
         || merged.some((m, i) => m.address !== String(prevAddrs[i]?.address || prevAddrs[i] || '').toLowerCase());
       if (changed) {
@@ -624,12 +747,20 @@
         }, { fromCloudSync: true });
       }
       state.cfRuntime.mailAddrsLoaded = true;
+      didUpdate = true;
     } catch (_) {
-      // Ignore if older worker
+      // Ignore if older worker or transient failure
     } finally {
-      state.cfRuntime.mailBusy = false;
-      if (state.view === 'settings' && state.settingsPage === 'cf-mail') refreshSettingsView();
-      if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+      state.cfRuntime.mailAddrBusy = false;
+      if (!options.silent) {
+        state.cfRuntime.mailBusy = false;
+      }
+      if (state.view === 'settings' && state.settingsPage === 'cf-mail' && (!options.silent || didUpdate)) {
+        refreshSettingsView();
+      }
+      if (didUpdate && state.tab === 'tools' && state.view === 'main') {
+        renderToolsPane();
+      }
     }
   }
 
@@ -644,19 +775,30 @@
     }
     const domainInput = ui.subview?.querySelector('.cf-mail-domain-input');
     const prefixInput = ui.subview?.querySelector('.cf-mail-prefix-input');
-    const domain = String(domainInput?.value ?? state.config.cf?.mailDomain ?? '').trim().replace(/^@+/, '');
+    const typedRaw = String(domainInput?.value ?? state.config.cf?.mailDomain ?? '').trim();
+    const domain = sanitizeMailDomain(typedRaw) || String(typedRaw).replace(/^@+/, '');
     const prefix = String(prefixInput?.value || '').trim();
     state.cfRuntime.mailBusy = true;
     if (state.view === 'settings' && state.settingsPage === 'cf-mail') refreshSettingsView();
     try {
       const res = await cfWorkerRequest('POST', '/api/mail/address', { domain, prefix });
       const address = String(res.address || '').trim().toLowerCase();
+      const actualDom = sanitizeMailDomain(address.split('@')[1] || domain);
+      mailInboxSeeded[address] = true;
       const prevList = getSavedMailAddresses().filter((item) => item.address !== address);
       const nextAddresses = [{ address, createdAt: Date.now() }, ...prevList].slice(0, 100);
       state.cfRuntime.mailCounts[address] = state.cfRuntime.mailCounts[address] || { count: 0, latestSubject: '', latestCode: '', latestAt: 0 };
+      const existingDefault = sanitizeMailDomain(state.config.cf?.mailDomain);
+      const nextDefault = existingDefault || actualDom || '';
+      const nextDomains = [...new Set([
+        ...(nextDefault ? [nextDefault] : []),
+        ...getSavedMailDomains(),
+        ...(actualDom ? [actualDom] : [])
+      ])].slice(0, 30);
       saveConfig({
         cf: Object.assign({}, state.config.cf, {
-          mailDomain: domain || address.split('@')[1] || '',
+          mailDomain: nextDefault,
+          mailDomains: nextDomains,
           mailActiveAddress: address,
           mailAddresses: nextAddresses
         })
@@ -682,9 +824,13 @@
       ? (nextAddresses[0]?.address || '')
       : (state.config.cf?.mailActiveAddress || '');
     delete state.cfRuntime.mailCounts[target];
+    delete mailInboxSeeded[target];
     if (state.cfRuntime.mailInboxAddress === target) {
       state.cfRuntime.mailInboxAddress = '';
       state.cfRuntime.mailMessages = [];
+      state.cfRuntime.mailTotal = 0;
+      state.cfRuntime.mailTotalPages = 1;
+      state.cfRuntime.mailPage = 1;
     }
     saveConfig({
       cf: Object.assign({}, state.config.cf, {
@@ -710,6 +856,8 @@
     if (state.cfRuntime.mailInboxAddress !== target) {
       state.cfRuntime.mailMessages = [];
       state.cfRuntime.mailPage = 1;
+      state.cfRuntime.mailTotal = 0;
+      state.cfRuntime.mailTotalPages = 1;
     }
     state.cfRuntime.mailInboxAddress = target;
     state.cfRuntime.mailDetailId = '';
@@ -741,9 +889,16 @@
     try {
       const res = await cfWorkerRequest('DELETE', `/api/mail/messages?address=${encodeURIComponent(address)}&id=${encodeURIComponent(msgId)}`);
       const next = Array.isArray(res.messages) ? res.messages : (state.cfRuntime.mailMessages || []).filter((m) => m.id !== msgId);
-      state.cfRuntime.mailMessages = next;
+      const totalRem = Number.isFinite(Number(res.remaining)) ? Number(res.remaining) : next.length;
+      state.cfRuntime.mailTotal = totalRem;
+      const pSize = 15;
+      state.cfRuntime.mailTotalPages = Math.max(1, Math.ceil(totalRem / pSize));
+      state.cfRuntime.mailPage = Math.min(state.cfRuntime.mailPage || 1, state.cfRuntime.mailTotalPages);
+      state.cfRuntime.mailMessages = Array.isArray(res.messages)
+        ? next.slice(((state.cfRuntime.mailPage - 1) * pSize), state.cfRuntime.mailPage * pSize)
+        : next.slice(0, pSize);
       state.cfRuntime.mailCounts[address] = {
-        count: next.length,
+        count: totalRem,
         latestSubject: next[0]?.subject || '',
         latestCode: next[0]?.code || '',
         latestAt: next[0]?.receivedAt || 0
@@ -813,26 +968,26 @@
         latestCode: list[0]?.code || state.cfRuntime.mailCounts[address]?.latestCode || '',
         latestAt: list[0]?.receivedAt || state.cfRuntime.mailCounts[address]?.latestAt || 0
       };
-      for (const msg of list) {
-        if (!msg?.id || state.cfRuntime.mailSeenIds[msg.id]) continue;
-        state.cfRuntime.mailSeenIds[msg.id] = true;
-        if (msg.code) {
-          toast(L(`收到验证码：${msg.code}（${truncate(msg.subject || '新邮件', 18)}）`, `OTP Code: ${msg.code}`), {
-            type: 'success',
-            duration: 9000,
-            actionLabel: L('复制验证码', 'Copy code'),
-            onAction: () => {
-              copyText(msg.code);
-              toast(L(`验证码 ${msg.code} 已复制`, 'OTP copied'), { type: 'success' });
-            }
-          });
-        } else if (msg.verifyUrl) {
-          toast(L(`收到验证邮件：${truncate(msg.subject || '点击打开验证链接', 22)}`, 'Verification link received'), {
-            type: 'success',
-            duration: 9000,
-            actionLabel: L('打开验证链接', 'Verify'),
-            onAction: () => openExternal(msg.verifyUrl)
-          });
+      const wasSeeded = Boolean(mailInboxSeeded[address]);
+      if (!wasSeeded) {
+        for (const msg of list) {
+          if (msg?.id) state.cfRuntime.mailSeenIds[msg.id] = true;
+        }
+        mailInboxSeeded[address] = true;
+      } else {
+        let maxNotifiedTs = 0;
+        for (const msg of list) {
+          if (!msg?.id || state.cfRuntime.mailSeenIds[msg.id]) continue;
+          if (Number(msg.receivedAt || 0) <= clientBootAt - 10000) {
+            state.cfRuntime.mailSeenIds[msg.id] = true;
+            continue;
+          }
+          if (notifyIncomingMailMessage(msg)) {
+            maxNotifiedTs = Math.max(maxNotifiedTs, Number(msg.receivedAt) || Date.now());
+          }
+        }
+        if (maxNotifiedTs > 0) {
+          patchPerfState({ lastMailNotifiedAt: Math.max(Number(readPerfState().lastMailNotifiedAt || 0), maxNotifiedTs) });
         }
       }
     } catch (err) {
@@ -852,8 +1007,12 @@
     try {
       await cfWorkerRequest('DELETE', `/api/mail/messages?address=${encodeURIComponent(address)}`);
       state.cfRuntime.mailMessages = [];
+      state.cfRuntime.mailTotal = 0;
+      state.cfRuntime.mailTotalPages = 1;
+      state.cfRuntime.mailPage = 1;
       state.cfRuntime.mailCounts[address] = { count: 0, latestSubject: '', latestCode: '', latestAt: 0 };
-      if (state.view === 'settings' && (state.settingsPage === 'cf-mail' || state.settingsPage === 'cf-mail-inbox')) refreshSettingsView();
+      if (state.view === 'settings' && (state.settingsPage === 'cf-mail' || state.settingsPage === 'cf-mail-inbox' || state.settingsPage === 'cf-mail-detail')) refreshSettingsView();
+      if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
       toast(L('收件箱已清空', 'Inbox cleared'), { type: 'success' });
     } catch (err) {
       toast(err.message || L('清空失败', 'Failed to clear inbox'), { type: 'error' });
@@ -916,11 +1075,16 @@
     const address = String(state.cfRuntime.mailInboxAddress || state.config.cf?.mailActiveAddress || '').trim().toLowerCase();
     if (!address || !cfWorkerReady()) return;
     try {
-      const res = await cfWorkerRequest('GET', `/api/mail/latest?address=${encodeURIComponent(address)}&since=1`, undefined, { timeout: 10000 });
+      const perf = readPerfState();
+      const sinceTs = Math.max(clientBootAt - 5000, Number(perf.lastMailNotifiedAt || 0));
+      const res = await cfWorkerRequest('GET', `/api/mail/latest?address=${encodeURIComponent(address)}&since=${sinceTs}`, undefined, { timeout: 10000 });
       const msg = res?.hasMail ? res.message : null;
       if (!msg?.id) return;
       const prevCount = state.cfRuntime.mailCounts[address] || { count: 0, latestSubject: '', latestCode: '', latestAt: 0 };
       const isNew = notifyIncomingMailMessage(msg);
+      if (isNew) {
+        patchPerfState({ lastMailNotifiedAt: Math.max(Number(perf.lastMailNotifiedAt || 0), Number(msg.receivedAt) || Date.now()) });
+      }
       if (Number(msg.receivedAt || 0) > Number(prevCount.latestAt || 0)) {
         state.cfRuntime.mailCounts[address] = {
           count: Math.max(1, Number(prevCount.count || 0) + (isNew ? 1 : 0)),
@@ -970,10 +1134,6 @@
       } else {
         // Hot window or tools/mail overview -> lightweight O(1) KV.get check (0 KV.list!)
         pollTempMailLatestSilent();
-      }
-      if (inMailOrTools && !inMailInbox && now - Number(perf.lastMailAddrSyncAt || 0) >= 60000) {
-        patchPerfState({ lastMailAddrSyncAt: now });
-        syncTempMailAddresses({ silent: true });
       }
     }, 15000);
   }
@@ -1092,7 +1252,7 @@
     const shortAddr = activeAddr ? (activeAddr.length > 18 ? `${activeAddr.slice(0, 15)}…` : activeAddr) : '';
     ui.mailAutofillPill.innerHTML = `
       <button type="button" class="mail-autofill-btn primary" data-action="auto-otp-fill-new" title="${L('生成全新随机临时邮箱填入此框，并自动监听邮件填验证码', 'Generate fresh temp email, fill & auto-fill OTP')}">
-        ${icon('bolt', 11)} <span>${L('一键接码填入', 'Auto Temp Mail & OTP')}</span>
+        <span>${L('一键接码填入', 'Auto Temp Mail & OTP')}</span>
       </button>
       ${activeAddr ? `
         <button type="button" class="mail-autofill-btn" data-action="auto-otp-fill-current" title="${escapeAttr(L(`使用当前邮箱 ${activeAddr} 并自动监听验证码`, `Use ${activeAddr} & auto-fill OTP`))}">
@@ -1373,22 +1533,51 @@
 
     try {
       let address = '';
-      let sinceTs = Date.now() - 2000;
+      let sinceTs = Date.now() - 60000;
+      let baselineLatestId = '';
       const existingActive = String(state.config.cf?.mailActiveAddress || getSavedMailAddresses()[0]?.address || '').trim().toLowerCase();
 
       if (options.reuseCurrent && existingActive) {
         address = existingActive;
+        try {
+          const baseRes = await cfWorkerRequest(
+            'GET',
+            `/api/mail/latest?address=${encodeURIComponent(address)}`,
+            undefined,
+            { timeout: 6000 }
+          );
+          const baseMsg = baseRes?.hasMail ? baseRes.message : null;
+          if (baseMsg?.id) {
+            baselineLatestId = String(baseMsg.id);
+            state.cfRuntime.mailSeenIds[baselineLatestId] = true;
+            if (Number(baseMsg.receivedAt) > 0) {
+              sinceTs = Number(baseMsg.receivedAt);
+            }
+          }
+        } catch (_) {
+          const cachedLatest = (state.cfRuntime.mailInboxAddress === address && state.cfRuntime.mailMessages?.[0]) || null;
+          if (cachedLatest?.id) baselineLatestId = String(cachedLatest.id);
+        }
       } else {
-        const domain = String(state.config.cf?.mailDomain || '').trim().replace(/^@+/, '');
+        const domain = sanitizeMailDomain(state.config.cf?.mailDomain || '');
         const res = await cfWorkerRequest('POST', '/api/mail/address', { domain });
         address = String(res.address || '').trim().toLowerCase();
-        sinceTs = (Number(res.createdAt) || Date.now()) - 5000;
+        const actualDom = sanitizeMailDomain(address.split('@')[1] || domain);
+        sinceTs = (Number(res.createdAt) || Date.now()) - 60000;
+        mailInboxSeeded[address] = true;
         const prevList = getSavedMailAddresses().filter((item) => item.address !== address);
         const nextAddresses = [{ address, createdAt: Date.now() }, ...prevList].slice(0, 100);
         state.cfRuntime.mailCounts[address] = state.cfRuntime.mailCounts[address] || { count: 0, latestSubject: '', latestCode: '', latestAt: 0 };
+        const nextDefault = domain || actualDom || '';
+        const nextDomains = [...new Set([
+          ...(nextDefault ? [nextDefault] : []),
+          ...getSavedMailDomains(),
+          ...(actualDom ? [actualDom] : [])
+        ])].slice(0, 30);
         saveConfig({
           cf: Object.assign({}, state.config.cf, {
-            mailDomain: domain || address.split('@')[1] || '',
+            mailDomain: nextDefault,
+            mailDomains: nextDomains,
             mailActiveAddress: address,
             mailAddresses: nextAddresses
           })
@@ -1406,10 +1595,10 @@
       if (targetInput && isElementVisibleInViewport(targetInput)) {
         lastFilledEmailInput = targetInput;
         setNativeInputValue(targetInput, address);
-        flow.statusText = L('⏳ 已填入邮箱，正在高频监听验证码…', '⏳ Email filled — listening for OTP every 3s…');
+        flow.statusText = L('已填入邮箱，正在高频监听验证码…', 'Email filled — listening for OTP every 3s…');
       } else {
         lastFilledEmailInput = null;
-        flow.statusText = L('⏳ 邮箱已复制，粘贴提交后将自动填验证码…', '⏳ Email copied — listening for OTP every 3s…');
+        flow.statusText = L('邮箱已复制，粘贴提交后将自动填验证码…', 'Email copied — listening for OTP every 3s…');
       }
       if (state.view === 'settings' && state.settingsPage === 'cf-mail') refreshSettingsView();
       if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
@@ -1432,11 +1621,13 @@
           );
           if (!flow.active || !latestRes?.hasMail) return;
           const msg = latestRes.message || {};
+          if (baselineLatestId && msg.id === baselineLatestId) return;
           const code = String(latestRes.code || msg.code || '').trim();
           const verifyUrl = String(latestRes.verifyUrl || msg.verifyUrl || '').trim();
           if (!code && !verifyUrl) return;
 
           if (msg.id) state.cfRuntime.mailSeenIds[msg.id] = true;
+          patchPerfState({ lastMailNotifiedAt: Math.max(Number(readPerfState().lastMailNotifiedAt || 0), Number(msg.receivedAt) || Date.now()) });
           flow.code = code;
           flow.verifyUrl = verifyUrl;
           flow.subject = String(msg.subject || '');
@@ -1543,51 +1734,160 @@
     });
   }
 
+  async function fetchUpstreamGithubVersion(timeout = 9000) {
+    if (!APP.upstreamHeaderUrl) return '';
+    try {
+      const headerTxt = await fetchPublicUrlText(`${APP.upstreamHeaderUrl}?t=${Date.now()}`, timeout);
+      return parseUserscriptVersionHeader(headerTxt);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  async function fetchUpstreamGithubChangelog(ver, timeout = 8000) {
+    const cleanVer = String(ver || '').trim().replace(/^v/i, '');
+    if (!cleanVer || !APP.upstreamUpdatesBaseUrl) return '';
+    try {
+      return (await fetchPublicUrlText(`${APP.upstreamUpdatesBaseUrl}/v${encodeURIComponent(cleanVer)}.md?t=${Date.now()}`, timeout)).trim();
+    } catch (_) {
+      return '';
+    }
+  }
+
   async function checkScriptVersion(options = {}) {
     const origin = resolveUpdateOrigin();
-    if (!origin) return;
+    const cacheOriginKey = origin || 'github:upstream';
     if (options.silent && !options.force) {
       const vCache = readPerfState().versionCache;
       if (
         vCache
-        && vCache.origin === origin
+        && vCache.origin === cacheOriginKey
         && vCache.localVersion === APP.version
         && vCache.data
         && Date.now() - Number(vCache.checkedAt || 0) < PERF_VERSION_COOLDOWN_MS
       ) {
-        Object.assign(state.versionInfo, vCache.data, { checkedAt: Number(vCache.checkedAt), error: '' });
+        const cachedData = Object.assign({}, vCache.data);
+        if (cachedData.sourceKind === 'worker' && cachedData.upstreamVersion) {
+          cachedData.workerBehindUpstream = Boolean(
+            cachedData.remoteVersion && compareSemver(cachedData.upstreamVersion, cachedData.remoteVersion) > 0
+          );
+          cachedData.upstreamAhead = Boolean(
+            compareSemver(cachedData.upstreamVersion, APP.version) > 0
+            && (!cachedData.remoteVersion || compareSemver(cachedData.upstreamVersion, cachedData.remoteVersion) > 0)
+          );
+        }
+        Object.assign(state.versionInfo, cachedData, { checkedAt: Number(vCache.checkedAt), error: '' });
         if (typeof refreshVersionBadgeDom === 'function') refreshVersionBadgeDom();
         return;
       }
     }
-    const prevHasUpdate = Boolean(state.versionInfo.hasUpdate);
-    const prevRemoteVer = state.versionInfo.remoteVersion || '';
+    const prevHasUpdate = Boolean(state.versionInfo.hasUpdate || state.versionInfo.upstreamAhead);
+    const prevRemoteVer = `${state.versionInfo.remoteVersion || ''}|${state.versionInfo.upstreamVersion || ''}|${Boolean(state.versionInfo.workerBehindUpstream)}`;
     state.versionInfo.checking = true;
     state.versionInfo.error = '';
     if (state.view === 'settings' && state.settingsPage === 'cf-version') refreshSettingsView();
     try {
-      const raw = await fetchPublicUrlText(`${origin}/api/version?t=${Date.now()}`, 15000);
-      const data = JSON.parse(raw || '{}');
-      const remoteVer = String(data.version || '').trim().replace(/^v/i, '');
-      const hasUpdate = Boolean(remoteVer && compareSemver(remoteVer, APP.version) > 0);
       const checkedAt = Date.now();
-      const snapshot = {
-        checkedAt,
-        remoteVersion: remoteVer,
-        hasUpdate,
-        updatedAt: Number(data.updatedAt) || 0,
-        changelog: String(data.changelog || ''),
-        codeUrl: data.codeUrl || `${origin}/code`,
-        rawUrl: data.rawUrl || `${origin}/script/raw.txt`,
-        installUrl: data.installUrl || `${origin}/notion-quick-capture.user.js`,
-        size: Number(data.size) || 0,
-        history: Array.isArray(data.history) ? data.history : [],
-        error: ''
-      };
+      let snapshot;
+
+      if (!origin) {
+        // Pure open-source userscript mode (no private CF Worker connected): check lightweight 2KB GitHub header directly!
+        const upstreamVer = await fetchUpstreamGithubVersion(12000);
+        if (!upstreamVer) {
+          throw new Error(L('无法连接 GitHub 官方更新源，请检查网络或配置 CF Worker', 'Failed to reach GitHub update source'));
+        }
+        const hasUpdate = compareSemver(upstreamVer, APP.version) > 0;
+        const changelog = (hasUpdate || !options.silent || (state.view === 'settings' && state.settingsPage === 'cf-version'))
+          ? await fetchUpstreamGithubChangelog(upstreamVer, 8000)
+          : '';
+        snapshot = {
+          checkedAt,
+          sourceKind: 'github',
+          remoteVersion: upstreamVer,
+          hasUpdate,
+          upstreamVersion: upstreamVer,
+          upstreamAhead: false,
+          workerBehindUpstream: false,
+          upstreamChangelog: changelog,
+          updatedAt: 0,
+          changelog,
+          codeUrl: APP.upstreamCodeViewUrl,
+          rawUrl: APP.upstreamRawScriptUrl,
+          installUrl: APP.upstreamRawScriptUrl,
+          size: 0,
+          history: [],
+          error: ''
+        };
+      } else {
+        // Connected to user's Cloudflare Worker: check Worker version AND compare with upstream GitHub in parallel
+        const [raw, upstreamVer] = await Promise.all([
+          fetchPublicUrlText(`${origin}/api/version?t=${Date.now()}`, 15000),
+          fetchUpstreamGithubVersion(8000)
+        ]);
+        const data = JSON.parse(raw || '{}');
+        const workerVer = String(data.version || '').trim().replace(/^v/i, '');
+        if (!workerVer && upstreamVer) {
+          // Worker deployed via manual Wrangler without KV release:meta -> fall back seamlessly to GitHub upstream
+          const hasUpdate = compareSemver(upstreamVer, APP.version) > 0;
+          const changelog = hasUpdate ? await fetchUpstreamGithubChangelog(upstreamVer, 8000) : '';
+          snapshot = {
+            checkedAt,
+            sourceKind: 'github',
+            remoteVersion: upstreamVer,
+            hasUpdate,
+            upstreamVersion: upstreamVer,
+            upstreamAhead: false,
+            workerBehindUpstream: false,
+            upstreamChangelog: changelog,
+            updatedAt: 0,
+            changelog,
+            codeUrl: APP.upstreamCodeViewUrl,
+            rawUrl: APP.upstreamRawScriptUrl,
+            installUrl: APP.upstreamRawScriptUrl,
+            size: 0,
+            history: [],
+            error: ''
+          };
+        } else {
+          const hasUpdate = Boolean(workerVer && compareSemver(workerVer, APP.version) > 0);
+          const upstreamAhead = Boolean(
+            upstreamVer
+            && compareSemver(upstreamVer, APP.version) > 0
+            && (!workerVer || compareSemver(upstreamVer, workerVer) > 0)
+          );
+          const workerBehindUpstream = Boolean(
+            upstreamVer
+            && workerVer
+            && compareSemver(upstreamVer, workerVer) > 0
+          );
+          const upstreamChangelog = (upstreamAhead || (workerBehindUpstream && state.view === 'settings' && state.settingsPage === 'cf-version'))
+            ? await fetchUpstreamGithubChangelog(upstreamVer, 8000)
+            : '';
+          snapshot = {
+            checkedAt,
+            sourceKind: 'worker',
+            remoteVersion: workerVer,
+            hasUpdate,
+            upstreamVersion: upstreamVer,
+            upstreamAhead,
+            workerBehindUpstream,
+            upstreamChangelog,
+            updatedAt: Number(data.updatedAt) || 0,
+            changelog: String(data.changelog || ''),
+            codeUrl: data.codeUrl || `${origin}/code`,
+            rawUrl: data.rawUrl || `${origin}/script/raw.txt`,
+            installUrl: data.installUrl || `${origin}/notion-quick-capture.user.js`,
+            size: Number(data.size) || 0,
+            history: Array.isArray(data.history) ? data.history : [],
+            error: ''
+          };
+        }
+      }
+
       Object.assign(state.versionInfo, snapshot);
       patchPerfState({
         versionCache: {
-          origin,
+          origin: cacheOriginKey,
           localVersion: APP.version,
           checkedAt,
           data: snapshot
@@ -1595,9 +1895,13 @@
       });
       if (typeof refreshVersionBadgeDom === 'function') refreshVersionBadgeDom();
       if (!options.silent) {
-        if (hasUpdate) {
-          toast(L(`发现新版本 v${remoteVer}！可一键更新或查看源码`, `New version v${remoteVer} available!`), { type: 'success' });
-        } else if (remoteVer) {
+        if (snapshot.hasUpdate) {
+          toast(L(`发现新版本 v${snapshot.remoteVersion}！可一键更新或查看源码`, `New version v${snapshot.remoteVersion} available!`), { type: 'success' });
+        } else if (snapshot.upstreamAhead) {
+          toast(L(`官方开源仓库已发布 v${snapshot.upstreamVersion}！同步你的私有 Worker 后即可一键升级`, `Upstream v${snapshot.upstreamVersion} available — sync your Worker to upgrade`), { type: 'info', duration: 6000 });
+        } else if (snapshot.workerBehindUpstream) {
+          toast(L(`当前前端已是最新 v${APP.version}（私有 Worker 当前为 v${snapshot.remoteVersion}，可同步仓库对齐后端）`, `Frontend v${APP.version} is latest (Worker is v${snapshot.remoteVersion})`), { type: 'info', duration: 5000 });
+        } else if (snapshot.remoteVersion) {
           toast(L(`当前 v${APP.version} 已是最新版本`, `Already on latest v${APP.version}`), { type: 'success' });
         } else {
           toast(L('云端暂未发布版本记录', 'No cloud release published yet'));
@@ -1610,7 +1914,9 @@
       }
     } finally {
       state.versionInfo.checking = false;
-      const versionMetaChanged = Boolean(state.versionInfo.hasUpdate) !== prevHasUpdate || (state.versionInfo.remoteVersion || '') !== prevRemoteVer;
+      const nowHasBadge = Boolean(state.versionInfo.hasUpdate || state.versionInfo.upstreamAhead);
+      const nowVerKey = `${state.versionInfo.remoteVersion || ''}|${state.versionInfo.upstreamVersion || ''}|${Boolean(state.versionInfo.workerBehindUpstream)}`;
+      const versionMetaChanged = nowHasBadge !== prevHasUpdate || nowVerKey !== prevRemoteVer;
       if (state.view === 'settings' && (state.settingsPage === 'cf-version' || (state.settingsPage === '' && versionMetaChanged))) {
         refreshSettingsView();
       }
@@ -1744,12 +2050,17 @@
 
   async function triggerUnifiedMultiTabUpgrade(installUrl) {
     const origin = resolveUpdateOrigin();
-    const finalInstallUrl = installUrl || state.versionInfo?.installUrl || `${origin}/notion-quick-capture.user.js`;
-    const rawUrl = state.versionInfo?.rawUrl || `${origin}/script/raw.txt`;
+    const isDirectGithubInstall = Boolean(installUrl && installUrl.includes('raw.githubusercontent.com'));
+    const finalInstallUrl = installUrl || state.versionInfo?.installUrl || (origin ? `${origin}/notion-quick-capture.user.js` : APP.upstreamRawScriptUrl);
+    const rawUrl = isDirectGithubInstall
+      ? installUrl
+      : (state.versionInfo?.rawUrl || (origin ? `${origin}/script/raw.txt` : APP.upstreamRawScriptUrl));
     const loadingToast = toast(L('正在拉取新版代码并同步升级所有已打开页面…', 'Upgrading & syncing all open tabs…'), { timeout: 15000 });
 
     let code = '';
-    let targetVer = String(state.versionInfo?.remoteVersion || '').trim().replace(/^v/i, '');
+    let targetVer = isDirectGithubInstall
+      ? String(state.versionInfo?.upstreamVersion || state.versionInfo?.remoteVersion || '').trim().replace(/^v/i, '')
+      : String(state.versionInfo?.remoteVersion || '').trim().replace(/^v/i, '');
     try {
       code = await fetchPublicUrlText(`${rawUrl}?t=${Date.now()}`, 20000);
       const parsedVer = parseUserscriptVersionHeader(code);
@@ -1766,6 +2077,7 @@
       storage.set(APP.hotBundleKey, {
         version: targetVer,
         origin,
+        sourceKind: isDirectGithubInstall ? 'github' : (origin ? 'worker' : 'github'),
         code,
         updatedAt: Date.now()
       });
@@ -1792,8 +2104,10 @@
     const targetVer = String(bundle.version || '').trim().replace(/^v/i, '');
     const code = String(bundle.code || '');
     if (!targetVer || compareSemver(targetVer, APP.version) <= 0) return;
-    const expectedOrigin = resolveUpdateOrigin();
-    if (bundle.origin && expectedOrigin && normalizeWorkerBase(bundle.origin) !== normalizeWorkerBase(expectedOrigin)) return;
+    if (bundle.sourceKind !== 'github') {
+      const expectedOrigin = resolveUpdateOrigin();
+      if (bundle.origin && expectedOrigin && normalizeWorkerBase(bundle.origin) !== normalizeWorkerBase(expectedOrigin)) return;
+    }
 
     const swapRes = tryHotSwapWithCode(code, targetVer, { silent: !state.panelOpen });
     if (!swapRes.ok && swapRes.cspBlocked) {
@@ -1819,9 +2133,14 @@
     } else {
       try {
         const origin = resolveUpdateOrigin();
-        const code = await fetchPublicUrlText(`${origin}/script/raw.txt?t=${Date.now()}`, 15000);
-        const parsedVer = parseUserscriptVersionHeader(code);
-        if (parsedVer && compareSemver(parsedVer, APP.version) > 0) {
+        const fallbackRaw = origin ? `${origin}/script/raw.txt` : APP.upstreamRawScriptUrl;
+        let code = fallbackRaw ? await fetchPublicUrlText(`${fallbackRaw}?t=${Date.now()}`, 15000).catch(() => '') : '';
+        let parsedVer = parseUserscriptVersionHeader(code);
+        if (origin && APP.upstreamRawScriptUrl && (!parsedVer || compareSemver(parsedVer, targetVer) < 0)) {
+          code = await fetchPublicUrlText(`${APP.upstreamRawScriptUrl}?t=${Date.now()}`, 15000);
+          parsedVer = parseUserscriptVersionHeader(code);
+        }
+        if (code && parsedVer && compareSemver(parsedVer, APP.version) > 0) {
           const res = tryHotSwapWithCode(code, parsedVer, { silent: !state.panelOpen });
           if (res.ok) return;
         }
@@ -1855,8 +2174,8 @@
 
   async function copyLatestCloudScriptCode() {
     const origin = resolveUpdateOrigin();
-    const rawUrl = state.versionInfo?.rawUrl || `${origin}/script/raw.txt`;
-    const loadingToast = toast(L('正在从 Cloudflare 拉取最新脚本源码…', 'Fetching latest userscript code…'), { timeout: 20000 });
+    const rawUrl = state.versionInfo?.rawUrl || (origin ? `${origin}/script/raw.txt` : APP.upstreamRawScriptUrl);
+    const loadingToast = toast(L('正在拉取最新脚本源码…', 'Fetching latest userscript code…'), { timeout: 20000 });
     try {
       const code = await fetchPublicUrlText(`${rawUrl}?t=${Date.now()}`, 25000);
       if (!code || !code.includes('==UserScript==')) {
@@ -2004,11 +2323,20 @@
       channels
     });
 
-    closeDialog();
     const targetNames = (res.targetChannels || enabledList).join('、');
     if (immediate) {
-      toast(L(`已立即推送至：${targetNames}`, `Pushed now to: ${targetNames}`), { type: 'success' });
+      if (Array.isArray(res.errors) && res.errors.length && !(Array.isArray(res.sent) && res.sent.length)) {
+        throw new Error(res.errors.join('；'));
+      }
+      closeDialog();
+      const sentNames = (Array.isArray(res.sent) && res.sent.length ? res.sent : (res.targetChannels || enabledList)).join('、');
+      if (Array.isArray(res.errors) && res.errors.length) {
+        toast(L(`部分推送成功（${sentNames}），失败：${res.errors.join('；')}`, `Partially sent (${sentNames}); errors: ${res.errors.join('; ')}`), { type: 'error' });
+      } else {
+        toast(L(`已立即推送至：${sentNames}`, `Pushed now to: ${sentNames}`), { type: 'success' });
+      }
     } else {
+      closeDialog();
       const timeStr = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(dueAt));
       toast(L(`已设定 ${timeStr} 定时推送至：${targetNames}`, `Scheduled ${timeStr} push to ${targetNames}`), { type: 'success' });
       refreshCFRemindersList();
@@ -2159,6 +2487,10 @@
       const res = await cfWorkerRequest('POST', '/api/digest/run', {}, { timeout: 45000 });
       if (res.skipped) {
         toast(L(`未发送：${res.reason || '暂无可汇总内容'}`, 'Digest skipped: no notes'), { type: 'error' });
+      } else if (Array.isArray(res.errors) && res.errors.length && !(Array.isArray(res.sent) && res.sent.length)) {
+        toast(L(`知识日报推送失败：${res.errors.join('；')}`, `Digest push failed: ${res.errors.join('; ')}`), { type: 'error' });
+      } else if (Array.isArray(res.errors) && res.errors.length) {
+        toast(L(`知识日报部分推送（成功：${(res.sent || []).join(', ')}；失败：${res.errors.join('；')}）`, 'Digest partially sent'), { type: 'error' });
       } else {
         toast(L(`知识日报已推送（通道：${(res.sent || []).join(', ') || '已完成'}）`, 'Daily digest sent!'), { type: 'success' });
       }
@@ -2173,7 +2505,7 @@
   // [#8 Auto] Automatic Cloud Settings Persistence (`GET/PUT /api/settings`)
   let autoCloudPushTimer = null;
 
-  function scheduleAutoCloudSettingsPush(delay = 700) {
+  function scheduleAutoCloudSettingsPush(delay = 2000) {
     if (!cfWorkerReady() || state.config?.cf?.autoCloudSync === false) return;
     clearTimeout(autoCloudPushTimer);
     autoCloudPushTimer = setTimeout(() => {
@@ -2260,7 +2592,9 @@
         seenHl.add(dedupKey);
         mergedHighlights.push(h);
       }
-      const bookmark = ((cld?.bookmark?.savedAt || 0) > (loc?.bookmark?.savedAt || 0))
+      const cldBmTs = Number(cld?.bookmark?.updatedAt ?? cld?.bookmark?.savedAt ?? 0);
+      const locBmTs = Number(loc?.bookmark?.updatedAt ?? loc?.bookmark?.savedAt ?? 0);
+      const bookmark = (cld?.bookmark && (!loc?.bookmark || cldBmTs > locBmTs))
         ? cld.bookmark
         : (loc?.bookmark || cld?.bookmark || null);
       if (mergedHighlights.length || bookmark) {
@@ -2268,7 +2602,7 @@
           title: cld?.title || loc?.title || '',
           highlights: mergedHighlights,
           ...(bookmark ? { bookmark } : {}),
-          updatedAt: Math.max(Number(loc?.updatedAt) || 0, Number(cld?.updatedAt) || 0, Date.now())
+          updatedAt: Math.max(Number(loc?.updatedAt) || 0, Number(cld?.updatedAt) || 0) || Date.now()
         };
       }
     }
@@ -2321,24 +2655,71 @@
           updatedAt: Number(cloudRecord.updatedAt ?? decrypted?.updatedAt) || 0
         });
       }
-      const cloudUpdatedAt = Number(cloudRecord.updatedAt) || 0;
+      const cloudUpdatedAt = Number(cloudRecord.updatedAt ?? cloudRecord.config?.configUpdatedAt) || 0;
       const localUpdatedAt = Number(state.config?.configUpdatedAt) || 0;
       const cloudCfg = normalizeConfigObject(cloudRecord.config || {});
       const localCfg = state.config;
 
-      const cloudNewer = Boolean(options.forcePull || (cloudUpdatedAt > localUpdatedAt));
+      const isInitialPairMerge = Boolean(options.onConnect && !localUpdatedAt && !state.cfRuntime.lastAutoSyncAt);
+      const cloudNewer = Boolean(cloudUpdatedAt > localUpdatedAt);
+      const cloudAuthoritative = Boolean(options.forcePull || (cloudNewer && !isInitialPairMerge));
       const localNeedsHydration = Boolean(
         options.onConnect
         || (!localCfg.token && cloudCfg.token)
         || (!localCfg.databaseId && cloudCfg.databaseId)
       );
+      const shouldUnionMerge = Boolean(!cloudAuthoritative && (isInitialPairMerge || (localNeedsHydration && !cloudNewer)));
 
-      // Merge pageStore & meta whenever cloud has entries
-      if (cloudRecord.pageStore && typeof cloudRecord.pageStore === 'object' && Object.keys(cloudRecord.pageStore).length) {
-        state.pageStore = mergePageStores(state.pageStore, cloudRecord.pageStore);
+      // Handle pageStore & meta strictly according to timestamp / pairing semantics
+      const cloudPageStore = (cloudRecord.pageStore && typeof cloudRecord.pageStore === 'object') ? cloudRecord.pageStore : {};
+      const storedPages = storage.get(APP.highlightsKey, {});
+      const allLocalKeys = new Set([
+        ...Object.keys(storedPages && typeof storedPages === 'object' ? storedPages : {}),
+        ...Object.keys(state.pageStore || {})
+      ]);
+      let pageStoreChanged = false;
+      if (options.forcePull) {
+        const nextStore = {};
+        for (const k of allLocalKeys) {
+          if (!cloudPageStore[k]) nextStore[k] = null;
+        }
+        for (const [k, v] of Object.entries(cloudPageStore)) {
+          nextStore[k] = v;
+        }
+        state.pageStore = nextStore;
         persistPageStore({ fromCloudSync: true });
+        pageStoreChanged = true;
+      } else if (cloudAuthoritative) {
+        const nextStore = {};
+        const allKeys = new Set([...allLocalKeys, ...Object.keys(cloudPageStore)]);
+        for (const k of allKeys) {
+          const loc = state.pageStore?.[k] ?? storedPages?.[k];
+          const cld = cloudPageStore[k];
+          if (cld && loc) {
+            nextStore[k] = Number(cld.updatedAt || 0) >= Number(loc.updatedAt || 0) ? cld : loc;
+          } else if (cld && !loc) {
+            nextStore[k] = cld;
+          } else if (!cld && loc) {
+            if (cloudUpdatedAt > Number(loc.updatedAt || 0)) {
+              nextStore[k] = null;
+            } else {
+              nextStore[k] = loc;
+            }
+          }
+        }
+        state.pageStore = nextStore;
+        persistPageStore({ fromCloudSync: true });
+        pageStoreChanged = true;
+      } else if (shouldUnionMerge && Object.keys(cloudPageStore).length) {
+        state.pageStore = mergePageStores(state.pageStore, cloudPageStore);
+        persistPageStore({ fromCloudSync: true });
+        pageStoreChanged = true;
       }
-      if (cloudRecord.meta && typeof cloudRecord.meta === 'object' && Object.keys(cloudRecord.meta).length) {
+
+      if (options.forcePull && cloudRecord.meta && typeof cloudRecord.meta === 'object') {
+        state.meta = Object.assign({}, cloudRecord.meta);
+        persistMeta({ fromCloudSync: true });
+      } else if ((cloudAuthoritative || shouldUnionMerge) && cloudRecord.meta && typeof cloudRecord.meta === 'object' && Object.keys(cloudRecord.meta).length) {
         const nextMeta = Object.assign({}, state.meta || {});
         for (const [id, entry] of Object.entries(cloudRecord.meta)) {
           const prev = nextMeta[id];
@@ -2350,72 +2731,108 @@
         persistMeta({ fromCloudSync: true });
       }
 
-      if (cloudNewer || localNeedsHydration) {
+      if (cloudAuthoritative || shouldUnionMerge) {
         const preferCloud = (cldVal, locVal) => {
-          if (options.forcePull || cloudNewer) return cldVal !== '' && cldVal != null ? cldVal : locVal;
+          if (cloudAuthoritative) return cldVal !== '' && cldVal != null ? cldVal : locVal;
           return locVal !== '' && locVal != null ? locVal : cldVal;
         };
 
-        // Union saveTargets by databaseId
-        const targetMap = new Map();
-        for (const item of [...(cloudNewer ? cloudCfg.saveTargets : localCfg.saveTargets), ...(cloudNewer ? localCfg.saveTargets : cloudCfg.saveTargets)]) {
-          if (item?.databaseId && !targetMap.has(item.databaseId)) targetMap.set(item.databaseId, item);
-        }
+        let nextSaveTargets;
+        let nextTemplates;
+        let nextBlockedDomains;
+        let nextMailList;
+        let nextMailActive;
+        let nextR2PublicBase;
+        let nextAi;
+        let nextNotify;
+        let nextFwd;
+        let nextConfigUpdatedAt;
 
-        // Union templates by id when connecting, or take newer
-        const tplList = [];
-        const seenTpl = new Set();
-        for (const tpl of (options.forcePull ? cloudCfg.templates : [...(cloudNewer ? cloudCfg.templates : localCfg.templates), ...(cloudNewer ? localCfg.templates : cloudCfg.templates)])) {
-          if (tpl?.id && !seenTpl.has(tpl.id)) {
-            seenTpl.add(tpl.id);
-            tplList.push(tpl);
-          }
-        }
-
-        // Union mailAddresses by address
-        const mailList = [];
-        const seenMail = new Set();
-        for (const m of [...(cloudCfg.cf?.mailAddresses || []), ...(localCfg.cf?.mailAddresses || [])]) {
-          const addr = String(m?.address || '').toLowerCase();
-          if (addr && !seenMail.has(addr)) {
-            seenMail.add(addr);
-            mailList.push(m);
-          }
-        }
-
-        // Merge AI config per field so empty local fields inherit cloud custom/prompt settings
-        const mergeAiKind = (kind) => {
-          const cAi = cloudCfg.ai?.[kind] || {};
-          const lAi = localCfg.ai?.[kind] || {};
-          if (options.forcePull || cloudNewer) {
-            return Object.assign({}, AI_DEFAULTS[kind], lAi, cAi, {
-              baseUrl: preferCloud(cAi.baseUrl, lAi.baseUrl) || '',
-              apiKey: preferCloud(cAi.apiKey, lAi.apiKey) || '',
-              model: preferCloud(cAi.model, lAi.model) || ''
+        if (cloudAuthoritative) {
+          nextSaveTargets = Array.isArray(cloudCfg.saveTargets) ? cloudCfg.saveTargets : [];
+          nextTemplates = Array.isArray(cloudCfg.templates) ? cloudCfg.templates : [];
+          nextBlockedDomains = Array.isArray(cloudCfg.blockedDomains) ? cloudCfg.blockedDomains : [];
+          nextMailList = Array.isArray(cloudCfg.cf?.mailAddresses) ? cloudCfg.cf.mailAddresses : [];
+          const cldActive = String(cloudCfg.cf?.mailActiveAddress ?? '');
+          nextMailActive = nextMailList.length ? (cldActive || nextMailList[0].address) : '';
+          nextR2PublicBase = String(cloudCfg.cf?.r2PublicBase ?? '');
+          const buildAuthAiKind = (kind) => {
+            const cAi = cloudCfg.ai?.[kind] || {};
+            return Object.assign({}, AI_DEFAULTS[kind], cAi, {
+              baseUrl: String(cAi.baseUrl ?? ''),
+              apiKey: String(cAi.apiKey ?? ''),
+              model: String(cAi.model ?? '')
             });
+          };
+          nextAi = {
+            translate: buildAuthAiKind('translate'),
+            general: buildAuthAiKind('general')
+          };
+          nextNotify = Object.assign({}, CF_NOTIFY_DEFAULTS, cloudCfg.cf?.notifyChannels || {});
+          nextFwd = Object.assign({}, FORWARDER_DEFAULTS, cloudCfg.forwarders || {});
+          nextConfigUpdatedAt = cloudUpdatedAt || Date.now();
+        } else {
+          const targetMap = new Map();
+          for (const item of [...(localCfg.saveTargets || []), ...(cloudCfg.saveTargets || [])]) {
+            if (item?.databaseId && !targetMap.has(item.databaseId)) targetMap.set(item.databaseId, item);
           }
-          return Object.assign({}, AI_DEFAULTS[kind], cAi, lAi, {
-            baseUrl: lAi.baseUrl || cAi.baseUrl || '',
-            apiKey: lAi.apiKey || cAi.apiKey || '',
-            model: lAi.model || cAi.model || ''
-          });
-        };
+          nextSaveTargets = Array.from(targetMap.values());
 
-        // Merge notifyChannels & forwarders so non-empty webhooks/keys are preserved
-        const mergedNotify = Object.assign({}, CF_NOTIFY_DEFAULTS, cloudCfg.cf?.notifyChannels || {}, localCfg.cf?.notifyChannels || {});
-        for (const [k, v] of Object.entries(cloudCfg.cf?.notifyChannels || {})) {
-          if (options.forcePull || cloudNewer || localCfg.cf?.notifyChannels?.[k] === '' || localCfg.cf?.notifyChannels?.[k] === false) {
-            mergedNotify[k] = v;
+          const tplList = [];
+          const seenTpl = new Set();
+          for (const tpl of [...(localCfg.templates || []), ...(cloudCfg.templates || [])]) {
+            if (tpl?.id && !seenTpl.has(tpl.id)) {
+              seenTpl.add(tpl.id);
+              tplList.push(tpl);
+            }
           }
-        }
-        const mergedFwd = Object.assign({}, FORWARDER_DEFAULTS, cloudCfg.forwarders || {}, localCfg.forwarders || {});
-        for (const [k, v] of Object.entries(cloudCfg.forwarders || {})) {
-          if (options.forcePull || cloudNewer || localCfg.forwarders?.[k] === '' || localCfg.forwarders?.[k] === false) {
-            mergedFwd[k] = v;
+          nextTemplates = tplList;
+
+          nextBlockedDomains = [...new Set([...(localCfg.blockedDomains || []), ...(cloudCfg.blockedDomains || [])])];
+
+          const mailList = [];
+          const seenMail = new Set();
+          for (const m of [...(localCfg.cf?.mailAddresses || []), ...(cloudCfg.cf?.mailAddresses || [])]) {
+            const addr = String(m?.address || '').toLowerCase();
+            if (addr && !seenMail.has(addr)) {
+              seenMail.add(addr);
+              mailList.push(m);
+            }
           }
+          nextMailList = mailList;
+          nextMailActive = preferCloud(cloudCfg.cf?.mailActiveAddress, localCfg.cf?.mailActiveAddress) || (mailList[0]?.address || '');
+          nextR2PublicBase = preferCloud(cloudCfg.cf?.r2PublicBase, localCfg.cf?.r2PublicBase) || '';
+
+          const mergeHydrateAiKind = (kind) => {
+            const cAi = cloudCfg.ai?.[kind] || {};
+            const lAi = localCfg.ai?.[kind] || {};
+            return Object.assign({}, AI_DEFAULTS[kind], cAi, lAi, {
+              baseUrl: lAi.baseUrl || cAi.baseUrl || '',
+              apiKey: lAi.apiKey || cAi.apiKey || '',
+              model: lAi.model || cAi.model || ''
+            });
+          };
+          nextAi = {
+            translate: mergeHydrateAiKind('translate'),
+            general: mergeHydrateAiKind('general')
+          };
+
+          nextNotify = Object.assign({}, CF_NOTIFY_DEFAULTS, cloudCfg.cf?.notifyChannels || {}, localCfg.cf?.notifyChannels || {});
+          for (const [k, v] of Object.entries(cloudCfg.cf?.notifyChannels || {})) {
+            if (localCfg.cf?.notifyChannels?.[k] === '' || localCfg.cf?.notifyChannels?.[k] === false) {
+              nextNotify[k] = v;
+            }
+          }
+          nextFwd = Object.assign({}, FORWARDER_DEFAULTS, cloudCfg.forwarders || {}, localCfg.forwarders || {});
+          for (const [k, v] of Object.entries(cloudCfg.forwarders || {})) {
+            if (localCfg.forwarders?.[k] === '' || localCfg.forwarders?.[k] === false) {
+              nextFwd[k] = v;
+            }
+          }
+          nextConfigUpdatedAt = Math.max(cloudUpdatedAt, localUpdatedAt) || Date.now();
         }
 
-        const baseWinner = (options.forcePull || cloudNewer) ? cloudCfg : Object.assign({}, cloudCfg, localCfg);
+        const baseWinner = cloudAuthoritative ? cloudCfg : Object.assign({}, cloudCfg, localCfg);
         const mergedConfig = normalizeConfigObject(Object.assign({}, baseWinner, {
           token: preferCloud(cloudCfg.token, localCfg.token) || '',
           workspaceName: preferCloud(cloudCfg.workspaceName, localCfg.workspaceName) || '',
@@ -2426,27 +2843,24 @@
           databaseTitle: preferCloud(cloudCfg.databaseTitle, localCfg.databaseTitle) || '速记收件箱',
           databaseUrl: preferCloud(cloudCfg.databaseUrl, localCfg.databaseUrl) || '',
           welcomeDismissed: Boolean(cloudCfg.welcomeDismissed || localCfg.welcomeDismissed || cloudCfg.databaseId || localCfg.databaseId),
-          saveTargets: Array.from(targetMap.values()),
-          templates: tplList,
-          blockedDomains: options.forcePull ? cloudCfg.blockedDomains : [...new Set([...(cloudCfg.blockedDomains || []), ...(localCfg.blockedDomains || [])])],
-          ai: {
-            translate: mergeAiKind('translate'),
-            general: mergeAiKind('general')
-          },
-          forwarders: mergedFwd,
-          cf: Object.assign({}, CF_DEFAULTS, cloudCfg.cf || {}, (options.forcePull || cloudNewer) ? {} : (localCfg.cf || {}), {
+          saveTargets: nextSaveTargets,
+          templates: nextTemplates,
+          blockedDomains: nextBlockedDomains,
+          ai: nextAi,
+          forwarders: nextFwd,
+          cf: Object.assign({}, CF_DEFAULTS, cloudCfg.cf || {}, cloudAuthoritative ? {} : (localCfg.cf || {}), {
             workerUrl,
             workerToken,
-            r2PublicBase: preferCloud(cloudCfg.cf?.r2PublicBase, localCfg.cf?.r2PublicBase) || '',
-            mailAddresses: mailList,
-            mailActiveAddress: preferCloud(cloudCfg.cf?.mailActiveAddress, localCfg.cf?.mailActiveAddress) || (mailList[0]?.address || ''),
-            notifyChannels: mergedNotify,
-            autoCloudSync: (options.forcePull || cloudNewer) ? (cloudCfg.cf?.autoCloudSync !== false) : (localCfg.cf?.autoCloudSync !== false)
+            r2PublicBase: nextR2PublicBase,
+            mailAddresses: nextMailList,
+            mailActiveAddress: nextMailActive,
+            notifyChannels: nextNotify,
+            autoCloudSync: cloudAuthoritative ? (cloudCfg.cf?.autoCloudSync !== false) : (localCfg.cf?.autoCloudSync !== false)
           }),
-          configUpdatedAt: Math.max(cloudUpdatedAt, localUpdatedAt, Date.now())
+          configUpdatedAt: nextConfigUpdatedAt
         }));
 
-        saveConfig(mergedConfig, { fromCloudSync: true });
+        saveConfig(mergedConfig, { fromCloudSync: true, allowClearVault: cloudAuthoritative });
         state.cfRuntime.lastAutoSyncAt = cloudUpdatedAt || Date.now();
         state.setup.token = state.config.token || '';
         state.setup.databaseName = state.config.databaseTitle || '速记收件箱';
@@ -2455,7 +2869,25 @@
           state.ready = false;
           ensureReady({ refresh: true }).catch(() => {});
         }
+        if (pageStoreChanged && document.body) {
+          const validIds = new Set(
+            ((typeof currentPageStoreEntry === 'function' ? currentPageStoreEntry() : null)?.highlights || [])
+              .map((h) => h?.id)
+              .filter(Boolean)
+          );
+          document.querySelectorAll('mark[data-nqc-hl-id]:not([data-nqc-hl-temp="1"])').forEach((mark) => {
+            const id = mark.getAttribute('data-nqc-hl-id');
+            if (id && !validIds.has(id)) {
+              const parent = mark.parentNode;
+              if (!parent) return;
+              while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
+              parent.removeChild(mark);
+              parent.normalize?.();
+            }
+          });
+        }
         if (typeof restorePageHighlights === 'function') restorePageHighlights();
+        if (typeof refreshPageContextBanners === 'function') refreshPageContextBanners();
         startTempMailAutoPoll();
         renderComposer();
         if (state.view === 'settings') refreshSettingsView();
@@ -2465,8 +2897,8 @@
         }
         if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
 
-        // If onConnect merged extra local fields that weren't in cloud yet, push the merged superset back!
-        if (options.onConnect && localUpdatedAt > cloudUpdatedAt) {
+        // If initial pair merge combined extra local fields that weren't in cloud yet, push the merged superset back!
+        if (shouldUnionMerge && (isInitialPairMerge || localUpdatedAt > cloudUpdatedAt)) {
           pushAutoCloudSettingsNow({ silent: true, workerUrl, workerToken });
         }
 
@@ -3047,8 +3479,28 @@
       markTempMailActiveWindow();
       syncTempMailAddresses({ silent: true });
       if (state.config.cf?.mailActiveAddress) {
-        refreshTempMailInbox({ address: state.config.cf.mailActiveAddress, silent: true });
+        pollTempMailLatestSilent();
       }
+    } else if (page === 'cf-mail-domain' && cfWorkerReady()) {
+      cfWorkerRequest('GET', '/api/mail/config')
+        .then((res) => {
+          if (!res?.ok) return;
+          const curDefault = sanitizeMailDomain(state.config.cf?.mailDomain);
+          const remoteDefault = sanitizeMailDomain(res.defaultDomain);
+          const remoteDomains = Array.isArray(res.domains) ? res.domains.map(sanitizeMailDomain).filter(Boolean) : [];
+          const mergedDomains = [...new Set([...getSavedMailDomains(), ...remoteDomains])].slice(0, 30);
+          const nextDefault = curDefault || remoteDefault || '';
+          if (nextDefault !== curDefault || mergedDomains.length !== getSavedMailDomains().length) {
+            saveConfig({
+              cf: Object.assign({}, state.config.cf, {
+                mailDomain: nextDefault,
+                mailDomains: mergedDomains
+              })
+            }, { fromCloudSync: true });
+            if (state.view === 'settings' && state.settingsPage === 'cf-mail-domain') refreshSettingsView();
+          }
+        })
+        .catch(() => {});
     } else if (page === 'cf-version') {
       checkScriptVersion({ silent: true, force: true });
     }
@@ -3082,13 +3534,24 @@
               <label>${L('R2 自定义公开域名（可选，留空自动走 Worker /r2/ 代理）', 'Custom R2 public domain (optional)')}</label>
               <input class="cf-r2-base blocklist-input" type="url" spellcheck="false" autocomplete="off" placeholder="https://img.yourdomain.com（可留空）" value="${escapeAttr(cf.r2PublicBase || '')}" />
             </div>
-            <div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap">
-              <button class="btn-secondary" data-action="test-cf-worker" ${state.cfRuntime.testingWorker ? 'disabled' : ''}>
+            <div class="settings-form-field">
+              <label>${L('默认临时邮箱域名（可选，需在 CF 开启 Email Routing Catch-All）', 'Default temp mail domain (optional)')}</label>
+              <input class="cf-mail-default-domain blocklist-input" type="text" spellcheck="false" autocomplete="off" placeholder="example.com（可留空）" value="${escapeAttr(cf.mailDomain || '')}" />
+            </div>
+            <div class="tool-action-bar" style="margin-top:6px">
+              <button type="button" class="tool-btn" data-action="test-cf-worker" ${state.cfRuntime.testingWorker ? 'disabled' : ''}>
                 ${state.cfRuntime.testingWorker ? '<span class="spinner"></span> 测试中' : `${icon('refresh', 12)} 测试连接`}
               </button>
-              ${ready ? `<button class="btn-secondary" data-action="open-cf-page" data-page="cf-r2-gallery">${icon('image', 12)} 打开 R2 图床管理</button>` : ''}
-              <div class="flex-spacer"></div>
-              <button class="btn-primary accent" data-action="save-cf-core">${icon('check', 13)} 保存配置</button>
+              <button type="button" class="tool-btn primary" data-action="save-cf-core">${icon('check', 13)} 保存配置</button>
+              ${ready ? `
+                <button type="button" class="tool-btn icon-only more-trigger" data-action="toggle-more-menu" data-tip="更多功能" aria-label="更多功能" aria-haspopup="menu" aria-expanded="false">${icon('more', 15)}</button>
+                <div class="more-menu-source" hidden>
+                  <button type="button" class="more-menu-item" role="menuitem" data-action="open-cf-page" data-page="cf-r2-gallery">
+                    <span class="more-menu-icon">${icon('image', 13)}</span>
+                    <span class="more-menu-label">打开 R2 图床管理</span>
+                  </button>
+                </div>
+              ` : ''}
             </div>
             ${state.cfRuntime.workerStatus ? `<div class="ai-hint" style="margin-top:6px">${escapeHTML(state.cfRuntime.workerStatus)}</div>` : ''}
             ${!ready ? renderBeginnerActionsGuideHTML() : ''}
@@ -3107,11 +3570,11 @@
           </div>
           ${ready ? `
             <div class="blocklist-editor" style="padding-top:8px;border-top:1px solid var(--line)">
-              <div style="display:flex;gap:8px;flex-wrap:wrap">
-                <button class="btn-secondary" data-action="cf-settings-push-now" ${state.cfRuntime.autoSyncBusy ? 'disabled' : ''}>
+              <div class="tool-action-grid-2">
+                <button type="button" class="tool-btn" data-action="cf-settings-push-now" ${state.cfRuntime.autoSyncBusy ? 'disabled' : ''}>
                   ${state.cfRuntime.autoSyncBusy ? '<span class="spinner"></span> 同步中' : `${icon('upload', 12)} 立即备份到云端`}
                 </button>
-                <button class="btn-secondary" data-action="cf-settings-pull-now" ${state.cfRuntime.autoSyncBusy ? 'disabled' : ''}>
+                <button type="button" class="tool-btn" data-action="cf-settings-pull-now" ${state.cfRuntime.autoSyncBusy ? 'disabled' : ''}>
                   ${icon('download', 12)} 从云端恢复设置
                 </button>
               </div>
@@ -3131,11 +3594,11 @@
           </div>
           ${state.config.token ? `
             <div class="blocklist-editor" style="padding-top:8px;border-top:1px solid var(--line)">
-              <div style="display:flex;gap:8px;flex-wrap:wrap">
-                <button class="btn-secondary" data-action="cf-sync-to-notion" ${state.cfRuntime.notionConfigBusy ? 'disabled' : ''}>
+              <div class="tool-action-grid-2">
+                <button type="button" class="tool-btn" data-action="cf-sync-to-notion" ${state.cfRuntime.notionConfigBusy ? 'disabled' : ''}>
                   ${state.cfRuntime.notionConfigBusy ? '<span class="spinner"></span> 处理中' : `${icon('upload', 12)} 同步 CF 配置到 Notion`}
                 </button>
-                <button class="btn-secondary" data-action="cf-pull-from-notion" ${state.cfRuntime.notionConfigBusy ? 'disabled' : ''}>
+                <button type="button" class="tool-btn" data-action="cf-pull-from-notion" ${state.cfRuntime.notionConfigBusy ? 'disabled' : ''}>
                   ${icon('download', 12)} 从 Notion 读取 CF 配置
                 </button>
               </div>
@@ -3149,50 +3612,69 @@
   function renderCFMailSettings() {
     const cf = state.config.cf || CF_DEFAULTS;
     const savedAddrs = getSavedMailAddresses();
+    const savedDomains = getSavedMailDomains();
     const activeAddr = cf.mailActiveAddress || savedAddrs[0]?.address || '';
     const counts = state.cfRuntime.mailCounts || {};
 
     ui.subview.innerHTML = `
       ${settingsPageHead(L('CF 临时邮箱与验证码', 'CF Temp Mail & OTP'))}
       <div class="subview-body">
-        <div class="settings-help">
+        <div class="settings-help compact">
           ${icon('mail', 14)}
           <div>
             <strong>${L('随手生成临时邮箱 · 自动提取验证码', 'Instant Temp Mail & Auto OTP Popup')}</strong>
-            <p>${L('在 Cloudflare 域名开启 Email Routing Catch-All 发送到 Worker 后，可无限生成随机后缀邮箱，点击任意邮箱右侧「邮件」即可进入对应收件箱查看详情。', 'Enable Email Routing Catch-All -> Worker on your CF domain. Click Mail on any address below to view its inbox & full HTML emails.')}</p>
           </div>
         </div>
         <div class="settings-card">
           <div class="blocklist-editor">
-            <div class="cf-preset-grid">
-              <input class="cf-mail-domain-input blocklist-input" type="text" spellcheck="false" placeholder="邮箱域名，如 example.com" value="${escapeAttr(cf.mailDomain || '')}" />
-              <input class="cf-mail-prefix-input blocklist-input" type="text" spellcheck="false" placeholder="自定义前缀（留空随机）" value="" />
+            <div class="mail-create-bar">
+              <input class="cf-mail-prefix-input blocklist-input" type="text" spellcheck="false" placeholder="${L('前缀（留空随机）', 'Prefix (random)')}" value="" />
+              <span class="mail-at-sep" aria-hidden="true">@</span>
+              <input class="cf-mail-domain-input blocklist-input" type="text" spellcheck="false" ${savedDomains.length > 1 ? 'list="cf-mail-domains-datalist"' : ''} placeholder="${L('邮箱域名', 'example.com')}" value="${escapeAttr(cf.mailDomain || '')}" />
+              ${savedDomains.length > 1 ? `<datalist id="cf-mail-domains-datalist">${savedDomains.map((dom) => `<option value="${escapeAttr(dom)}"></option>`).join('')}</datalist>` : ''}
+              <button type="button" class="tool-btn primary mail-create-btn" data-action="cf-mail-generate" ${state.cfRuntime.mailBusy ? 'disabled' : ''}>${L('生成邮箱', 'Generate')}</button>
             </div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap">
-              <button class="btn-primary accent" data-action="cf-mail-auto-flow" ${state.cfRuntime.mailBusy ? 'disabled' : ''}>${icon('bolt', 12)} ⚡ 全自动接码填表</button>
-              <button class="btn-secondary" data-action="cf-mail-generate" ${state.cfRuntime.mailBusy ? 'disabled' : ''}>${icon('plus', 12)} 仅生成邮箱</button>
-              ${activeAddr ? `<button class="btn-secondary" data-action="cf-mail-fill">${icon('bolt', 12)} 填入当前网页</button>` : ''}
-              ${savedAddrs.length ? `<button class="btn-secondary" data-action="cf-mail-sync-addrs" ${state.cfRuntime.mailBusy ? 'disabled' : ''}>${icon('refresh', 12)} 刷新列表</button>` : ''}
-              <button class="btn-secondary" data-action="open-cf-page" data-page="cf-mail-docs" data-from="cf-mail">${icon('page', 12)} 接口文档</button>
+            <div class="mail-domain-save-hint" hidden>
+              <span class="mail-domain-save-text"></span>
+              <button type="button" class="mail-domain-save-btn" data-action="cf-mail-set-typed-default">${L('设为默认域名', 'Set as default')}</button>
             </div>
-            <div class="settings-row" style="padding:8px 0 0">
+            <div class="settings-row" style="padding:8px 0">
               <div class="row-main">
-                <div class="row-title">${L('点击网页邮箱输入框时弹出「⚡ 一键接码填入」', 'Show 1-click Auto Temp Mail & OTP pill on email inputs')}</div>
+                <div class="row-title">${L('默认邮箱域名', 'Default email domain')}</div>
+                <div class="row-sub">${savedDomains.length > 1
+                  ? L(`已保存 ${savedDomains.length} 个域名 · 一键接码与新建邮箱默认使用`, `${savedDomains.length} domains saved · Used by default for quick autofill`)
+                  : L('网页一键接码与新建邮箱默认使用的后缀域名', 'Default domain suffix for 1-click autofill & new mailboxes')}</div>
+              </div>
+              <button type="button" class="row-action" data-action="open-cf-page" data-page="cf-mail-domain"><span data-i18n-skip>${cf.mailDomain ? `@${escapeHTML(cf.mailDomain)}` : L('设置', 'Set')}</span> ${icon('chevronRight', 11)}</button>
+            </div>
+            <div class="settings-row" style="padding:8px 0">
+              <div class="row-main">
+                <div class="row-title">${L('点击网页邮箱输入框时弹出快捷方式', 'Show quick autofill shortcut on email inputs')}</div>
                 <div class="row-sub">${L('点击后自动填邮箱、每 3 秒高频查信，自动填分格/单框验证码或静默激活链接', 'Fills email, polls every 3s, auto-fills split/single OTP boxes & activates verify links')}</div>
               </div>
               <button class="switch${cf.mailAutoFillFlow !== false ? ' on' : ''}" data-action="toggle-cf-mail-autofill" role="switch" aria-checked="${cf.mailAutoFillFlow !== false}"></button>
             </div>
-            <div class="settings-row" style="padding:8px 0 0">
+            <div class="settings-row" style="padding:8px 0">
               <div class="row-main">
                 <div class="row-title">${L('后台自动轮询并弹窗提示验证码', 'Auto-poll & popup OTP codes')}</div>
                 <div class="row-sub">${L('有活跃临时邮箱时每 15 秒静默检查新验证码', 'Polls every 15s while tab is active')}</div>
               </div>
               <button class="switch${cf.mailAutoPoll !== false ? ' on' : ''}" data-action="toggle-cf-mail-poll" role="switch" aria-checked="${cf.mailAutoPoll !== false}"></button>
             </div>
+            <div class="settings-row" style="padding:8px 0 2px">
+              <div class="row-main">
+                <div class="row-title">${L('API 接口文档', 'API Docs')}</div>
+                <div class="row-sub">${L('查看收发接口说明、cURL 示例与在线调试', 'View REST endpoints, cURL examples & online docs')}</div>
+              </div>
+              <button type="button" class="row-action" data-action="open-cf-page" data-page="cf-mail-docs" data-from="cf-mail">${L('查看', 'Open')} ${icon('chevronRight', 11)}</button>
+            </div>
           </div>
         </div>
 
-        <div class="settings-subhead">${L(`已生成的邮箱 · ${savedAddrs.length}`, `Generated mailboxes · ${savedAddrs.length}`)}</div>
+        <div class="orb-actions-subhead-row" style="margin:14px 2px 7px">
+          <div class="settings-subhead" style="margin:0">${L(`已生成的邮箱 · ${savedAddrs.length}`, `Generated mailboxes · ${savedAddrs.length}`)}</div>
+          ${savedAddrs.length ? `<button type="button" class="orb-actions-reset-btn" data-action="cf-mail-sync-addrs" ${state.cfRuntime.mailBusy ? 'disabled' : ''}>${L('刷新', 'Refresh')}</button>` : ''}
+        </div>
         ${savedAddrs.length ? `
           <div class="temp-mail-list">
             ${savedAddrs.map((entry) => {
@@ -3226,7 +3708,7 @@
         ` : `
           <div class="settings-card">
             <div class="settings-row">
-              <div class="row-sub">${L('还没有生成临时邮箱，点击上方「生成随机邮箱」即可创建并自动展示在这里。', 'No mailboxes generated yet. Click Generate above to create one.')}</div>
+              <div class="row-sub">${L('还没有生成临时邮箱，点击上方「生成邮箱」即可创建并自动展示在这里。', 'No mailboxes generated yet. Click Generate above to create one.')}</div>
             </div>
           </div>
         `}
@@ -3286,6 +3768,55 @@
           <div class="settings-card">
             <div class="settings-row">
               <div class="row-sub">${L('该邮箱暂未收到邮件，发送邮件后点击右上角「刷新」即可查看。', 'No emails in this inbox yet.')}</div>
+            </div>
+          </div>
+        `}
+      </div>
+    `;
+  }
+
+  function renderCFMailDomainSettings() {
+    const cf = state.config.cf || CF_DEFAULTS;
+    const curDefault = sanitizeMailDomain(cf.mailDomain);
+    const savedDomains = getSavedMailDomains();
+
+    ui.subview.innerHTML = `
+      ${settingsPageHead(L('默认邮箱域名', 'Default Email Domain'))}
+      <div class="subview-body">
+        <div class="settings-card">
+          <div class="blocklist-editor">
+            <div class="mail-create-bar">
+              <span class="mail-at-sep" aria-hidden="true">@</span>
+              <input class="cf-default-domain-input blocklist-input" type="text" style="flex:1 1 0;height:33px" spellcheck="false" autocomplete="off" placeholder="${L('输入你的邮箱域名，如 example.com', 'Enter domain, e.g. example.com')}" value="${escapeAttr(curDefault)}" />
+              <button type="button" class="tool-btn primary mail-create-btn" data-action="cf-mail-save-default-domain">${L('设为默认', 'Save default')}</button>
+            </div>
+            <div class="ai-hint" style="margin-top:2px">${L('需在 Cloudflare 对应域名开启 Email Routing Catch-All 发送到当前 Worker；修改后自动同步至云端与 Worker 接口。', 'Enable Email Routing Catch-All to your Worker in Cloudflare for this domain.')}</div>
+          </div>
+        </div>
+
+        <div class="settings-subhead">${L(`已保存域名 · ${savedDomains.length}`, `Saved domains · ${savedDomains.length}`)}</div>
+        ${savedDomains.length ? `
+          <div class="temp-mail-list">
+            ${savedDomains.map((dom) => {
+              const isDefault = dom === curDefault;
+              return `
+                <div class="temp-mail-item${isDefault ? ' active' : ''}" style="flex-direction:row;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px">
+                  <div style="display:flex;align-items:center;gap:7px;min-width:0;flex:1">
+                    <span class="temp-mail-item-addr" data-i18n-skip>@${escapeHTML(dom)}</span>
+                    ${isDefault ? `<span class="temp-mail-active-tag">${L('当前默认', 'Default')}</span>` : ''}
+                  </div>
+                  <div style="display:inline-flex;align-items:center;gap:5px;flex:none">
+                    ${!isDefault ? `<button type="button" class="temp-mail-act-btn" data-action="cf-mail-switch-default-domain" data-domain="${escapeAttr(dom)}">${L('设为默认', 'Set default')}</button>` : ''}
+                    <button type="button" class="temp-mail-act-btn danger" data-action="cf-mail-remove-domain" data-domain="${escapeAttr(dom)}" title="${L('移除该域名', 'Remove domain')}">${icon('trash', 11)} ${L('移除', 'Remove')}</button>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        ` : `
+          <div class="settings-card">
+            <div class="settings-row">
+              <div class="row-sub">${L('暂未配置邮箱域名，在上方输入你的 Cloudflare 域名并点击「设为默认」即可。', 'No domain saved yet. Enter your domain above and click Save default.')}</div>
             </div>
           </div>
         `}
@@ -3363,10 +3894,19 @@
           <div style="font-size:11px;color:var(--ink-2);line-height:1.5">
             鉴权支持 <code>Authorization: Bearer &lt;TOKEN&gt;</code>、<code>X-API-Key</code> 或 URL 参数 <code>?token=&lt;TOKEN&gt;</code>。浏览器打开在线文档可直接填入密钥在线调试全部接口。
           </div>
-          <div style="display:flex;gap:7px;flex-wrap:wrap">
-            <button type="button" class="btn-primary accent" data-action="version-open-code" data-url="${escapeAttr(info.docsUrl)}">${icon('external', 12)} 浏览器打开完整在线文档 (/docs)</button>
-            <button type="button" class="btn-secondary" data-action="version-copy-url" data-url="${escapeAttr(info.docsUrl)}">${icon('copy', 11)} 复制文档地址</button>
-            <button type="button" class="btn-secondary" data-action="version-open-code" data-url="${escapeAttr(info.openApiUrl)}">OpenAPI JSON</button>
+          <div class="tool-action-bar">
+            <button type="button" class="tool-btn primary" data-action="version-open-code" data-url="${escapeAttr(info.docsUrl)}">${icon('external', 12)} 浏览器打开完整在线文档 (/docs)</button>
+            <button type="button" class="tool-btn icon-only more-trigger" data-action="toggle-more-menu" data-tip="更多功能" aria-label="更多功能" aria-haspopup="menu" aria-expanded="false">${icon('more', 15)}</button>
+            <div class="more-menu-source" hidden>
+              <button type="button" class="more-menu-item" role="menuitem" data-action="version-copy-url" data-url="${escapeAttr(info.docsUrl)}">
+                <span class="more-menu-icon">${icon('copy', 13)}</span>
+                <span class="more-menu-label">复制文档地址</span>
+              </button>
+              <button type="button" class="more-menu-item" role="menuitem" data-action="version-open-code" data-url="${escapeAttr(info.openApiUrl)}">
+                <span class="more-menu-icon">${icon('code', 13)}</span>
+                <span class="more-menu-label">查看 OpenAPI JSON</span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -3449,13 +3989,40 @@
   function renderVersionManagerSettings() {
     const v = state.versionInfo || {};
     const origin = resolveUpdateOrigin();
-    const codeUrl = v.codeUrl || `${origin}/code`;
-    const rawUrl = v.rawUrl || `${origin}/script/raw.txt`;
-    const installUrl = v.installUrl || `${origin}/notion-quick-capture.user.js`;
+    const isGithubSource = !origin || v.sourceKind === 'github';
+    const codeUrl = v.codeUrl || (origin ? `${origin}/code` : APP.upstreamCodeViewUrl);
+    const rawUrl = v.rawUrl || (origin ? `${origin}/script/raw.txt` : APP.upstreamRawScriptUrl);
+    const installUrl = v.installUrl || (origin ? `${origin}/notion-quick-capture.user.js` : APP.upstreamRawScriptUrl);
     const remoteVer = v.remoteVersion || '';
     const hasUpdate = Boolean(v.hasUpdate && remoteVer);
+    const upstreamVer = v.upstreamVersion || '';
+    const upstreamAhead = Boolean(v.upstreamAhead && upstreamVer);
+    const workerBehindUpstream = Boolean(
+      (v.workerBehindUpstream || (!isGithubSource && upstreamVer && remoteVer && compareSemver(upstreamVer, remoteVer) > 0))
+      && upstreamVer
+    );
+    const frontendBehindUpstream = Boolean(upstreamVer && compareSemver(upstreamVer, APP.version) > 0);
+    const workerBehindLocal = Boolean(!isGithubSource && remoteVer && compareSemver(APP.version, remoteVer) > 0);
     const updatedStr = v.updatedAt ? new Date(v.updatedAt).toLocaleString('zh-CN', { hour12: false }) : '';
     const sizeStr = v.size ? `${(v.size / 1024).toFixed(1)} KB` : '';
+    const sourceLabel = isGithubSource ? 'GitHub 官方开源仓库最新版本' : '当前连接的私有 Worker 版本';
+
+    const changelogOpen = Boolean(state.cfRuntime?.changelogExpanded);
+    const primaryActionHtml = hasUpdate
+      ? `<button type="button" class="tool-btn primary" data-action="version-install-update" data-url="${escapeAttr(installUrl)}">
+          ${icon('bolt', 13.5)} 升级
+        </button>`
+      : upstreamAhead
+        ? `<button type="button" class="tool-btn primary" data-action="version-install-update" data-url="${escapeAttr(APP.upstreamRawScriptUrl)}">
+            ${icon('bolt', 13.5)} 升级
+          </button>`
+        : workerBehindLocal
+          ? `<button type="button" class="tool-btn" disabled data-tip="私有 Worker 尚未同步至当前前端版本">
+              ${icon('check', 13.5)} 已是最新
+            </button>`
+          : `<button type="button" class="tool-btn" data-action="version-install-update" data-url="${escapeAttr(installUrl)}">
+              ${icon('refresh', 13)} 重新安装
+            </button>`;
 
     ui.subview.innerHTML = `
       ${settingsPageHead(L('版本管理与在线更新', 'Version & Cloud Update'))}
@@ -3468,85 +4035,89 @@
                 <span data-i18n-skip>v${escapeHTML(APP.version)}</span>
                 ${hasUpdate
                   ? `<span class="version-update-badge">发现新版本 v${escapeHTML(remoteVer)}</span>`
-                  : (remoteVer ? `<span class="row-badge on">已是最新版本</span>` : '')}
+                  : upstreamAhead
+                    ? `<span class="version-update-badge">开源仓库已更新 v${escapeHTML(upstreamVer)}</span>`
+                    : (remoteVer ? `<span class="row-badge on">已是最新版本</span>` : '')}
               </div>
             </div>
-            <button type="button" class="btn-secondary" data-action="version-check-now" ${v.checking ? 'disabled' : ''}>
-              ${v.checking ? '<span class="spinner"></span> 检查中…' : `${icon('refresh', 12)} 检查更新`}
+            <button type="button" class="tool-btn" data-action="version-check-now" ${v.checking ? 'disabled' : ''}>
+              ${v.checking ? '<span class="spinner"></span> 检查中…' : `${icon('refresh', 13)} 检查更新`}
             </button>
           </div>
           <div style="font-size:11.5px;color:var(--ink-2)">
             ${remoteVer
-              ? `Cloudflare 云端最新版本：<b>v${escapeHTML(remoteVer)}</b>${updatedStr ? ` · 发布于 ${escapeHTML(updatedStr)}` : ''}${sizeStr ? ` · ${escapeHTML(sizeStr)}` : ''}`
-              : (v.error ? `<span style="color:var(--red)">检查失败：${escapeHTML(v.error)}</span>` : '正在读取 Cloudflare 云端版本信息…')}
+              ? `${sourceLabel}：<b>v${escapeHTML(remoteVer)}</b>${updatedStr ? ` · 发布于 ${escapeHTML(updatedStr)}` : ''}${sizeStr ? ` · ${escapeHTML(sizeStr)}` : ''}${!isGithubSource && upstreamVer && !workerBehindUpstream ? ` · 与 GitHub 官方同步` : ''}`
+              : (v.error ? `<span style="color:var(--red)">检查失败：${escapeHTML(v.error)}</span>` : '正在读取最新云端版本信息…')}
           </div>
-          <div style="display:flex;gap:7px;flex-wrap:wrap;margin-top:2px">
-            <button type="button" class="btn-primary accent" data-action="version-install-update" data-url="${escapeAttr(installUrl)}">
-              ${icon('bolt', 13)} 一键升级并同步全部页面
+          <div class="tool-action-bar" style="margin-top:2px">
+            ${primaryActionHtml}
+            <button type="button" class="tool-btn" data-action="version-open-code" data-url="${escapeAttr(codeUrl)}">
+              ${icon('external', 13)} 查看新代码
             </button>
-            <button type="button" class="btn-secondary" data-action="version-open-code" data-url="${escapeAttr(codeUrl)}">
-              ${icon('external', 12)} 浏览器直接查看新版代码
+            <button type="button" class="tool-btn" data-action="version-copy-code">
+              ${icon('copy', 13)} 复制源码
             </button>
-            <button type="button" class="btn-secondary" data-action="version-copy-code">
-              ${icon('copy', 12)} 一键复制云端最新源码
-            </button>
-          </div>
-          <div style="font-size:11px;color:var(--ink-3);line-height:1.5;margin-top:2px">
-            ✨ 已支持<strong>全标签页自动热同步</strong>：任意一个页面点击升级，所有已打开页面自动免刷新热替换为新版（开启严苛安全策略的站点会在切回该页时自动无感同步，正在编辑的输入框受保护不丢失）。
           </div>
         </div>
 
-        ${v.changelog ? `
-          <div class="settings-subhead">最新版本更新说明 (v${escapeHTML(remoteVer || APP.version)})</div>
-          <div class="settings-card" style="margin-bottom:12px">
-            <div style="padding:12px 14px;font-size:12px;line-height:1.62;color:var(--ink-2);white-space:pre-wrap" data-i18n-skip>${escapeHTML(v.changelog)}</div>
+        ${(workerBehindUpstream || upstreamAhead) ? `
+          <div class="settings-card" style="margin-bottom:12px;border-color:var(--accent)">
+            <div class="tool-card-body">
+              <div style="font-size:12px;font-weight:700;color:var(--accent-strong)">官方开源仓库已发布新版 v${escapeHTML(upstreamVer)}（私有 Worker 当前为 v${escapeHTML(remoteVer || APP.version)}）</div>
+              <div style="font-size:11.5px;color:var(--ink-2);line-height:1.55">
+                通过 GitHub Fork 部署时，定时 Action 会自动追更并同步你的 Cloudflare Worker；也可前往自己 Fork 仓库的 <b>Actions → 一键部署 NCF 到 Cloudflare → Run workflow</b> 手动同步。
+              </div>
+              ${v.upstreamChangelog ? `<div style="padding:8px 10px;border-radius:8px;background:var(--card-2);font-size:11.5px;line-height:1.55;color:var(--ink-2);white-space:pre-wrap" data-i18n-skip>${escapeHTML(v.upstreamChangelog)}</div>` : ''}
+              ${!frontendBehindUpstream ? `<div style="font-size:11.5px;font-weight:600;color:var(--green, #1f8f5f)">✓ 当前前端已升级至 v${escapeHTML(APP.version)}，只需同步私有 Worker 即可对齐后端</div>` : ''}
+              <div class="tool-action-bar">
+                <button type="button" class="tool-btn primary" data-action="version-open-code" data-url="${escapeAttr(APP.repoUrl)}">${icon('external', 13)} 打开开源仓库</button>
+                ${frontendBehindUpstream ? `<button type="button" class="tool-btn" data-action="version-install-update" data-url="${escapeAttr(APP.upstreamRawScriptUrl)}">${icon('bolt', 13)} 升级前端</button>` : ''}
+              </div>
+            </div>
           </div>
         ` : ''}
 
-        <div class="settings-subhead">Cloudflare 云端代码直链（浏览器访问可直接查看）</div>
-        <div class="settings-card" style="margin-bottom:12px">
+        ${v.changelog ? `
+          <div class="settings-card changelog-fold${changelogOpen ? ' open' : ''}" style="margin-bottom:12px">
+            <button type="button" class="changelog-fold-head" data-action="toggle-version-changelog" aria-expanded="${changelogOpen}">
+              <span class="changelog-fold-icon">${icon('fileText', 13.5)}</span>
+              <span class="changelog-fold-title">最新版本更新说明 <span class="changelog-fold-ver" data-i18n-skip>(v${escapeHTML(remoteVer || APP.version)})</span></span>
+              <span class="changelog-fold-meta">${changelogOpen ? '收起' : '展开'}</span>
+              ${icon('chevronDown', 13, 'changelog-fold-caret')}
+            </button>
+            <div class="changelog-fold-body"${changelogOpen ? '' : ' hidden'} data-i18n-skip>${escapeHTML(v.changelog)}</div>
+          </div>
+        ` : ''}
+
+        <div class="settings-subhead">${isGithubSource ? 'GitHub 官方代码与直装链接' : '云端代码直链（浏览器访问可直接查看）'}</div>
+        <div class="settings-card">
           <div class="tool-card-body">
             <div>
               <div style="font-size:11px;font-weight:600;color:var(--ink-2);margin-bottom:4px">在线源码浏览与一键更新页</div>
               <div class="version-url-row">
                 <span class="version-url-text" data-i18n-skip>${escapeHTML(codeUrl)}</span>
-                <button type="button" class="bar-chip" data-action="version-copy-url" data-url="${escapeAttr(codeUrl)}">${icon('copy', 10)} 复制</button>
-                <button type="button" class="bar-chip primary" data-action="version-open-code" data-url="${escapeAttr(codeUrl)}">${icon('external', 10)} 打开</button>
+                <button type="button" class="bar-chip" data-action="version-copy-url" data-url="${escapeAttr(codeUrl)}">${icon('copy', 10.5)} 复制</button>
+                <button type="button" class="bar-chip primary" data-action="version-open-code" data-url="${escapeAttr(codeUrl)}">${icon('external', 10.5)} 打开</button>
               </div>
             </div>
             <div>
               <div style="font-size:11px;font-weight:600;color:var(--ink-2);margin-bottom:4px">纯文本源码直链 (Raw)</div>
               <div class="version-url-row">
                 <span class="version-url-text" data-i18n-skip>${escapeHTML(rawUrl)}</span>
-                <button type="button" class="bar-chip" data-action="version-copy-url" data-url="${escapeAttr(rawUrl)}">${icon('copy', 10)} 复制</button>
-                <button type="button" class="bar-chip" data-action="version-open-code" data-url="${escapeAttr(rawUrl)}">${icon('external', 10)} 查看</button>
+                <button type="button" class="bar-chip" data-action="version-copy-url" data-url="${escapeAttr(rawUrl)}">${icon('copy', 10.5)} 复制</button>
+                <button type="button" class="bar-chip" data-action="version-open-code" data-url="${escapeAttr(rawUrl)}">${icon('external', 10.5)} 查看</button>
               </div>
             </div>
             <div>
               <div style="font-size:11px;font-weight:600;color:var(--ink-2);margin-bottom:4px">Tampermonkey 直装 / 自动更新地址 (.user.js)</div>
               <div class="version-url-row">
                 <span class="version-url-text" data-i18n-skip>${escapeHTML(installUrl)}</span>
-                <button type="button" class="bar-chip" data-action="version-copy-url" data-url="${escapeAttr(installUrl)}">${icon('copy', 10)} 复制</button>
-                <button type="button" class="bar-chip" data-action="version-install-update" data-url="${escapeAttr(installUrl)}">${icon('bolt', 10)} 更新</button>
+                <button type="button" class="bar-chip" data-action="version-copy-url" data-url="${escapeAttr(installUrl)}">${icon('copy', 10.5)} 复制</button>
+                <button type="button" class="bar-chip" data-action="version-install-update" data-url="${escapeAttr(installUrl)}" ${workerBehindLocal ? 'disabled data-tip="私有 Worker 版本低于当前已安装版本"' : ''}>${icon('bolt', 10.5)} ${hasUpdate ? '升级' : (workerBehindLocal ? `v${escapeHTML(remoteVer)}` : '重装')}</button>
               </div>
             </div>
           </div>
         </div>
-
-        ${Array.isArray(v.history) && v.history.length > 1 ? `
-          <div class="settings-subhead">云端历史版本记录</div>
-          <div class="settings-card">
-            ${v.history.map((h) => `
-              <div class="settings-row">
-                <div class="row-main">
-                  <div class="row-title" data-i18n-skip>v${escapeHTML(h.version || '')}</div>
-                  <div class="row-sub" data-i18n-skip>${escapeHTML(h.changelog ? truncate(h.changelog, 60) : '常规优化与问题修复')}</div>
-                </div>
-                <span style="font-size:10.5px;color:var(--ink-3)">${h.updatedAt ? escapeHTML(new Date(h.updatedAt).toLocaleDateString('zh-CN')) : ''}</span>
-              </div>
-            `).join('')}
-          </div>
-        ` : ''}
       </div>
     `;
   }
@@ -3909,17 +4480,20 @@
 
   async function loadCFDropItems(options = {}) {
     if (!cfWorkerReady()) return;
+    if (state.cfRuntime.dropBusy && !options.force) return;
     const seq = ++dropListSeq;
-    if (!options.silent) {
-      state.cfRuntime.dropBusy = true;
-      if (state.view === 'settings' && state.settingsPage === 'cf-drop') refreshSettingsView();
+    state.cfRuntime.dropBusy = true;
+    if (!options.silent && state.view === 'settings' && state.settingsPage === 'cf-drop') {
+      refreshSettingsView();
     }
+    let didUpdate = false;
     try {
       const res = await cfWorkerRequest('GET', '/api/drop/list');
       if (seq !== dropListSeq) return;
       const list = Array.isArray(res.items) ? res.items : [];
       state.cfRuntime.dropItems = list;
       state.cfRuntime.dropLoaded = true;
+      didUpdate = true;
       if (state.cfRuntime.lastDrop && !list.some((x) => x.id === state.cfRuntime.lastDrop.id)) {
         state.cfRuntime.lastDrop = list[0] || null;
       } else if (!state.cfRuntime.lastDrop && list[0]) {
@@ -3929,8 +4503,12 @@
       if (!options.silent) toast(err.message || L('加载空投箱失败', 'Failed to load Airdrop list'), { type: 'error' });
     } finally {
       state.cfRuntime.dropBusy = false;
-      if (state.view === 'settings' && state.settingsPage === 'cf-drop') refreshSettingsView();
-      if (state.tab === 'tools' && state.view === 'main') renderToolsPane();
+      if (state.view === 'settings' && state.settingsPage === 'cf-drop' && (!options.silent || didUpdate)) {
+        refreshSettingsView();
+      }
+      if (didUpdate && state.tab === 'tools' && state.view === 'main') {
+        renderToolsPane();
+      }
     }
   }
 
@@ -4137,30 +4715,72 @@
       : (items[0] || null);
     const qrSvg = latest?.pageUrl ? encodeQrSvg(latest.pageUrl, 136) : '';
 
+    const ttlLabel = ttl === 3600
+      ? '1 小时自动清理'
+      : ttl === 604800
+        ? '7 天自动清理'
+        : ttl === 0
+          ? '永久保留'
+          : '24 小时自动清理';
+
     ui.subview.innerHTML = `
       ${settingsPageHead(L('R2 跨端文件空投箱', 'R2 Cross-Device Airdrop'))}
       <div class="subview-body">
         <div class="settings-card" style="margin-bottom:12px">
           <div class="tool-card-body">
-            <div style="font-size:11.5px;color:var(--ink-2);line-height:1.55">
+            <div style="font-size:11.5px;color:var(--ink-2);line-height:1.56">
               支持任意格式文件（PDF / 压缩包 / 安装包 / 图片）与长文本跨电脑 ↔ 手机互传。到期后由 Cloudflare Cron 自动从 R2 存储桶物理清理，不留垃圾占空间。
             </div>
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-              <select class="drop-ttl-select r2-sort-select" aria-label="自动清理时间">
-                <option value="3600" ${ttl === 3600 ? 'selected' : ''}>有效期：1 小时自动清理</option>
-                <option value="86400" ${ttl === 86400 ? 'selected' : ''}>有效期：24 小时自动清理</option>
-                <option value="604800" ${ttl === 604800 ? 'selected' : ''}>有效期：7 天自动清理</option>
-                <option value="0" ${ttl === 0 ? 'selected' : ''}>有效期：永久保留</option>
-              </select>
-              <button type="button" class="tool-btn${burn ? ' primary' : ''}" data-action="drop-toggle-burn">
-                🔥 1次即焚：${burn ? '已开启' : '关闭'}
+            <div class="drop-policy-row">
+              <button type="button" class="drop-policy-pill" data-action="open-card-more-menu" data-tip="点击在更多菜单中调整有效期与阅后即焚">
+                ${icon('clock', 12)}
+                <span>${ttlLabel}</span>
+              </button>
+              <button type="button" class="drop-policy-pill${burn ? ' active' : ''}" data-action="drop-toggle-burn" data-tip="点击切换下载 1 次后即焚">
+                ${icon('flame', 12)}
+                <span>${burn ? '阅后即焚已开启' : '阅后即焚已关闭'}</span>
               </button>
             </div>
-            <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
+            <div class="tool-action-bar">
               <input type="file" class="drop-page-file-input" multiple hidden />
-              <button type="button" class="tool-btn primary" data-action="drop-pick-file">${icon('upload', 12)} 选择文件生成二维码</button>
-              <button type="button" class="tool-btn" data-action="drop-send-text-dialog">${icon('copy', 12)} 投递文本 / 代码</button>
-              <button type="button" class="tool-btn" style="margin-left:auto;padding:0 9px" data-action="drop-refresh-list" title="刷新">${icon('refresh', 12)}</button>
+              <button type="button" class="tool-btn primary" data-action="drop-pick-file">${icon('upload', 13.5)} 选择文件生成二维码</button>
+              <button type="button" class="tool-btn" data-action="drop-send-text-dialog">${icon('fileText', 13.5)} 投递文本 / 代码</button>
+              <button type="button" class="tool-btn icon-only more-trigger" data-action="toggle-more-menu" data-tip="更多设置与操作" aria-label="更多设置与操作" aria-haspopup="menu" aria-expanded="false">${icon('more', 15)}</button>
+              <div class="more-menu-source" hidden>
+                <div class="more-menu-group-label">安全与销毁策略</div>
+                <button type="button" class="more-menu-item" role="menuitem" data-action="drop-toggle-burn">
+                  <span class="more-menu-icon">${icon('flame', 13.5)}</span>
+                  <span class="more-menu-label">阅后即焚（1 次后销毁）</span>
+                  <span class="more-menu-badge${burn ? ' on' : ''}">${burn ? '已开启' : '关闭'}</span>
+                </button>
+                <div class="more-menu-sep"></div>
+                <div class="more-menu-group-label">自动清理有效期</div>
+                <button type="button" class="more-menu-item${ttl === 3600 ? ' is-selected' : ''}" role="menuitemradio" aria-checked="${ttl === 3600}" data-action="drop-set-ttl" data-ttl="3600">
+                  <span class="more-menu-icon">${icon('clock', 13.5)}</span>
+                  <span class="more-menu-label">1 小时自动清理</span>
+                  ${ttl === 3600 ? `<span class="more-menu-check">${icon('check', 13)}</span>` : ''}
+                </button>
+                <button type="button" class="more-menu-item${ttl === 86400 ? ' is-selected' : ''}" role="menuitemradio" aria-checked="${ttl === 86400}" data-action="drop-set-ttl" data-ttl="86400">
+                  <span class="more-menu-icon">${icon('clock', 13.5)}</span>
+                  <span class="more-menu-label">24 小时自动清理</span>
+                  ${ttl === 86400 ? `<span class="more-menu-check">${icon('check', 13)}</span>` : ''}
+                </button>
+                <button type="button" class="more-menu-item${ttl === 604800 ? ' is-selected' : ''}" role="menuitemradio" aria-checked="${ttl === 604800}" data-action="drop-set-ttl" data-ttl="604800">
+                  <span class="more-menu-icon">${icon('clock', 13.5)}</span>
+                  <span class="more-menu-label">7 天自动清理</span>
+                  ${ttl === 604800 ? `<span class="more-menu-check">${icon('check', 13)}</span>` : ''}
+                </button>
+                <button type="button" class="more-menu-item${ttl === 0 ? ' is-selected' : ''}" role="menuitemradio" aria-checked="${ttl === 0}" data-action="drop-set-ttl" data-ttl="0">
+                  <span class="more-menu-icon">${icon('clock', 13.5)}</span>
+                  <span class="more-menu-label">永久保留</span>
+                  ${ttl === 0 ? `<span class="more-menu-check">${icon('check', 13)}</span>` : ''}
+                </button>
+                <div class="more-menu-sep"></div>
+                <button type="button" class="more-menu-item" role="menuitem" data-action="drop-refresh-list">
+                  <span class="more-menu-icon">${icon('refresh', 13.5)}</span>
+                  <span class="more-menu-label">刷新空投列表</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -4171,7 +4791,7 @@
             ${qrSvg ? `<div class="drop-qr-svg" style="width:148px;height:148px">${qrSvg}</div>` : ''}
             <div style="font-size:12.5px;font-weight:650;word-break:break-all" data-i18n-skip>${escapeHTML(latest.name)}</div>
             <div style="font-size:11px;color:var(--ink-3)">${formatFileSize(latest.size || 0)} · ${escapeHTML(formatDropRemaining(latest))}</div>
-            <div style="display:flex;gap:7px">
+            <div class="tool-action-bar" style="max-width:260px">
               <button type="button" class="tool-btn primary" data-action="drop-copy-url" data-url="${escapeAttr(latest.pageUrl)}">${icon('copy', 11)} 复制短链</button>
               <button type="button" class="tool-btn" data-action="open-record-url" data-url="${escapeAttr(latest.pageUrl)}">${icon('external', 11)} 打开接收页</button>
             </div>
@@ -4245,11 +4865,22 @@
       ${settingsPageHead(L('CF R2 图床管理', 'CF R2 Image Host'))}
       <div class="subview-body">
         <div class="r2-toolbar">
-          <div class="r2-toolbar-row">
+          <div class="r2-toolbar-row more-action-wrap">
             <input class="r2-search-input blocklist-input" type="search" style="flex:1;min-width:120px;height:31px" placeholder="${L('搜索图片名称…', 'Search image name…')}" value="${escapeAttr(state.cfRuntime.r2Search || '')}" />
             <input type="file" class="r2-gallery-file-input" accept="image/*" multiple hidden />
-            <button type="button" class="tool-btn primary" style="height:31px" data-action="r2-pick-upload">${icon('upload', 12)} ${L('上传图片', 'Upload')}</button>
-            <button type="button" class="tool-btn" style="height:31px;padding:0 9px" data-action="r2-refresh-list" ${state.cfRuntime.r2Busy ? 'disabled' : ''} title="${L('刷新图床列表', 'Refresh')}">${icon('refresh', 12)}</button>
+            <button type="button" class="tool-btn primary" style="height:31px;flex:none" data-action="r2-pick-upload">${icon('upload', 13.5)} ${L('上传图片', 'Upload')}</button>
+            <button type="button" class="tool-btn icon-only more-trigger" style="width:31px;height:31px;margin-left:0" data-action="toggle-more-menu" data-tip="${L('更多设置与操作', 'More settings & actions')}" aria-label="${L('更多设置与操作', 'More settings & actions')}" aria-haspopup="menu" aria-expanded="false">${icon('more', 15)}</button>
+            <div class="more-menu-source" hidden>
+              <button type="button" class="more-menu-item" role="menuitem" data-action="r2-toggle-webp">
+                <span class="more-menu-icon">${icon('bolt', 13.5)}</span>
+                <span class="more-menu-label">WebP 智能压缩</span>
+                <span class="more-menu-badge${cf.r2CompressWebp !== false ? ' on' : ''}">${cf.r2CompressWebp !== false ? L('开', 'ON') : L('关', 'OFF')}</span>
+              </button>
+              <button type="button" class="more-menu-item" role="menuitem" data-action="r2-refresh-list" ${state.cfRuntime.r2Busy ? 'disabled' : ''}>
+                <span class="more-menu-icon">${icon('refresh', 13.5)}</span>
+                <span class="more-menu-label">${L('刷新图床列表', 'Refresh')}</span>
+              </button>
+            </div>
           </div>
           <div class="r2-toolbar-row" style="justify-content:space-between">
             <div class="segmented" role="group" aria-label="${L('排列布局', 'Layout')}">
@@ -4268,9 +4899,7 @@
           </div>
           <div style="font-size:10.5px;color:var(--ink-3);display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 2px;flex-wrap:wrap">
             <span>${L(`共 ${allItems.length} 张图片${state.cfRuntime.r2Search ? `（筛选出 ${items.length} 张）` : ''} · 总计 ${formatFileSize(totalBytes)}`, `${allItems.length} images · ${formatFileSize(totalBytes)}`)}</span>
-            <button type="button" class="r2-mini-btn${cf.r2CompressWebp !== false ? ' primary' : ''}" data-action="r2-toggle-webp" title="${L('上传 PNG/JPG 大图前自动使用 Canvas 转为更小体积的 WebP（跳过动图 GIF / SVG，若体积未减小则保留原图）', 'Convert PNG/JPG to smaller WebP before R2 upload')}">
-              ⚡ WebP 智能压缩：${cf.r2CompressWebp !== false ? L('开', 'ON') : L('关', 'OFF')}
-            </button>
+            <span>WebP 压缩：${cf.r2CompressWebp !== false ? L('已开启', 'ON') : L('已关闭', 'OFF')}</span>
           </div>
         </div>
 
@@ -4337,15 +4966,6 @@
     const prevToolsTop = ui.toolsPane.scrollTop || 0;
     const cf = state.config.cf || CF_DEFAULTS;
     const ready = cfWorkerReady();
-    if (ready && !state.cfRuntime.r2Loaded && !state.cfRuntime.r2Busy) {
-      loadR2GalleryItems({ silent: true });
-    }
-    if (ready && !state.cfRuntime.dropLoaded && !state.cfRuntime.dropBusy) {
-      loadCFDropItems({ silent: true });
-    }
-    if (ready && !state.cfRuntime.mailAddrsLoaded && !state.cfRuntime.mailBusy) {
-      syncTempMailAddresses({ silent: true });
-    }
     const addr = cf.mailActiveAddress || '';
     const latestMail = (state.cfRuntime.mailMessages || [])[0] || null;
     const r2Count = (state.cfRuntime.r2Items || []).length;
@@ -4362,11 +4982,22 @@
           <div class="tool-card-body">
             <div style="font-size:11px;font-weight:650;color:var(--accent-strong)">当前选中片段快捷操作</div>
             <div style="font-size:11.5px;color:var(--ink-2)" data-i18n-skip>“${escapeHTML(truncate(selText, 68))}”</div>
-            <div style="display:flex;flex-wrap:wrap;gap:6px">
+            <div class="tool-action-bar">
               <button type="button" class="tool-btn primary" data-action="schedule-selection-push">${icon('bell', 12)} 定时推送</button>
               <button type="button" class="tool-btn" data-action="tools-forward-selection">${icon('bolt', 12)} 立即转发</button>
-              <button type="button" class="tool-btn" data-action="quick-highlight-selection">${icon('highlight', 12)} 原位高亮</button>
-              ${state.config.forwarders?.ankiEnabled ? `<button type="button" class="tool-btn" data-action="tools-anki-selection">${icon('bolt', 12)} 制卡进 Anki</button>` : ''}
+              <button type="button" class="tool-btn icon-only more-trigger" data-action="toggle-more-menu" data-tip="更多功能" aria-label="更多功能" aria-haspopup="menu" aria-expanded="false">${icon('more', 15)}</button>
+              <div class="more-menu-source" hidden>
+                <button type="button" class="more-menu-item" role="menuitem" data-action="quick-highlight-selection">
+                  <span class="more-menu-icon">${icon('highlight', 13)}</span>
+                  <span class="more-menu-label">原位高亮</span>
+                </button>
+                ${state.config.forwarders?.ankiEnabled ? `
+                  <button type="button" class="more-menu-item" role="menuitem" data-action="tools-anki-selection">
+                    <span class="more-menu-icon">${icon('bolt', 13)}</span>
+                    <span class="more-menu-label">制卡进 Anki</span>
+                  </button>
+                ` : ''}
+              </div>
             </div>
           </div>
         </div>
@@ -4402,13 +5033,34 @@
       <div class="settings-subhead">临时邮箱接码</div>
       <div class="settings-card" style="margin-bottom:12px">
         <div class="tool-card-body">
-          ${addr ? `
-            <div style="display:flex;align-items:center;gap:6px">
-              <span class="temp-mail-addr" data-i18n-skip>${escapeHTML(addr)}</span>
-              <button type="button" class="tool-btn" style="height:26px;padding:0 9px" data-action="cf-mail-copy-addr">${icon('copy', 11)} 复制</button>
-              <button type="button" class="tool-btn" style="height:26px;padding:0 9px" data-action="cf-mail-fill">${icon('bolt', 11)} 填入网页</button>
+          <div class="tool-action-bar">
+            ${addr ? `
+              <span class="temp-mail-addr" data-i18n-skip title="${escapeAttr(addr)}">${escapeHTML(addr)}</span>
+              <button type="button" class="tool-btn" style="height:29px;padding:0 10px;flex:none" data-action="cf-mail-copy-addr">${icon('copy', 12)} 复制</button>
+            ` : `
+              <span style="flex:1;min-width:0;font-size:11.5px;color:var(--ink-2)">暂未生成临时邮箱</span>
+              <button type="button" class="tool-btn primary" style="height:29px;padding:0 11px;flex:none" data-action="open-cf-page" data-page="cf-mail">${icon('mail', 13)} 去生成</button>
+            `}
+            <button type="button" class="tool-btn icon-only more-trigger" style="flex:0 0 29px;width:29px;height:29px;margin-left:0" data-action="toggle-more-menu" data-tip="更多功能" aria-label="更多功能" aria-haspopup="menu" aria-expanded="false">${icon('more', 15)}</button>
+            <div class="more-menu-source" hidden>
+              ${addr ? `
+                <button type="button" class="more-menu-item" role="menuitem" data-action="cf-mail-open-inbox" data-address="${escapeAttr(addr)}">
+                  <span class="more-menu-icon">${icon('mail', 13.5)}</span>
+                  <span class="more-menu-label">查看当前收件箱</span>
+                </button>
+              ` : ''}
+              <button type="button" class="more-menu-item" role="menuitem" data-action="open-cf-page" data-page="cf-mail">
+                <span class="more-menu-icon">${icon('inbox', 13.5)}</span>
+                <span class="more-menu-label">管理全部邮箱</span>
+                <span class="more-menu-badge">${getSavedMailAddresses().length}</span>
+              </button>
+              <div class="more-menu-sep"></div>
+              <button type="button" class="more-menu-item" role="menuitem" data-action="open-cf-page" data-page="cf-mail-docs" data-from="tools">
+                <span class="more-menu-icon">${icon('fileText', 13.5)}</span>
+                <span class="more-menu-label">API 接口文档</span>
+              </button>
             </div>
-          ` : ''}
+          </div>
           ${latestMail?.code ? `
             <div class="mail-otp-banner" style="margin-bottom:0">
               <span>最新验证码：</span>
@@ -4417,13 +5069,6 @@
               <button type="button" class="tool-btn primary" style="height:25px;padding:0 9px" data-action="cf-mail-copy-code" data-code="${escapeAttr(latestMail.code)}">复制</button>
             </div>
           ` : ''}
-          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
-            <button type="button" class="tool-btn primary" data-action="cf-mail-auto-flow">${icon('bolt', 12)} ⚡ 全自动接码填表</button>
-            <button type="button" class="tool-btn" data-action="cf-mail-generate">${icon('plus', 12)} 随机生成邮箱</button>
-            ${addr ? `<button type="button" class="tool-btn" data-action="cf-mail-open-inbox" data-address="${escapeAttr(addr)}">${icon('mail', 12)} 当前收件箱</button>` : ''}
-            <button type="button" class="tool-btn" data-action="open-cf-page" data-page="cf-mail">管理邮箱 (${getSavedMailAddresses().length})</button>
-            <button type="button" class="tool-btn" data-action="open-cf-page" data-page="cf-mail-docs" data-from="tools">${icon('page', 12)} 接口文档</button>
-          </div>
         </div>
       </div>
 
@@ -4431,17 +5076,17 @@
       <div class="settings-card" style="margin-bottom:12px">
         <div class="tool-card-body">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-            <div style="font-size:11.5px;color:var(--ink-2)">独立存储在你的 Cloudflare R2 图床（支持本页 ⌘/Ctrl+V 粘贴上传）</div>
+            <div style="font-size:11.5px;color:var(--ink-2)">独立存储在你的 Cloudflare R2 图床（支持本页粘贴上传）</div>
           </div>
-          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
-            <button type="button" class="tool-btn primary" data-action="open-cf-page" data-page="cf-r2-gallery">${icon('image', 12)} 图床管理${state.cfRuntime.r2Loaded ? ` (${r2Count})` : ''}</button>
+          <div class="tool-action-bar">
+            <button type="button" class="tool-btn primary" data-action="open-cf-page" data-page="cf-r2-gallery">${icon('image', 13.5)} 图床管理${state.cfRuntime.r2Loaded ? ` (${r2Count})` : ''}</button>
             <input type="file" class="tools-r2-file-input" accept="image/*" multiple hidden />
-            <button type="button" class="tool-btn" data-action="tools-pick-r2-file">${icon('upload', 12)} 上传图片并复制 MD</button>
+            <button type="button" class="tool-btn" data-action="tools-pick-r2-file">${icon('upload', 13.5)} 上传图片并复制 MD</button>
           </div>
           ${state.cfRuntime.lastR2Markdown && (!state.cfRuntime.r2Loaded || r2Count > 0) ? `
             <div class="share-result-box" style="margin-top:2px">
               <span class="share-result-url" data-i18n-skip>${escapeHTML(state.cfRuntime.lastR2Markdown)}</span>
-              <button type="button" class="tool-btn" style="height:24px;padding:0 8px;font-size:10.5px" data-action="copy-last-r2-md">${icon('copy', 10)} 复制</button>
+              <button type="button" class="tool-btn" style="height:24px;padding:0 8px;font-size:10.5px;flex:none" data-action="copy-last-r2-md">${icon('copy', 11)} 复制</button>
             </div>
           ` : ''}
         </div>
@@ -4451,11 +5096,22 @@
       <div class="settings-card" style="margin-bottom:12px">
         <div class="tool-card-body">
           <div style="font-size:11.5px;color:var(--ink-2)">传任意文件或文本秒生离线二维码</div>
-          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
+          <div class="tool-action-bar">
             <input type="file" class="tools-drop-file-input" multiple hidden />
-            <button type="button" class="tool-btn primary" data-action="tools-pick-drop-file">${icon('airdrop', 12)} 传文件生二维码</button>
-            <button type="button" class="tool-btn" data-action="drop-send-text-dialog">${icon('copy', 12)} 投递文本</button>
-            <button type="button" class="tool-btn" data-action="open-cf-page" data-page="cf-drop">${icon('qrcode', 12)} 空投箱${state.cfRuntime.dropLoaded ? ` (${dropCount})` : ''}</button>
+            <button type="button" class="tool-btn primary" data-action="tools-pick-drop-file">${icon('airdrop', 13.5)} 传文件生二维码</button>
+            <button type="button" class="tool-btn" data-action="drop-send-text-dialog">${icon('fileText', 13.5)} 投递文本</button>
+            <button type="button" class="tool-btn icon-only more-trigger" data-action="toggle-more-menu" data-tip="更多功能" aria-label="更多功能" aria-haspopup="menu" aria-expanded="false">${icon('more', 15)}</button>
+            <div class="more-menu-source" hidden>
+              <button type="button" class="more-menu-item" role="menuitem" data-action="open-cf-page" data-page="cf-drop">
+                <span class="more-menu-icon">${icon('qrcode', 13.5)}</span>
+                <span class="more-menu-label">打开空投箱管理</span>
+                ${state.cfRuntime.dropLoaded ? `<span class="more-menu-badge">${dropCount}</span>` : ''}
+              </button>
+              <button type="button" class="more-menu-item" role="menuitem" data-action="drop-refresh-list">
+                <span class="more-menu-icon">${icon('refresh', 13.5)}</span>
+                <span class="more-menu-label">刷新空投列表</span>
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -4463,15 +5119,32 @@
       <div class="settings-subhead">网页任意区域框选多模态 & AI 精读翻译</div>
       <div class="settings-card" style="margin-bottom:12px">
         <div class="tool-card-body">
-          <div style="font-size:11.5px;color:var(--ink-2)">框选网页任意图表 / 论文公式 / Canvas 画布，秒转 Notion 原生表格或 LaTeX（快捷键 ${escapeHTML(formatShortcut(state.config.shortcuts?.region || 'alt+shift+s'))}）</div>
-          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
-            <button type="button" class="tool-btn primary" data-action="start-region-capture" data-mode="table">${icon('table', 12)} 框选图表转表格</button>
-            <button type="button" class="tool-btn" data-action="start-region-capture" data-mode="latex">${icon('sigma', 12)} 框选公式转 LaTeX</button>
-            <button type="button" class="tool-btn" data-action="start-region-capture" data-mode="translate">${icon('crop', 12)} 框选 OCR 翻译</button>
-          </div>
-          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;padding-top:4px;border-top:1px dashed var(--line)">
-            <button type="button" class="tool-btn" data-action="ai-summarize-page">${icon('sparkle', 12)} AI 总结当前网页</button>
-            <button type="button" class="tool-btn${immActive ? ' primary' : ''}" data-action="toggle-immersive-translate">${icon('globe', 12)} ${immActive ? '关闭双语对照（恢复原文）' : '整页双语对照翻译'}</button>
+          <div style="font-size:11.5px;color:var(--ink-2)">框选网页任意图表 / 论文公式 / Canvas 画布</div>
+          <div class="tool-action-bar">
+            <button type="button" class="tool-btn primary" data-action="start-region-capture" data-mode="table">${icon('table', 13.5)} 框选图表转表格</button>
+            <button type="button" class="tool-btn${immActive ? ' primary' : ''}" data-action="toggle-immersive-translate">${icon('globe', 13.5)} ${immActive ? '关闭双语对照' : '整页双语对照翻译'}</button>
+            <button type="button" class="tool-btn icon-only more-trigger" data-action="toggle-more-menu" data-tip="更多识别与精读" aria-label="更多识别与精读" aria-haspopup="menu" aria-expanded="false">${icon('more', 15)}</button>
+            <div class="more-menu-source" hidden>
+              <div class="more-menu-group-label">网页框选识别</div>
+              <button type="button" class="more-menu-item" role="menuitem" data-action="start-region-capture" data-mode="latex">
+                <span class="more-menu-icon">${icon('sigma', 13.5)}</span>
+                <span class="more-menu-label">框选公式转 LaTeX</span>
+              </button>
+              <button type="button" class="more-menu-item" role="menuitem" data-action="start-region-capture" data-mode="ocr">
+                <span class="more-menu-icon">${icon('text', 13.5)}</span>
+                <span class="more-menu-label">框选提取文字</span>
+              </button>
+              <button type="button" class="more-menu-item" role="menuitem" data-action="start-region-capture" data-mode="translate">
+                <span class="more-menu-icon">${icon('crop', 13.5)}</span>
+                <span class="more-menu-label">框选 OCR 翻译</span>
+              </button>
+              <div class="more-menu-sep"></div>
+              <div class="more-menu-group-label">整页 AI 精读</div>
+              <button type="button" class="more-menu-item" role="menuitem" data-action="ai-summarize-page">
+                <span class="more-menu-icon">${icon('sparkle', 13.5)}</span>
+                <span class="more-menu-label">AI 总结当前网页</span>
+              </button>
+            </div>
           </div>
         </div>
       </div>

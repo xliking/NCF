@@ -18,7 +18,6 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -144,6 +143,10 @@ async function main() {
   const prevKv = existingBindings.find((b) => b.name === 'KV' && b.namespace_id);
   const prevR2 = existingBindings.find((b) => b.name === 'R2_BUCKET' && b.bucket_name);
   const prevMailDomain = existingBindings.find((b) => b.name === 'MAIL_DOMAIN' && b.text)?.text || '';
+  const prevMailFrom = existingBindings.find((b) => b.name === 'MAIL_FROM' && b.text)?.text || '';
+  const prevR2PublicBase = existingBindings.find((b) => b.name === 'R2_PUBLIC_BASE' && b.text)?.text || '';
+  const explicitMailFrom = String(process.env.MAIL_FROM || '').trim();
+  const explicitR2PublicBase = String(process.env.R2_PUBLIC_BASE || '').trim().replace(/\/+$/, '');
 
   // 2. Auto-find or create KV Namespace
   let kvId = String(process.env.CF_KV_NAMESPACE_ID || prevKv?.namespace_id || '').trim();
@@ -173,6 +176,30 @@ async function main() {
       kvTitle = 'ncf-kv';
       console.log('✓ [2/7] 已自动创建 KV 命名空间：ncf-kv');
     }
+  }
+
+  const targetCommit = String(process.env.TARGET_COMMIT || '').trim();
+  const upstreamCommit = String(process.env.UPSTREAM_COMMIT || '').trim();
+  const skipIfSameCommit = process.env.SKIP_IF_SAME_COMMIT === '1';
+  let oldReleaseMeta = null;
+  try {
+    const oldMetaResp = await fetch(`${CF_API}/accounts/${accountId}/storage/kv/namespaces/${kvId}/values/${encodeURIComponent('release:meta')}`, {
+      headers: { Authorization: `Bearer ${cfApiToken}` }
+    });
+    if (oldMetaResp.ok) {
+      oldReleaseMeta = JSON.parse(await oldMetaResp.text());
+    }
+  } catch (_) {}
+  if (
+    skipIfSameCommit &&
+    ((targetCommit && oldReleaseMeta?.commit === targetCommit) ||
+      (upstreamCommit && oldReleaseMeta?.upstreamCommit === upstreamCommit))
+  ) {
+    const matchedSha = (upstreamCommit && oldReleaseMeta?.upstreamCommit === upstreamCommit)
+      ? upstreamCommit
+      : targetCommit;
+    console.log(`✓ 云端 Worker 已处于当前最新提交 (${matchedSha.slice(0, 7)})，跳过重复部署`);
+    return;
   }
 
   // 3. Auto-find or create R2 Bucket (graceful fallback if R2 not enabled on CF account yet)
@@ -251,26 +278,31 @@ async function main() {
   const matchedCustomZone = customDomain
     ? allZones.find((z) => customDomain === z.name || customDomain.endsWith(`.${z.name}`))
     : null;
-  // If user gave a custom domain (e.g. nqc.mcxlike.com) and left mail_domain blank, automatically infer mcxlike.com!
+  // If user gave a custom domain (e.g. ncf.yourdomain.com) and left mail_domain blank, automatically infer yourdomain.com!
   const effectiveMailDomain = mailDomain || prevMailDomain || (matchedCustomZone?.name || '');
 
   // 5. Upload Worker script with bindings
   const workerSource = fs.readFileSync(path.join(ROOT, 'cloudflare-worker', 'worker.js'), 'utf8');
-  let generatedAuthNotice = '';
-  let effectiveAuthToken = rawAuthToken;
+  const effectiveAuthToken = rawAuthToken;
+  const hasExistingAuthSecret = existingBindings.some((b) => b.name === 'AUTH_TOKEN');
 
-  // Check if script already exists (so if AUTH_TOKEN wasn't passed on an update run, we can keep existing secret_text!)
-  const existingScriptCheck = await fetch(`${CF_API}/accounts/${accountId}/workers/scripts/${workerName}`, {
-    method: 'GET',
-    headers: { Authorization: `Bearer ${cfApiToken}` }
-  });
-  const scriptAlreadyExists = existingScriptCheck.ok;
-
-  if (!effectiveAuthToken && !scriptAlreadyExists) {
-    effectiveAuthToken = `ncf_${crypto.randomBytes(12).toString('hex')}`;
-    maskSecret(effectiveAuthToken);
-    generatedAuthNotice = '⚠️ 你尚未在 GitHub Secrets 设置 `AUTH_TOKEN`，已为你随机初始化保护密钥；建议前往仓库 `Settings → Secrets → Actions` 新建 `AUTH_TOKEN` 设为你自己的固定密码后再点一次 Run workflow。';
+  if (!effectiveAuthToken && !hasExistingAuthSecret) {
+    throw new Error('缺少 AUTH_TOKEN 连接密码：请前往 GitHub 仓库 Settings → Secrets and variables → Actions → New repository secret 添加 AUTH_TOKEN（设为你自己的固定连接密码）后再运行部署！');
   }
+
+  const mailDomainChanged = Boolean(
+    effectiveMailDomain && prevMailDomain && prevMailDomain.toLowerCase() !== effectiveMailDomain.toLowerCase()
+  );
+  const effectiveMailFrom = explicitMailFrom
+    || (!mailDomainChanged && prevMailFrom ? prevMailFrom : (effectiveMailDomain ? `noreply@${effectiveMailDomain}` : ''));
+
+  const originChangedFromWorkersDefault = Boolean(
+    publicOrigin && defaultWorkersOrigin && publicOrigin !== defaultWorkersOrigin && prevR2PublicBase === `${defaultWorkersOrigin}/r2`
+  );
+  const effectiveR2PublicBase = explicitR2PublicBase
+    || (r2BucketName
+      ? ((!originChangedFromWorkersDefault && prevR2PublicBase) ? prevR2PublicBase : (publicOrigin ? `${publicOrigin}/r2` : ''))
+      : '');
 
   async function uploadWorker({ includeAi = true } = {}) {
     const bindings = [
@@ -287,16 +319,19 @@ async function main() {
     }
     if (effectiveMailDomain) {
       bindings.push({ type: 'plain_text', name: 'MAIL_DOMAIN', text: effectiveMailDomain });
-      bindings.push({ type: 'plain_text', name: 'MAIL_FROM', text: `noreply@${effectiveMailDomain}` });
     }
-    if (publicOrigin && r2BucketName) {
-      bindings.push({ type: 'plain_text', name: 'R2_PUBLIC_BASE', text: `${publicOrigin}/r2` });
+    if (effectiveMailFrom) {
+      bindings.push({ type: 'plain_text', name: 'MAIL_FROM', text: effectiveMailFrom });
+    }
+    if (effectiveR2PublicBase) {
+      bindings.push({ type: 'plain_text', name: 'R2_PUBLIC_BASE', text: effectiveR2PublicBase });
     }
 
     const metadata = {
       main_module: 'worker.js',
       compatibility_date: '2025-02-01',
-      ...(effectiveAuthToken ? {} : { keep_bindings: ['secret_text', 'plain_text'] }),
+      keep_bindings: ['secret_text', 'plain_text', 'vectorize'],
+      observability: { enabled: true, head_sampling_rate: 1, traces: { enabled: true } },
       bindings
     };
 
@@ -398,10 +433,11 @@ async function main() {
     let reachHost = '';
     try { reachHost = new URL(reachOrigin).hostname; } catch (_) {}
     customUserscript = customUserscript
-      .replace(/https:\/\/nqc\.mcxlike\.com\/notion-quick-capture\.user\.js/g, `${reachOrigin}/ncf.user.js`)
-      .replace(/defaultUpdateOrigin:\s*'https:\/\/nqc\.mcxlike\.com'/g, `defaultUpdateOrigin: '${reachOrigin}'`);
-    if (reachHost) {
-      customUserscript = customUserscript.replace(/\/\/ @connect\s+nqc\.mcxlike\.com/, `// @connect      ${reachHost}`);
+      .replace(/^(\/\/\s*@updateURL\s+).*$/m, `$1${reachOrigin}/ncf.user.js`)
+      .replace(/^(\/\/\s*@downloadURL\s+).*$/m, `$1${reachOrigin}/ncf.user.js`)
+      .replace(/defaultUpdateOrigin:\s*'[^']*'/g, `defaultUpdateOrigin: '${reachOrigin}'`);
+    if (reachHost && !customUserscript.includes(`@connect      ${reachHost}`)) {
+      customUserscript = customUserscript.replace(/(\/\/\s*@connect\s+raw\.githubusercontent\.com)/, `$1\n// @connect      ${reachHost}`);
     }
   }
   const verMatch = /\/\/\s*@version\s+([^\s]+)/.exec(customUserscript);
@@ -414,21 +450,14 @@ async function main() {
     const rawMd = fs.readFileSync(updateNoteFile, 'utf8').trim();
     if (rawMd) releaseChangelog = rawMd;
   }
-  let prevHistory = [];
-  try {
-    const oldMetaResp = await fetch(`${CF_API}/accounts/${accountId}/storage/kv/namespaces/${kvId}/values/${encodeURIComponent('release:meta')}`, {
-      headers: { Authorization: `Bearer ${cfApiToken}` }
-    });
-    if (oldMetaResp.ok) {
-      const oldMeta = JSON.parse(await oldMetaResp.text());
-      if (Array.isArray(oldMeta?.history)) {
-        prevHistory = oldMeta.history.filter((h) => h && h.version !== version);
-      }
-    }
-  } catch (_) {}
+  const prevHistory = Array.isArray(oldReleaseMeta?.history)
+    ? oldReleaseMeta.history.filter((h) => h && h.version !== version)
+    : [];
   const metaPayload = {
     version,
     updatedAt,
+    ...(targetCommit ? { commit: targetCommit } : {}),
+    ...(upstreamCommit ? { upstreamCommit } : {}),
     changelog: releaseChangelog,
     size: sizeBytes,
     history: [{ version, updatedAt, changelog: releaseChangelog, size: sizeBytes }, ...prevHistory].slice(0, 15)
@@ -446,15 +475,12 @@ async function main() {
     return r.ok;
   };
 
-  const [codePutOk, metaPutOk] = await Promise.all([
-    putKvRaw('release:code', customUserscript),
-    putKvRaw('release:meta', JSON.stringify(metaPayload))
-  ]);
-  if (codePutOk && metaPutOk) {
-    console.log(`✓ [7/7] 已通过 Cloudflare KV API 托管最新脚本 NCF v${version}${reachOrigin ? ` (${reachOrigin}/ncf.user.js)` : ''}`);
-  } else {
-    console.warn('⚠️ [7/7] KV 写入最新油猴脚本失败，请检查 Token Workers KV Storage: Edit 权限');
+  const codePutOk = await putKvRaw('release:code', customUserscript);
+  const metaPutOk = codePutOk ? await putKvRaw('release:meta', JSON.stringify(metaPayload)) : false;
+  if (!codePutOk || !metaPutOk) {
+    throw new Error('KV 写入最新油猴脚本 (release:code / release:meta) 失败，请检查 Token Workers KV Storage: Edit 权限');
   }
+  console.log(`✓ [7/7] 已通过 Cloudflare KV API 托管最新脚本 NCF v${version}${reachOrigin ? ` (${reachOrigin}/ncf.user.js)` : ''}`);
 
   const finalOrigin = reachOrigin || 'https://<你的Worker地址>';
   const summaryMd = [
@@ -472,7 +498,6 @@ async function main() {
     customDomainStatus ? `> ${customDomainStatus}\n` : '',
     mailRoutingStatus ? `> ${mailRoutingStatus}\n` : '',
     r2Note ? `> 💡 **图床提示**：${r2Note}\n` : '',
-    generatedAuthNotice ? `> ${generatedAuthNotice}\n` : '',
     '### 🐣 接下来只需 2 步（30 秒搞定）：',
     `1. 点击打开你的专属向导页：**[${finalOrigin}/setup](${finalOrigin}/setup)**`,
     '2. 在向导页点击 **「第 1 步：安装 NCF 油猴脚本」**，然后输入你设置的 `AUTH_TOKEN` 点击 **「第 2 步：⚡ 一键自动连接当前浏览器的 NCF 插件」** —— 全套免费 AI、云端设置自动保存与图床/邮箱即刻全部生效！'

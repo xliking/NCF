@@ -54,6 +54,7 @@
     ['rust', 'Rust'],
     ['c', 'C'],
     ['c++', 'C++'],
+    ['latex', 'LaTeX'],
     ['markdown', 'Markdown'],
     ['yaml', 'YAML']
   ];
@@ -71,6 +72,7 @@
     console: 'shell',
     yml: 'yaml',
     md: 'markdown',
+    tex: 'latex',
     cpp: 'c++',
     cxx: 'c++',
     rs: 'rust',
@@ -136,11 +138,19 @@
   }
 
   function chunkString(value, size) {
+    const text = String(value == null ? '' : value);
     const chunks = [];
     let cursor = 0;
-    while (cursor < value.length) {
-      chunks.push(value.slice(cursor, cursor + size));
-      cursor += size;
+    while (cursor < text.length) {
+      let end = Math.min(cursor + size, text.length);
+      if (end < text.length && end > cursor + 1) {
+        const code = text.charCodeAt(end - 1);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          end -= 1;
+        }
+      }
+      chunks.push(text.slice(cursor, end));
+      cursor = end;
     }
     return chunks;
   }
@@ -193,6 +203,36 @@
       return index === -1 ? null : index;
     };
 
+    const findClosingEmphasis = (marker, from) => {
+      let pos = from;
+      while (pos < source.length) {
+        if (source[pos] === '`') {
+          const codeEnd = source.indexOf('`', pos + 1);
+          if (codeEnd !== -1) {
+            pos = codeEnd + 1;
+            continue;
+          }
+        }
+        if (source[pos] === marker && pos > from) {
+          const prevCh = source[pos - 1];
+          const nextCh = pos + 1 < source.length ? source[pos + 1] : '';
+          if (!/\s/.test(prevCh) && prevCh !== marker && nextCh !== marker) {
+            if (marker === '*') {
+              return pos;
+            }
+            if (marker === '_' && !/[A-Za-z0-9_]/.test(nextCh)) {
+              const insideUrlMidToken = nextCh && !/[\s.,;:!?)\]]/.test(nextCh) && /https?:\/\/[^\s<>()]*$/.test(source.slice(from, pos));
+              if (!insideUrlMidToken) {
+                return pos;
+              }
+            }
+          }
+        }
+        pos += 1;
+      }
+      return null;
+    };
+
     let index = 0;
     while (index < source.length) {
       const rest = source.slice(index);
@@ -207,40 +247,15 @@
         }
       }
 
-      if (rest.startsWith('**')) {
-        const end = findClosing('**', index + 2);
-        if (end !== null) {
-          flush();
-          const inner = source.slice(index + 2, end);
-          output.push(...parseInline(inner, Object.assign({}, annotations, { bold: true })));
-          index = end + 2;
-          continue;
-        }
-      }
-
-      if (rest.startsWith('~~')) {
-        const end = findClosing('~~', index + 2);
-        if (end !== null) {
-          flush();
-          const inner = source.slice(index + 2, end);
-          output.push(...parseInline(inner, Object.assign({}, annotations, { strikethrough: true })));
-          index = end + 2;
-          continue;
-        }
-      }
-
       if (rest[0] === '[') {
-        const linkMatch = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/.exec(rest);
+        const linkMatch = /^\[([^\]]+)\]\((https?:\/\/(?:[^()\s]+|\([^()\s]*\))+)\)/.exec(rest);
         if (linkMatch) {
           flush();
           const href = safeUrl(linkMatch[2]);
           if (href) {
             const inner = parseInline(linkMatch[1], annotations);
             for (const item of inner) {
-              const existing = item.text.link?.url || '';
-              if (!existing) {
-                item.text.link = { url: href };
-              }
+              item.text.link = { url: href };
               output.push(item);
             }
           } else {
@@ -251,15 +266,69 @@
         }
       }
 
+      if (/^https?:\/\/[^\s<>\[\]]+/.test(rest)) {
+        const rawUrlMatch = /^https?:\/\/[^\s<>\[\]]+/.exec(rest)[0];
+        let urlCandidate = rawUrlMatch;
+        while (urlCandidate.length > 8) {
+          if (/[.,;:!?]$/.test(urlCandidate)) {
+            urlCandidate = urlCandidate.slice(0, -1);
+            continue;
+          }
+          if (urlCandidate.endsWith(')')) {
+            const opens = (urlCandidate.match(/\(/g) || []).length;
+            const closes = (urlCandidate.match(/\)/g) || []).length;
+            if (closes > opens) {
+              urlCandidate = urlCandidate.slice(0, -1);
+              continue;
+            }
+          }
+          break;
+        }
+        flush();
+        const href = safeUrl(urlCandidate);
+        pushRichSegment(output, urlCandidate, annotations, href || null);
+        index += urlCandidate.length;
+        continue;
+      }
+
+      if (rest.startsWith('**')) {
+        const end = findClosing('**', index + 2);
+        if (end !== null && end > index + 2) {
+          flush();
+          const inner = source.slice(index + 2, end);
+          output.push(...parseInline(inner, Object.assign({}, annotations, { bold: true })));
+          index = end + 2;
+          continue;
+        }
+      }
+
+      if (rest.startsWith('~~')) {
+        const end = findClosing('~~', index + 2);
+        if (end !== null && end > index + 2) {
+          flush();
+          const inner = source.slice(index + 2, end);
+          output.push(...parseInline(inner, Object.assign({}, annotations, { strikethrough: true })));
+          index = end + 2;
+          continue;
+        }
+      }
+
       if (rest[0] === '*' || rest[0] === '_') {
         const marker = rest[0];
-        const end = findClosing(marker, index + 1);
-        if (end !== null && end > index + 1) {
-          flush();
-          const inner = source.slice(index + 1, end);
-          output.push(...parseInline(inner, Object.assign({}, annotations, { italic: true })));
-          index = end + 1;
-          continue;
+        const prevCh = index > 0 ? source[index - 1] : '';
+        const nextCh = index + 1 < source.length ? source[index + 1] : '';
+        const canOpen = marker === '*'
+          ? Boolean(nextCh && !/\s/.test(nextCh) && nextCh !== '*' && prevCh !== '*')
+          : Boolean(nextCh && !/\s/.test(nextCh) && nextCh !== '_' && !/[A-Za-z0-9_]/.test(prevCh));
+        if (canOpen) {
+          const end = findClosingEmphasis(marker, index + 1);
+          if (end !== null && end > index + 1) {
+            flush();
+            const inner = source.slice(index + 1, end);
+            output.push(...parseInline(inner, Object.assign({}, annotations, { italic: true })));
+            index = end + 1;
+            continue;
+          }
         }
       }
 
@@ -268,7 +337,19 @@
     }
 
     flush();
-    return mergeRichSegments(output).slice(0, 95);
+    const merged = mergeRichSegments(output);
+    if (merged.length <= 95) return merged;
+    let headCount = 94;
+    let tailText = merged.slice(headCount).map((s) => s.text?.content || '').join('');
+    if (headCount + Math.ceil(tailText.length / MAX_RICH_TEXT) > 100) {
+      const totalLen = merged.reduce((sum, s) => sum + (s.text?.content?.length || 0), 0);
+      headCount = Math.max(0, 100 - Math.ceil(totalLen / MAX_RICH_TEXT));
+      tailText = merged.slice(headCount).map((s) => s.text?.content || '').join('');
+    }
+    const tailSegments = plainRichText(tailText, Math.max(1, 100 - headCount)).map((seg) => (
+      baseAnnotations ? Object.assign({}, seg, { annotations: emptyAnnotations(baseAnnotations) }) : seg
+    ));
+    return merged.slice(0, headCount).concat(tailSegments);
   }
 
   function mergeRichSegments(segments) {
@@ -321,6 +402,17 @@
     }
 
     if (type.id === 'equation') {
+      if (content.length > 1000) {
+        return {
+          object: 'block',
+          type: 'code',
+          code: {
+            rich_text: plainRichText(content),
+            language: 'latex',
+            caption: []
+          }
+        };
+      }
       return { object: 'block', type: 'equation', equation: { expression: content } };
     }
 
@@ -345,11 +437,12 @@
     }
 
     if (type.id === 'code') {
+      const codeText = String(text ?? '').replace(/^(?:\r?\n)+|\s+$/g, '');
       return {
         object: 'block',
         type: 'code',
         code: {
-          rich_text: plainRichText(content),
+          rich_text: plainRichText(codeText),
           language: normalizeLanguage(options.language || 'plain text'),
           caption: []
         }
@@ -455,6 +548,7 @@
 
     const hasStructuredMarkdown =
       /(?:^|\n)(?:```|#{1,6}\s|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+\.\s+|>\s?|(?:-{3,}|\*{3,}|_{3,})\s*$)/.test(raw) ||
+      /(?:^|\n)\s*\|.+\|\s*\n\s*\|/.test(raw) ||
       /\n\s*\n/.test(raw);
 
     if (!hasStructuredMarkdown) {
@@ -607,7 +701,7 @@
     if (!fragment) return '';
     try {
       const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'CANVAS', 'IFRAME']);
-      const blockTags = new Set(['P', 'DIV', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'MAIN', 'ASIDE', 'FIGCAPTION', 'TR']);
+      const blockTags = new Set(['P', 'DIV', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'MAIN', 'ASIDE', 'FIGCAPTION']);
 
       const detectCodeLang = (element) => {
         const cls = `${element.className || ''} ${element.querySelector?.('code')?.className || ''}`;
@@ -716,8 +810,27 @@
           return text ? `- ${text}\n` : '';
         }
 
+        if (tag === 'TABLE') {
+          const inner = serializeChildren(node, ctx).trim();
+          return inner ? `\n\n${inner}\n\n` : '';
+        }
+
+        if (tag === 'TR') {
+          const cells = Array.from(node.children || []).filter((el) => {
+            const cellTag = el.tagName?.toUpperCase();
+            return cellTag === 'TD' || cellTag === 'TH';
+          });
+          if (cells.length) {
+            const values = cells.map((cell) => serializeChildren(cell, ctx).replace(/\s*\n+\s*/g, ' ').trim());
+            if (values.every((val) => !val)) return '';
+            return `| ${values.join(' | ')} |\n`;
+          }
+          const inner = serializeChildren(node, ctx).replace(/\s*\|\s*$/, '').trim();
+          return inner ? `| ${inner} |\n` : '';
+        }
+
         if (tag === 'TD' || tag === 'TH') {
-          return `${serializeChildren(node, ctx).trim()} | `;
+          return `${serializeChildren(node, ctx).replace(/\s*\n+\s*/g, ' ').trim()} | `;
         }
 
         if (blockTags.has(tag)) {
@@ -735,13 +848,13 @@
         if (ancestorEl?.closest?.('pre')) {
           const pre = ancestorEl.closest('pre');
           const lang = detectCodeLang(pre);
-          const rawText = range.toString().replace(/\r\n/g, '\n').trim();
-          if (!rawText) return '';
+          const rawText = range.toString().replace(/\r\n/g, '\n').replace(/^(?:\r?\n)+|\s+$/g, '');
+          if (!rawText.trim()) return '';
           if (rawText.includes('\n')) {
             const fenceTag = lang && lang !== 'plain text' ? lang : '';
             return `\`\`\`${fenceTag}\n${rawText}\n\`\`\``;
           }
-          return `\`${rawText}\``;
+          return `\`${rawText.trim()}\``;
         }
       }
 

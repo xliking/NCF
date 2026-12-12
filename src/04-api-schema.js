@@ -86,8 +86,9 @@
     }
 
     async request(method, path, body) {
+      const maxRetries = Math.max(this.retryCount, 3);
       let attempt = 0;
-      while (attempt <= this.retryCount) {
+      while (attempt <= maxRetries) {
         let response;
         try {
           response = await this.rawRequest(method, path, body);
@@ -99,6 +100,12 @@
         if (response.status === 429 && attempt < this.retryCount) {
           const retryAfter = this.parseRetryAfter(response.headers);
           await sleep(retryAfter || 700 * (attempt + 1));
+          attempt += 1;
+          continue;
+        }
+
+        if (response.status === 409 && attempt < 3) {
+          await sleep(350 * (attempt + 1) + Math.random() * 200);
           attempt += 1;
           continue;
         }
@@ -141,6 +148,7 @@
         }
       };
       if (options.filter) body.filter = options.filter;
+      if (options.startCursor) body.start_cursor = options.startCursor;
       return this.request('POST', '/search', body);
     }
 
@@ -189,6 +197,27 @@
       params.set('page_size', String(options.pageSize || 100));
       if (options.startCursor) params.set('start_cursor', options.startCursor);
       return this.request('GET', `/blocks/${blockId}/children?${params.toString()}`);
+    }
+
+    async retrieveAllBlockChildren(blockId, maxPages = 10) {
+      const results = [];
+      let cursor = '';
+      let hasMore = false;
+      let page = 0;
+      while (page < maxPages) {
+        const response = await this.retrieveBlockChildren(blockId, {
+          pageSize: 100,
+          startCursor: cursor || undefined
+        });
+        if (Array.isArray(response?.results)) {
+          results.push(...response.results);
+        }
+        hasMore = Boolean(response?.has_more);
+        cursor = response?.next_cursor || '';
+        page += 1;
+        if (!hasMore || !cursor) break;
+      }
+      return { results, has_more: hasMore, next_cursor: cursor || null };
     }
 
     appendBlockChildren(blockId, children) {
@@ -373,8 +402,10 @@
     };
 
     const titleName = findExact(['标题', 'Name', 'Title', '名称'], 'title') || findFallback('title');
-    const contentName = findExact(['内容', 'Content', 'Body', '正文'], 'rich_text') || findFallback('rich_text');
-    const sourceName = findExact(['来源', 'Source', 'Origin'], 'rich_text') || findFallback('rich_text');
+    const exactContentName = findExact(['内容', 'Content', 'Body', '正文'], 'rich_text');
+    const exactSourceName = findExact(['来源', 'Source', 'Origin'], 'rich_text');
+    const contentName = exactContentName || findFallback('rich_text');
+    const sourceName = exactSourceName || findFallback('rich_text');
     const typeName = findExact(['类型', 'Type', '区块类型'], 'select');
     const languageName = findExact(['语言', 'Language', '代码语言'], 'select');
     const urlName = findExact(['链接', 'Link', 'URL'], 'url') || findFallback('url');
@@ -722,7 +753,7 @@
       try {
         if (!state.api && state.config.token) state.api = new NotionAPI(state.config.token);
         if (!state.api) return [];
-        const response = await state.api.retrieveBlockChildren(recordId, { pageSize: 100 });
+        const response = await state.api.retrieveAllBlockChildren(recordId);
         const blocks = (response.results || []).filter((item) => !item.archived && !item.in_trash);
         const urls = [];
         let minExpiry = Date.now() + 45 * 60 * 1000;

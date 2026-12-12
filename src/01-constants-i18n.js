@@ -5,8 +5,13 @@
   const APP = Object.freeze({
     name: 'NCF',
     shortName: 'NCF',
-    version: '1.4.2',
-    defaultUpdateOrigin: 'https://nqc.mcxlike.com',
+    version: '1.5.8',
+    defaultUpdateOrigin: '',
+    upstreamRepoSlug: 'xliking/Notion_Quick_Capture',
+    upstreamHeaderUrl: 'https://raw.githubusercontent.com/xliking/Notion_Quick_Capture/main/src/00-header.js',
+    upstreamRawScriptUrl: 'https://raw.githubusercontent.com/xliking/Notion_Quick_Capture/main/notion-quick-capture.user.js',
+    upstreamCodeViewUrl: 'https://github.com/xliking/Notion_Quick_Capture/blob/main/notion-quick-capture.user.js',
+    upstreamUpdatesBaseUrl: 'https://raw.githubusercontent.com/xliking/Notion_Quick_Capture/main/updates',
     notionVersion: '2022-06-28',
     apiBase: 'https://api.notion.com/v1',
     storageKey: 'nqc.config.v1',
@@ -15,6 +20,7 @@
     hotBundleKey: 'ncf.hot.bundle.v1',
     syncReloadKey: 'ncf.sync.reload.v1',
     highestVerKey: 'ncf.highest.version.v1',
+    ragHashesKey: 'ncf.rag.hashes.v1',
     notionConfigTitle: '⚙️ NCF 系统配置',
     cacheKey: 'nqc.cache.v1',
     draftKey: 'nqc.drafts.v1',
@@ -68,6 +74,7 @@
     r2Layout: 'grid-2',
     r2SortBy: 'time-desc',
     mailDomain: '',
+    mailDomains: [],
     mailActiveAddress: '',
     mailAddresses: [],
     mailAutoPoll: true,
@@ -123,6 +130,138 @@
     })
   });
 
+  const DEFAULT_ORB_QUICK_ACTIONS = Object.freeze([
+    'region-ocr-text',
+    'region-ocr',
+    'ai-summarize',
+    'bilingual-page'
+  ]);
+
+  const ORB_QUICK_ACTION_PRESETS = Object.freeze([
+    {
+      id: 'region-ocr-text',
+      icon: 'text',
+      label: '框选提取文字',
+      enLabel: 'Region Extract Text',
+      desc: '框选网页任意区域，原样提取文字方便复制（不翻译）',
+      enDesc: 'Select any viewport region to extract exact text (OCR)'
+    },
+    {
+      id: 'region-ocr',
+      icon: 'crop',
+      label: '框选 OCR 翻译',
+      enLabel: 'Region OCR Translate',
+      desc: '框选网页图片或文字区域，AI 识别并翻译',
+      enDesc: 'Select any viewport region to OCR & translate'
+    },
+    {
+      id: 'ai-summarize',
+      icon: 'sparkle',
+      label: 'AI 总结当前网页',
+      enLabel: 'AI Summarize Page',
+      desc: '提取当前网页正文并生成结构化摘要',
+      enDesc: 'Extract page content and generate structured summary'
+    },
+    {
+      id: 'bilingual-page',
+      icon: 'globe',
+      label: '整页双语对照翻译',
+      enLabel: 'Bilingual Page Translate',
+      activeLabel: '关闭双语对照（恢复原文）',
+      enActiveLabel: 'Restore Original Page',
+      desc: '按段落原位插入双语对照译文，再次点击恢复',
+      enDesc: 'Insert paragraph-by-paragraph bilingual translation'
+    },
+    {
+      id: 'region-table',
+      icon: 'table',
+      label: '框选图表转表格',
+      enLabel: 'Region Chart to Table',
+      desc: '框选网页图表或数据，转换为 Markdown 表格',
+      enDesc: 'Convert selected chart or data into a table'
+    },
+    {
+      id: 'region-latex',
+      icon: 'sigma',
+      label: '框选公式转 LaTeX',
+      enLabel: 'Region Formula to LaTeX',
+      desc: '框选数学公式，识别并转为 LaTeX 语法',
+      enDesc: 'Convert selected math formula into LaTeX'
+    },
+    {
+      id: 'region-auto',
+      icon: 'crop',
+      label: '框选智能识别',
+      enLabel: 'Smart Region Capture',
+      desc: '自动识别框选区域（图表/公式/文字）',
+      enDesc: 'Auto-detect chart, formula, or text in region'
+    },
+    {
+      id: 'open-ai-chat',
+      icon: 'sparkle',
+      label: '打开 AI 对话',
+      enLabel: 'Open AI Chat',
+      desc: '打开 AI 助手工作区自由提问',
+      enDesc: 'Open AI assistant workspace'
+    },
+    {
+      id: 'open-temp-mail',
+      icon: 'mail',
+      label: 'CF 临时邮箱',
+      enLabel: 'CF Temp Mail',
+      desc: '查看临时邮箱与自动提取验证码',
+      enDesc: 'Open temporary mailbox & OTP viewer'
+    },
+    {
+      id: 'open-r2-drop',
+      icon: 'airdrop',
+      label: '跨端文件空投箱',
+      enLabel: 'R2 File Airdrop',
+      desc: '电脑与手机扫码快传文件或文本',
+      enDesc: 'Cross-device file & text transfer via QR code'
+    },
+    {
+      id: 'open-r2-gallery',
+      icon: 'image',
+      label: 'R2 永久图床',
+      enLabel: 'R2 Image Gallery',
+      desc: '打开 R2 图床管理已上传的图片外链',
+      enDesc: 'Manage uploaded images in R2 gallery'
+    },
+    {
+      id: 'save-bookmark',
+      icon: 'bookmark',
+      label: '记录阅读进度',
+      enLabel: 'Save Reading Progress',
+      desc: '保存当前网页滚动位置以便下次续读',
+      enDesc: 'Bookmark current scroll position on this page'
+    },
+    {
+      id: 'new-page',
+      icon: 'plus',
+      label: '新建 Notion 页面',
+      enLabel: 'New Notion Page',
+      desc: '在速记库中快速新建一个 Notion 页面',
+      enDesc: 'Create a new page in your Notion database'
+    },
+    {
+      id: 'open-tools',
+      icon: 'bolt',
+      label: '打开工具箱',
+      enLabel: 'Open Tools',
+      desc: '直接打开工具箱面板',
+      enDesc: 'Open the Tools tab directly'
+    },
+    {
+      id: 'open-settings',
+      icon: 'settings',
+      label: '打开设置',
+      enLabel: 'Open Settings',
+      desc: '进入 NCF 偏好与云端配置页面',
+      enDesc: 'Open NCF settings panel'
+    }
+  ]);
+
   const DEFAULT_CONFIG = Object.freeze({
     version: 1,
     configUpdatedAt: 0,
@@ -146,6 +285,7 @@
     saveTargets: [],
     templates: [],
     showOrb: true,
+    orbQuickActions: [...DEFAULT_ORB_QUICK_ACTIONS],
     selectionPopup: true,
     autoHidePanel: true,
     panelPinned: false,
@@ -158,6 +298,10 @@
     imageHoverGrab: true,
     webHighlight: true,
     highlightColor: 'yellow',
+    imgTranslateTarget: 'en',
+    imgTranslateCustomLang: '',
+    imgTranslateAutoEnTo: 'zh',
+    imgTranslateAutoZhTo: 'en',
     askWithNotes: false,
     cf: CF_DEFAULTS,
     forwarders: FORWARDER_DEFAULTS,
@@ -166,8 +310,14 @@
 
   const DEMO = Boolean(window.__NQC_DEMO__);
   const HOST_ID = APP.hostId;
-  const lifecycleController = typeof AbortController === 'function' ? new AbortController() : null;
-  const lifecycleSignal = lifecycleController?.signal;
+  let lifecycleController = typeof AbortController === 'function' ? new AbortController() : null;
+  let lifecycleSignal = lifecycleController?.signal;
+  function ensureFreshLifecycleSignal() {
+    if (typeof AbortController === 'function' && (!lifecycleController || lifecycleController.signal.aborted)) {
+      lifecycleController = new AbortController();
+      lifecycleSignal = lifecycleController.signal;
+    }
+  }
   const sigOpt = (opts = {}) => (lifecycleSignal ? Object.assign({}, opts, { signal: lifecycleSignal }) : opts);
 
   function L(zh, en) {
@@ -176,6 +326,83 @@
 
   const EN_TEXT = Object.freeze({
     "设置": "Settings",
+    "更多功能": "More actions",
+    "关闭面板": "Close panel",
+    "返回设置": "Back to settings",
+    "返回记录": "Back to notes",
+    "固定面板 · 按住顶部可拖动": "Pin panel · Drag top bar",
+    "取消固定（当前可拖动）": "Unpin panel (draggable)",
+    "框选截图识别（表格 / 公式 / OCR）": "Region capture (Table / LaTeX / OCR)",
+    "临时邮箱与验证码": "Temp Mail & OTP",
+    "AI 问答与翻译": "AI Chat & Translate",
+    "在 Notion 中打开速记库": "Open database in Notion",
+    "打开速记库": "Open database",
+    "在 Notion 中打开": "Open in Notion",
+    "全自动接码填表": "Auto OTP & Fill",
+    "生成邮箱": "Generate",
+    "前缀（留空随机）": "Prefix (random)",
+    "邮箱域名": "Domain",
+    "点击网页邮箱输入框时弹出快捷方式": "Show quick autofill shortcut on email inputs",
+    "框选网页任意图表 / 论文公式 / Canvas 画布": "Select any chart, formula, or Canvas region on the page",
+    "翻译目标语言": "Target language",
+    "译为英语": "To English",
+    "译为中文": "To Chinese",
+    "英↔中互译": "EN ↔ ZH",
+    "其他语种…": "More…",
+    "默认": "Default",
+    "设为默认": "Set default",
+    "已设为默认翻译方向": "Saved as default translation target",
+    "翻译语言设置": "Translation language settings",
+    "图片与框选翻译默认规则": "Image & Region Translation Defaults",
+    "默认翻译模式": "Default translation mode",
+    "英语 / 外语默认译为": "Translate English / Foreign to",
+    "中文默认译为": "Translate Chinese to",
+    "框选 / 图片翻译目标语言": "Image / Region Translate Target",
+    "英语 (English)": "English",
+    "简体中文": "Simplified Chinese",
+    "自动检测 (中英互译)": "Auto-detect (ZH ↔ EN)",
+    "繁體中文": "Traditional Chinese",
+    "韩语 (한국어)": "Korean (한국어)",
+    "法语 (Français)": "French (Français)",
+    "德语 (Deutsch)": "German (Deutsch)",
+    "西班牙语 (Español)": "Spanish (Español)",
+    "俄语 (Русский)": "Russian (Русский)",
+    "日语": "Japanese",
+    "自定义语言…": "Custom language…",
+    "输入目标语言（如：阿拉伯语）": "Enter target language (e.g. Arabic)",
+    "应用": "Apply",
+    "查看当前收件箱": "Open current inbox",
+    "管理全部邮箱": "Manage mailboxes",
+    "API 接口文档": "API Docs",
+    "独立存储在你的 Cloudflare R2 图床（支持本页粘贴上传）": "Stored in your Cloudflare R2 bucket (paste here to upload)",
+    "上传图片并复制 MD": "Upload & Copy MD",
+    "打开空投箱管理": "Open Airdrop manager",
+    "刷新空投列表": "Refresh Airdrop list",
+    "更多设置与操作": "More settings & actions",
+    "安全与销毁策略": "Security & Burn Policy",
+    "自动清理有效期": "Auto-Cleanup Expiration",
+    "阅后即焚（1 次后销毁）": "Burn after 1 download",
+    "阅后即焚已开启": "Burn-after-1 ON",
+    "阅后即焚已关闭": "Burn-after-1 OFF",
+    "1 小时自动清理": "Auto-delete after 1 hour",
+    "24 小时自动清理": "Auto-delete after 24 hours",
+    "7 天自动清理": "Auto-delete after 7 days",
+    "永久保留": "Keep permanently",
+    "WebP 智能压缩": "Smart WebP Compression",
+    "刷新邮箱列表": "Refresh mailbox list",
+    "刷新列表": "Refresh list",
+    "更多识别与精读": "More capture & reading",
+    "网页框选识别": "Region Capture",
+    "整页 AI 精读": "Full-Page AI",
+    "浏览器查看新版源码": "View latest source in browser",
+    "一键复制最新源码": "Copy latest source code",
+    "升级": "Upgrade",
+    "重新安装": "Reinstall",
+    "已是最新": "Up to date",
+    "查看新代码": "View code",
+    "复制源码": "Copy source",
+    "展开": "Expand",
+    "收起": "Collapse",
     "翻译": "Translate",
     "问 AI": "Ask AI",
     "文本": "Text",
@@ -529,7 +756,59 @@
     "图片预览": "Image preview",
     "上一张": "Previous",
     "下一张": "Next",
-    "图片说明（或粘贴外部图片 URL）…": "Image caption (or paste external image URL)…"
+    "图片说明（或粘贴外部图片 URL）…": "Image caption (or paste external image URL)…",
+    "速记": "Capture",
+    "工具": "Tools",
+    "高亮": "Highlight",
+    "定时推送": "Schedule",
+    "选择图片": "Choose image",
+    "复制图床 MD": "Copy R2 MD",
+    "移除图片": "Remove image",
+    "续读书签": "Bookmark",
+    "批量": "Select",
+    "批量管理": "Bulk actions",
+    "全选": "Select all",
+    "删除所选": "Delete selected",
+    "提醒": "Remind",
+    "定时提醒": "Reminder",
+    "已设提醒": "Reminder set",
+    "快捷功能": "Quick actions",
+    "将选中文字存入 Notion": "Save selection to Notion",
+    "荧光笔高亮选中文字": "Highlight selection",
+    "选择临时标记或永久标记高亮": "Highlight (Temporary or Permanent)",
+    "定时推送选中文字": "Schedule push",
+    "填写说明并按设定时间推送至已开启渠道（飞书/邮件/企业微信）": "Schedule push via CF Cron to enabled channels",
+    "打开工具箱": "Open Tools",
+    "打开工具箱（图床 / 临时邮箱 / 转发 / 书签）": "Open Tools (R2 / Temp Mail / Forwarders)",
+    "切换速记库": "Switch database",
+    "切换保存目标": "Switch target database",
+    "框选网页截图识别（图表转表格 / 公式转 LaTeX / OCR）": "Region capture (Chart to Table / Formula to LaTeX / OCR)",
+    "框选网页截图识别（图表转表格 / 公式转 LaTeX / OCR 翻译）": "Region capture (Chart to Table / Formula to LaTeX / OCR)",
+    "框选截图多模态": "Region capture",
+    "临时邮箱 / 验证码": "Temp mail & OTP",
+    "临时邮箱": "Temp mail",
+    "上传到 CF R2 图床并复制 Markdown 外链": "Upload to CF R2 & copy Markdown",
+    "代码语言": "Code language",
+    "标签": "Tags",
+    "标签（可选）…": "Tags (optional)…",
+    "标签（逗号分隔，可选）…": "Tags (comma-separated, optional)…",
+    "输入标签（逗号分隔，回车保存）…": "Add tags (comma-separated)…",
+    "设置 CF 定时提醒胶囊（飞书/邮件/企微）": "Schedule timed reminder",
+    "记录当前网页阅读进度书签，下次打开一键续读": "Save reading progress bookmark",
+    "插入模板": "Insert template",
+    "在网页原位保留荧光笔高亮": "Highlight selection on page",
+    "不高亮": "No highlight",
+    "版本管理与在线更新": "Version & Online Update",
+    "修改": "Change",
+    "发送": "Send",
+    "向 AI 提问": "Ask AI",
+    "向你的速记库提问，Enter 发送…": "Ask your notes, Enter to send…",
+    "要翻译的原文": "Text to translate",
+    "AI 模式": "AI mode",
+    "复制原文": "Copy source",
+    "移除上下文": "Remove context",
+    "直存 Notion": "Save to Notion",
+    "编辑后存": "Edit & save"
   });
 
   // Floating capture button geometry. Docked buttons shrink to a slim tab and
@@ -745,13 +1024,15 @@
     plus: '<path d="M12 5v14M5 12h14"/>',
     settings: '<path d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.56 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.65 8.86a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.5a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15.14 4.65a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.5 9c.05.42.25.8.56 1.09.3.29.7.47 1.12.49H21a2 2 0 1 1 0 4h-.09A1.7 1.7 0 0 0 19.4 15Z"/>',
     search: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.2 4.2"/>',
-    refresh: '<path d="M20 11a8 8 0 1 0-2.34 6.34"/><path d="M20 5v6h-6"/>',
+    refresh: '<path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/>',
     trash: '<path d="M4 7h16M9 7V5.5A1.5 1.5 0 0 1 10.5 4h3A1.5 1.5 0 0 1 15 5.5V7m-9 0 1 13h10l1-13M10 11v5M14 11v5"/>',
     edit: '<path d="M13.5 6.5 17.5 10.5M4 20l4.2-.9L20 7.3a2 2 0 0 0 0-2.8l-.5-.5a2 2 0 0 0-2.8 0L4.9 15.8 4 20Z"/>',
     external: '<path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
     chevronDown: '<path d="m7 9.5 5 5 5-5"/>',
+    chevronUp: '<path d="m7 14.5 5-5 5 5"/>',
     chevronRight: '<path d="m9.5 7 5 5-5 5"/>',
     chevronLeft: '<path d="m14.5 7-5 5 5 5"/>',
+    grip: '<circle cx="9" cy="6.5" r="1.2" fill="currentColor" stroke="none"/><circle cx="15" cy="6.5" r="1.2" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="9" cy="17.5" r="1.2" fill="currentColor" stroke="none"/><circle cx="15" cy="17.5" r="1.2" fill="currentColor" stroke="none"/>',
     check: '<path d="m5 12.5 4.2 4.2L19 6.5"/>',
     arrowRight: '<path d="M5 12h14M13 6l6 6-6 6"/>',
     arrowUpRight: '<path d="M7 17 17 7M8 7h9v9"/>',
@@ -774,12 +1055,14 @@
     eyeOff: '<path d="m3 3 18 18"/><path d="M10.6 5.2A10.7 10.7 0 0 1 12 5c6 0 9.5 7 9.5 7a17 17 0 0 1-2.1 2.8M6.2 6.2C3.9 8 2.5 12 2.5 12s3.5 7 9.5 7c1.6 0 3-.4 4.3-1.1"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/>',
     lock: '<rect x="4.5" y="10" width="15" height="10.5" rx="2.5"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>',
     keyboard: '<rect x="3" y="6" width="18" height="12" rx="2.5"/><path d="M7 10h.01M10 10h.01M13 10h.01M16 10h.01M7 13.5h.01M10 13.5h.01M13 13.5h.01M16 13.5h.01M7.5 16h9"/>',
-    more: '<circle cx="5" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.2" fill="currentColor" stroke="none"/>',
+    more: '<circle cx="5.5" cy="12" r="1.45" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.45" fill="currentColor" stroke="none"/><circle cx="18.5" cy="12" r="1.45" fill="currentColor" stroke="none"/>',
     warning: '<path d="M12 4 2.8 20h18.4L12 4Z"/><path d="M12 9v4.5M12 17h.01"/>',
     info: '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 7.8h.01"/>',
     undo: '<path d="M9 8 4 12l5 4"/><path d="M4 12h9a6 6 0 0 1 6 6v1"/>',
-    download: '<path d="M12 3v12M7 10l5 5 5-5M5 21h14"/>',
-    upload: '<path d="M12 16V4M7 9l5-5 5 5M5 21h14"/>',
+    download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/>',
+    upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/>',
+    fileText: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8M16 13H8M16 17H8"/>',
+    flame: '<path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/>',
     // Block icons
     text: '<path d="M5 6h14M5 12h10M5 18h13"/>',
     h1: '<path d="M5 5v14M13 5v14M5 12h8"/><path d="m16.5 9 2-1.2V19"/>',
@@ -793,31 +1076,32 @@
     callout: '<path d="M9 17.5h6M9.8 20h4.4"/><path d="M12 3.5a6 6 0 0 0-3.4 10.9c.6.4.9 1.1.9 1.8v.3h5v-.3c0-.7.3-1.4.9-1.8A6 6 0 0 0 12 3.5Z"/>',
     divider: '<path d="M3 12h18" stroke-width="2"/>',
     code: '<path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 5l-3 14"/>',
-    sigma: '<path d="M17 5H7l5 7-5 7h10"/>',
-    table: '<rect x="3.5" y="4" width="17" height="16" rx="2"/><path d="M3.5 9.5h17M9.5 9.5V20M15 9.5V20"/>',
+    sigma: '<path d="M18 6V4H6l6 8-6 8h12v-2"/>',
+    table: '<rect width="18" height="18" x="3" y="3" rx="2.2"/><path d="M3 9h18M3 15h18M9 9v12"/>',
     toc: '<path d="M4 6h1M7 6h13M4 12h1M7 12h10M4 18h1M7 18h7"/>',
-    image: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="9" cy="10" r="1.5"/><path d="m4 17 5-4.5 4 3 2.5-2 4.5 4"/>',
+    image: '<rect width="18" height="18" x="3" y="3" rx="2.5"/><circle cx="9" cy="9" r="1.7"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/>',
     bookmark: '<path d="M6.5 3.5h11v17l-5.5-3.8-5.5 3.8v-17Z"/>',
     embed: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="m9 9-3 3 3 3M15 9l3 3-3 3"/>',
     video: '<rect x="3.5" y="5" width="17" height="14" rx="2.5"/><path d="m10 8.8 5 3.2-5 3.2V8.8Z" fill="currentColor" stroke="none"/>',
     music: '<path d="M9 18V6.5L19 4v11.5"/><circle cx="6.3" cy="18" r="2.7"/><circle cx="16.3" cy="15.5" r="2.7"/>',
     file: '<path d="M6 3.5h8l4 4V20a.5.5 0 0 1-.5.5h-11A.5.5 0 0 1 6 20V3.5Z"/><path d="M14 3.5v4h4M9 13h6M9 16.5h4"/>',
     pdf: '<path d="M6 3.5h8l4 4V20a.5.5 0 0 1-.5.5h-11A.5.5 0 0 1 6 20V3.5Z"/><path d="M14 3.5v4h4"/><path d="M8 16.5h1.2a1.3 1.3 0 0 0 0-2.6H8v4M12 16.5v-4h1a2 2 0 0 1 0 4h-1M16 12.5v4"/>',
-    inbox: '<path d="M4 5.5h16l1.5 9.5v4.5h-19V15L4 5.5Z"/><path d="M3 15h5l1.5 2.2h5L16 15h5"/>',
+    inbox: '<rect width="18" height="16" x="3" y="4" rx="2.2"/><path d="M3 13h4.5a1.5 1.5 0 0 1 1.3.8l.4.7a1.5 1.5 0 0 0 1.3.8h3a1.5 1.5 0 0 0 1.3-.8l.4-.7a1.5 1.5 0 0 1 1.3-.8H21"/>',
     hashtag: '<path d="M9 3.5 7 20.5M17 3.5l-2 17M4 8.5h16M3 15.5h16"/>',
     feather: '<path d="M20 4.5c-3.5-2-8.5-.5-11 3L5 12v6l3-1 5.5-5.5c2.5-2.5 3.5-5 3.5-7Z"/><path d="M5 19 15 9"/>',
     cloud: '<path d="M6.5 18.5h11a4 4 0 0 0 .6-7.95A5.5 5.5 0 0 0 7.3 9.2 4.3 4.3 0 0 0 6.5 18.5Z"/>',
-    mail: '<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="m3.5 6.5 8.5 6.2 8.5-6.2"/>',
+    mail: '<rect width="18" height="14" x="3" y="5" rx="2.2"/><path d="m3.5 7 7.6 5.3a1.6 1.6 0 0 0 1.8 0L20.5 7"/>',
     share: '<circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="m8.3 13.3 7.4 4.4M15.7 6.3l-7.4 4.4"/>',
     highlight: '<path d="m14.5 4.5 5 5-9.5 9.5H5v-5l9.5-9.5Z"/><path d="M4 21h16"/>',
-    bolt: '<path d="M13 2.5 4.5 13.5h6.5l-1 8 9.5-11h-6.5l1-8Z"/>',
+    bolt: '<path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/>',
     pin: '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 1 1 0 0 0 1-1V4a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v1a1 1 0 0 0 1 1 1 1 0 0 1 1 1v3.76Z"/>',
-    qrcode: '<rect x="3.5" y="3.5" width="7" height="7" rx="1.2"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.2"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.2"/><path d="M6.5 6.5h1M16.5 6.5h1M6.5 16.5h1M13.5 13.5h3v3h-3zM18.5 13.5v2M14 19.5h6.5v-3"/>',
-    airdrop: '<path d="M12 3v11M8 8l4-5 4 5"/><path d="M4.5 14.5v4a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-4"/>',
+    qrcode: '<rect width="5.5" height="5.5" x="3.5" y="3.5" rx="1"/><rect width="5.5" height="5.5" x="15" y="3.5" rx="1"/><rect width="5.5" height="5.5" x="3.5" y="15" rx="1"/><path d="M15 15h2v2h-2zM19 15h1.5M15 19.5h5.5M19.5 17v3.5M12 3.5v4M12 11.5v9M3.5 12h5"/>',
+    airdrop: '<path d="M6.3 15.7a7.5 7.5 0 1 1 11.4 0"/><path d="M8.8 13.2a4 4 0 1 1 6.4 0"/><circle cx="12" cy="10.5" r="1.25" fill="currentColor" stroke="none"/><path d="M12 14.6 8.6 20h6.8L12 14.6Z"/>',
     crop: '<path d="M6.5 3v12.5A2 2 0 0 0 8.5 17.5H21"/><path d="M3 6.5h12.5a2 2 0 0 1 2 2V21"/>'
   };
 
   function icon(name, size = 18, className = '') {
     const paths = ICON_PATHS[name] || ICON_PATHS.dot;
-    return `<svg class="icon ${className}" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
+    const sw = size <= 13 ? '1.95' : size <= 15 ? '1.85' : '1.72';
+    return `<svg class="icon ${className}" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
   }

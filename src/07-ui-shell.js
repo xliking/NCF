@@ -104,7 +104,7 @@
     if (!element || element.nodeType !== 1) return;
     if (element.matches?.('.record')) return;
     if (element.closest?.(I18N_ATTR_SKIP_SELECTOR)) return;
-    for (const attr of ['placeholder', 'title', 'aria-label', 'alt']) {
+    for (const attr of ['placeholder', 'title', 'aria-label', 'alt', 'data-tip']) {
       const original = element.getAttribute(attr);
       if (!original) continue;
       if (element.__nqcZhAttrs?.[attr] != null && original === element.__nqcEnAttrs?.[attr]) continue;
@@ -137,7 +137,7 @@
       childList: true,
       characterData: true,
       attributes: true,
-      attributeFilter: ['placeholder', 'title', 'aria-label', 'alt']
+      attributeFilter: ['placeholder', 'title', 'aria-label', 'alt', 'data-tip']
     });
   }
 
@@ -180,18 +180,22 @@
   function renderPinBtnHtml() {
     const pinned = Boolean(state.config?.panelPinned);
     const label = pinned
-      ? L('取消固定（当前已固定在页面，按住顶部栏可任意拖动）', 'Unpin panel (currently pinned & draggable)')
-      : L('固定面板（点击固定在页面，按住顶部可拖动，点击空白处不消失）', 'Pin panel (keep on page & drag freely)');
-    return `<button class="icon-btn quiet pin-btn${pinned ? ' pinned' : ''}" type="button" data-action="toggle-panel-pin" title="${escapeAttr(label)}" aria-label="${escapeAttr(label)}" aria-pressed="${pinned}">${icon('pin', 15)}</button>`;
+      ? L('取消固定（当前可拖动）', 'Unpin panel (draggable)')
+      : L('固定面板 · 按住顶部可拖动', 'Pin panel · Drag top bar');
+    return `<button class="icon-btn quiet pin-btn${pinned ? ' pinned' : ''}" type="button" data-action="toggle-panel-pin" data-tip="${escapeAttr(label)}" aria-label="${escapeAttr(label)}" aria-pressed="${pinned}">${icon('pin', 15)}</button>`;
   }
 
   function renderBrandTitleHtml() {
     const vInfo = state.versionInfo || {};
     const hasUpd = Boolean(vInfo.hasUpdate && vInfo.remoteVersion);
+    const upAhead = Boolean(!hasUpd && vInfo.upstreamAhead && vInfo.upstreamVersion);
+    const showBadge = hasUpd || upAhead;
     const badgeLabel = hasUpd
       ? L(`发现新版本 v${vInfo.remoteVersion}`, `New v${vInfo.remoteVersion}`)
-      : L('发现新版本', 'Update');
-    return `NCF <button class="brand-version-btn" data-action="open-version-manager" type="button" title="${L('版本管理与在线更新', 'Version & Online Update')}"><span class="brand-version">v${APP.version}</span><span class="version-update-badge"${hasUpd ? '' : ' hidden'}>${escapeHTML(badgeLabel)}</span></button>`;
+      : upAhead
+        ? L(`开源新版 v${vInfo.upstreamVersion}`, `Upstream v${vInfo.upstreamVersion}`)
+        : L('发现新版本', 'Update');
+    return `NCF <button class="brand-version-btn" data-action="open-version-manager" type="button" data-tip="${L('版本管理与在线更新', 'Version & Online Update')}" aria-label="${L('版本管理与在线更新', 'Version & Online Update')}"><span class="brand-version">v${APP.version}</span><span class="version-update-badge"${showBadge ? '' : ' hidden'}>${escapeHTML(badgeLabel)}</span></button>`;
   }
 
   function refreshVersionBadgeDom() {
@@ -205,6 +209,14 @@
     refreshVersionBadgeDom();
     const captureTab = ui.panel?.querySelector('.tab[data-tab="capture"]');
     if (captureTab) captureTab.textContent = L('速记', 'Capture');
+    if (typeof syncPanelPinUi === 'function') syncPanelPinUi();
+    if (ui.orb) {
+      ui.orb.title = `NCF · ${formatShortcut(state.config.shortcuts?.panel || 'alt+shift+n')}`;
+    }
+    const saveKbd = ui.composerKbd || ui.panel?.querySelector('.composer-foot .kbd');
+    if (saveKbd) {
+      saveKbd.textContent = formatShortcut(state.config.shortcuts?.save || 'mod+enter');
+    }
   }
 
   function applyLanguageDom() {
@@ -245,15 +257,20 @@
     saveConfig({ language: next });
     renderComposer();
     if (ui.recordList) renderRecords();
+    if (state.tab === 'tools' && typeof renderToolsPane === 'function') renderToolsPane();
     if (state.view === 'settings') refreshSettingsView();
     else if (state.view === 'ai') {
       if (state.ai.view === 'settings') renderAISettings();
       else if (state.ai.view === 'model') renderAIModelForm({ preserveScroll: true });
       else renderAIView();
+    } else if (state.view === 'edit') {
+      renderEdit();
     }
     if (state.setup.open) renderSetup();
     if (state.mini.open) updateMiniUi();
     if (state.selectionTranslate.active) renderSelectionTranslation();
+    if (state.imgTranslate?.active && typeof renderImgTransPopover === 'function') renderImgTransPopover();
+    if (ui.orbTooltip?.classList.contains('show')) positionOrbTooltip(true);
     applyLanguageDom();
   }
 
@@ -466,8 +483,8 @@
             <span>存入 Notion</span>
           </button>
           <span class="select-divider select-notion-divider"></span>
-          <button class="select-action" data-action="quick-highlight-selection" type="button" aria-label="${L('荧光笔高亮选中文字', 'Highlight selection')}" title="${L('选择临时标记或永久标记高亮', 'Highlight (Temporary or Permanent)')}">
-            ${icon('highlight', 13)}<span>${L('高亮', 'Highlight')}</span>
+          <button class="select-action" data-action="quick-highlight-selection" type="button" aria-label="荧光笔高亮选中文字" title="选择临时标记或永久标记高亮">
+            ${icon('highlight', 13)}<span>高亮</span>
           </button>
           <span class="select-divider"></span>
           <button class="select-action" data-action="translate-selection" type="button" aria-label="翻译选中文字" aria-controls="nqc-selection-translation" aria-expanded="false" title="翻译选中文字">
@@ -478,12 +495,12 @@
             ${icon('sparkle', 14)}<span>问 AI</span>
           </button>
           <span class="select-divider"></span>
-          <button class="select-action" data-action="schedule-selection-push" type="button" aria-label="${L('定时推送选中文字', 'Schedule push')}" title="${L('填写说明并按设定时间推送至已开启渠道（飞书/邮件/企业微信）', 'Schedule push via CF Cron to enabled channels')}">
-            ${icon('bell', 13)}<span>${L('定时推送', 'Schedule')}</span>
+          <button class="select-action" data-action="schedule-selection-push" type="button" aria-label="定时推送选中文字" title="填写说明并按设定时间推送至已开启渠道（飞书/邮件/企业微信）">
+            ${icon('bell', 13)}<span>定时推送</span>
           </button>
           <span class="select-divider"></span>
-          <button class="select-action" data-action="open-tools-from-pill" type="button" aria-label="${L('打开工具箱', 'Open Tools')}" title="${L('打开工具箱（图床 / 临时邮箱 / 转发 / 书签）', 'Open Tools (R2 / Temp Mail / Forwarders)')}">
-            ${icon('bolt', 13)}<span>${L('工具', 'Tools')}</span>
+          <button class="select-action" data-action="open-tools-from-pill" type="button" aria-label="打开工具箱" title="打开工具箱（图床 / 临时邮箱 / 转发 / 书签）">
+            ${icon('bolt', 13)}<span>工具</span>
           </button>
         </div>
         <section class="select-translation" id="nqc-selection-translation" aria-label="翻译结果" hidden></section>
@@ -494,7 +511,7 @@
         <span class="orb-badge"></span>
         <span class="orb-dot"></span>
       </button>
-      <div class="orb-tooltip" role="tooltip">打开 NCF</div>
+      <div class="orb-tooltip" role="menu" aria-label="快捷功能"></div>
 
       <section class="panel" role="dialog" aria-label="NCF" aria-hidden="true">
         <header class="panel-head">
@@ -503,34 +520,34 @@
             <div class="brand-copy">
               <div class="brand-title" data-i18n-skip>${renderBrandTitleHtml()}</div>
               <div class="brand-status-row">
-                <button class="brand-status" data-action="open-database" type="button" title="在 Notion 中打开速记库">
+                <button class="brand-status" data-action="open-database" type="button" data-tip="在 Notion 中打开速记库">
                   <span class="status-dot"></span>
                   <span class="status-label">正在连接…</span>
                   <span class="status-chevron">${icon('chevronRight', 11)}</span>
                 </button>
                 <span class="target-select-wrap" data-head-target-wrap hidden>
-                  <select class="brand-target-select" aria-label="${L('切换速记库', 'Switch database')}"></select>
+                  <select class="brand-target-select" aria-label="切换速记库"></select>
                   ${icon('chevronDown', 10, 'target-caret')}
                 </span>
-                <button class="brand-open-db" data-action="open-database" type="button" title="在 Notion 中打开速记库" aria-label="在 Notion 中打开速记库" hidden>${icon('external', 12)}</button>
+                <button class="brand-open-db" data-action="open-database" type="button" data-tip="在 Notion 中打开速记库" aria-label="在 Notion 中打开速记库" hidden>${icon('external', 12)}</button>
               </div>
             </div>
           </div>
           <div class="head-actions">
             ${renderPinBtnHtml()}
-            <button class="icon-btn quiet" data-action="start-region-capture" title="${L('框选网页截图识别（图表转表格 / 公式转 LaTeX / OCR 翻译）', 'Region capture (Chart to Table / Formula to LaTeX / OCR)')}" aria-label="${L('框选截图多模态', 'Region capture')}">${icon('crop', 15)}</button>
-            <button class="icon-btn" data-action="new-page" title="新建 Notion 页面" aria-label="新建 Notion 页面">${icon('plus', 17)}</button>
-            <button class="icon-btn quiet" data-action="open-temp-mail" title="${L('临时邮箱 / 验证码', 'Temp mail & OTP')}" aria-label="${L('临时邮箱', 'Temp mail')}">${icon('mail', 15)}</button>
-            <button class="icon-btn quiet" data-action="open-ai-chat" title="询问 AI" aria-label="询问 AI">${icon('sparkle', 16)}</button>
-            <button class="icon-btn quiet" data-action="open-settings" title="设置" aria-label="设置">${icon('settings', 16)}</button>
-            <button class="icon-btn quiet" data-action="close-panel" title="关闭" aria-label="关闭">${icon('close', 16)}</button>
+            <button class="icon-btn quiet" data-action="start-region-capture" data-tip="框选截图识别（表格 / 公式 / OCR）" aria-label="框选截图识别">${icon('crop', 15)}</button>
+            <button class="icon-btn" data-action="new-page" data-tip="新建 Notion 页面" aria-label="新建 Notion 页面">${icon('plus', 17)}</button>
+            <button class="icon-btn quiet" data-action="open-temp-mail" data-tip="临时邮箱与验证码" aria-label="临时邮箱与验证码">${icon('mail', 15)}</button>
+            <button class="icon-btn quiet" data-action="open-ai-chat" data-tip="AI 问答与翻译" aria-label="AI 问答与翻译">${icon('sparkle', 16)}</button>
+            <button class="icon-btn quiet" data-action="open-settings" data-tip="设置" aria-label="设置">${icon('settings', 16)}</button>
+            <button class="icon-btn quiet" data-action="close-panel" data-tip="关闭面板" aria-label="关闭面板">${icon('close', 16)}</button>
           </div>
         </header>
 
         <div class="tabs" role="tablist" aria-label="速记视图">
           <button class="tab active" data-tab="capture" role="tab" aria-selected="true" data-i18n-skip>${L('速记', 'Capture')}</button>
           <button class="tab" data-tab="records" role="tab" aria-selected="false">记录 <span class="tab-count" hidden>0</span></button>
-          <button class="tab" data-tab="tools" role="tab" aria-selected="false">${L('工具', 'Tools')}</button>
+          <button class="tab" data-tab="tools" role="tab" aria-selected="false">工具</button>
         </div>
 
         <div class="panel-body">
@@ -548,13 +565,13 @@
               <div class="image-upload" data-image-upload hidden>
                 <input class="image-file-input" type="file" accept="image/*" hidden />
                 <img class="image-thumb" hidden alt="" />
-                <button class="image-upload-btn" data-action="pick-image-file" type="button">${icon('image', 13)}<span>${L('选择图片', 'Choose image')}</span></button>
+                <button class="image-upload-btn" data-action="pick-image-file" type="button">${icon('image', 13)}<span>选择图片</span></button>
                 <div class="image-file-meta">
                   <span class="image-file-name"></span>
                   <span class="image-file-size"></span>
                 </div>
-                <button class="image-r2-md-btn" data-action="upload-r2-copy-md" type="button" title="${L('上传到 CF R2 图床并复制 Markdown 外链', 'Upload to CF R2 & copy Markdown')}" hidden>${icon('cloud', 12)}<span>${L('复制图床 MD', 'Copy R2 MD')}</span></button>
-                <button class="image-file-clear" data-action="clear-image-file" type="button" title="${L('移除图片', 'Remove image')}" aria-label="${L('移除图片', 'Remove image')}" hidden>${icon('close', 10)}</button>
+                <button class="image-r2-md-btn" data-action="upload-r2-copy-md" type="button" title="上传到 CF R2 图床并复制 Markdown 外链" hidden>${icon('cloud', 12)}<span>复制图床 MD</span></button>
+                <button class="image-file-clear" data-action="clear-image-file" type="button" title="移除图片" aria-label="移除图片" hidden>${icon('close', 10)}</button>
               </div>
               <div class="block-options" hidden>
                 <div class="select-wrap" data-code-language hidden>
@@ -571,11 +588,11 @@
               <div class="composer-extras">
                 <label class="quick-tags-field">
                   ${icon('hashtag', 11)}
-                  <input class="composer-tags-input" type="text" spellcheck="false" autocomplete="off" placeholder="${L('标签（逗号分隔，可选）…', 'Tags (comma separated)…')}" aria-label="${L('标签', 'Tags')}" />
+                  <input class="composer-tags-input" type="text" spellcheck="false" autocomplete="off" placeholder="输入标签（逗号分隔，回车保存）…" aria-label="标签" />
                 </label>
-                <button class="append-toggle" data-action="open-reminder-dialog" type="button" data-reminder-btn title="${L('设置 CF 定时提醒胶囊（飞书/邮件/企微）', 'Schedule timed reminder')}">
+                <button class="append-toggle" data-action="open-reminder-dialog" type="button" data-reminder-btn title="设置 CF 定时提醒胶囊（飞书/邮件/企微）">
                   ${icon('bell', 11)}
-                  <span class="append-label" data-reminder-label>${L('提醒', 'Remind')}</span>
+                  <span class="append-label" data-reminder-label>定时提醒</span>
                 </button>
                 <button class="append-toggle" data-action="toggle-composer-append" type="button" hidden>
                   ${icon('append', 11)}
@@ -587,13 +604,13 @@
                 <button class="source-btn" data-action="attach-source" type="button" title="附上当前网页">
                   ${icon('link', 14)}<span>附上来源</span>
                 </button>
-                <button class="source-btn" data-action="save-reading-bookmark" type="button" title="${L('记录当前网页阅读进度书签，下次打开一键续读', 'Save reading progress bookmark')}">
-                  ${icon('bookmark', 13)}<span>${L('续读书签', 'Bookmark')}</span>
+                <button class="source-btn" data-action="save-reading-bookmark" type="button" title="记录当前网页阅读进度书签，下次打开一键续读">
+                  ${icon('bookmark', 13)}<span>续读书签</span>
                 </button>
                 <div class="foot-spacer"></div>
-                <select class="composer-template" aria-label="${L('插入模板', 'Insert template')}" hidden></select>
+                <select class="composer-template" aria-label="插入模板" hidden></select>
                 <span class="char-count" hidden></span>
-                <span class="kbd">${formatShortcut(state.config.shortcuts?.save || 'mod+enter')}</span>
+                <span class="kbd" data-i18n-skip>${formatShortcut(state.config.shortcuts?.save || 'mod+enter')}</span>
                 <button class="save-btn" data-action="save-composer" type="button">
                   <span class="save-label">存入 Notion</span>
                   <span class="save-icon">${icon('arrowRight', 14)}</span>
@@ -609,7 +626,7 @@
                 <input class="records-search" type="search" placeholder="搜索标题、内容或来源…" aria-label="搜索速记" />
                 <button class="search-clear" data-action="clear-search" type="button" aria-label="清空搜索">${icon('close', 10)}</button>
               </div>
-              <button class="bulk-btn" data-action="toggle-bulk" title="${L('批量管理', 'Bulk actions')}">${L('批量', 'Select')}</button>
+              <button class="bulk-btn" data-action="toggle-bulk" title="批量管理">批量</button>
               <button class="refresh-btn" data-action="refresh-records" title="刷新记录" aria-label="刷新记录">${icon('refresh', 15)}</button>
             </div>
             <div class="filters"></div>
@@ -619,8 +636,8 @@
             </div>
             <div class="bulk-bar" hidden>
               <span class="bulk-count"></span>
-              <button class="bulk-delete" data-action="bulk-delete">${L('删除所选', 'Delete selected')}</button>
-              <button class="bulk-cancel" data-action="bulk-cancel">${L('取消', 'Cancel')}</button>
+              <button class="bulk-delete" data-action="bulk-delete">删除所选</button>
+              <button class="bulk-cancel" data-action="bulk-cancel">取消</button>
             </div>
             <div class="record-list"></div>
             <div class="load-more" hidden><button data-action="load-more">${icon('chevronDown', 12)} 加载更多</button></div>
@@ -644,6 +661,8 @@
         </div>
 
         <div class="subview" aria-hidden="true"></div>
+        <div class="action-more-menu" role="menu" aria-hidden="true"></div>
+        <div class="panel-tooltip" role="tooltip" aria-hidden="true"><span class="panel-tooltip-text"></span></div>
       </section>
 
       <div class="mini-capture" role="dialog" aria-label="快速存入 Notion" aria-hidden="true">
@@ -658,10 +677,10 @@
         <div class="mini-extras">
           <label class="quick-tags-field">
             ${icon('hashtag', 10)}
-            <input class="mini-tags-input" type="text" spellcheck="false" autocomplete="off" placeholder="${L('标签（可选）…', 'Tags (optional)…')}" aria-label="${L('标签', 'Tags')}" />
+            <input class="mini-tags-input" type="text" spellcheck="false" autocomplete="off" placeholder="标签（可选）…" aria-label="标签" />
           </label>
-          <span class="mini-hl-picker" data-mini-hl-picker title="${L('在网页原位保留荧光笔高亮', 'Highlight selection on page')}">
-            <button type="button" class="hl-dot off" data-action="set-mini-hl" data-color="off" aria-label="${L('不高亮', 'No highlight')}"></button>
+          <span class="mini-hl-picker" data-mini-hl-picker title="在网页原位保留荧光笔高亮">
+            <button type="button" class="hl-dot off" data-action="set-mini-hl" data-color="off" aria-label="不高亮"></button>
             <button type="button" class="hl-dot yellow" data-action="set-mini-hl" data-color="yellow" aria-label="Yellow"></button>
             <button type="button" class="hl-dot green" data-action="set-mini-hl" data-color="green" aria-label="Green"></button>
             <button type="button" class="hl-dot blue" data-action="set-mini-hl" data-color="blue" aria-label="Blue"></button>
@@ -678,7 +697,7 @@
             ${icon('database', 11)}
             <span class="mini-dest-name">速记收件箱</span>
             <span class="target-select-wrap" data-mini-target-wrap hidden>
-              <select class="mini-target-select" aria-label="${L('切换保存目标', 'Switch target database')}"></select>
+              <select class="mini-target-select" aria-label="切换保存目标"></select>
               ${icon('chevronDown', 10, 'target-caret')}
             </span>
           </span>
@@ -758,6 +777,7 @@
 
   function mount() {
     if (state.mounted) return;
+    if (typeof ensureFreshLifecycleSignal === 'function') ensureFreshLifecycleSignal();
     panelStylesLoaded = false;
     const host = document.createElement('div');
     host.id = HOST_ID;
@@ -823,6 +843,7 @@
       composerSave: root.querySelector('[data-action="save-composer"]'),
       composerSaveLabel: root.querySelector('[data-action="save-composer"] .save-label'),
       composerSaveIcon: root.querySelector('[data-action="save-composer"] .save-icon'),
+      composerKbd: root.querySelector('.composer-foot .kbd'),
       composerTemplate: root.querySelector('.composer-template'),
       sourceBtn: root.querySelector('[data-action="attach-source"]'),
       sourceBtnLabel: root.querySelector('[data-action="attach-source"] span'),
@@ -866,6 +887,9 @@
       typeSheet: root.querySelector('.type-sheet'),
       typeSheetBody: root.querySelector('.type-sheet-body'),
       subview: root.querySelector('.subview'),
+      moreMenu: root.querySelector('.action-more-menu'),
+      panelTooltip: root.querySelector('.panel-tooltip'),
+      panelTooltipText: root.querySelector('.panel-tooltip-text'),
       mini: root.querySelector('.mini-capture'),
       miniTextarea: root.querySelector('.mini-textarea'),
       miniTagsInput: root.querySelector('.mini-tags-input'),
@@ -891,9 +915,11 @@
     };
     state.ui = ui;
     state.mounted = true;
+    setInert(ui.orbTooltip, true);
     setInert(ui.panel, true);
     setInert(ui.typeSheet, true);
     setInert(ui.subview, true);
+    setInert(ui.moreMenu, true);
     setInert(ui.mini, true);
     setInert(ui.setupOverlay, true);
     setInert(ui.dialogOverlay, true);
@@ -920,6 +946,170 @@
     document.documentElement.classList.add('nqc-installed');
     setupI18nObserver();
     applyLanguageDom();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Panel Icon Hover Tooltip & Card "⋯" Overflow Action Menu
+  // ---------------------------------------------------------------------------
+
+  let panelTipTimer = 0;
+  let panelTipHideTimer = 0;
+  let panelTipWarmUntil = 0;
+  let activeTipTarget = null;
+  let activeMoreTrigger = null;
+
+  function extractPanelTipText(el) {
+    if (!el || el.nodeType !== 1) return '';
+    if (el.classList?.contains('more-trigger') && el.classList.contains('is-open')) return '';
+    let tip = el.getAttribute('data-tip');
+    if (!tip && el.closest('.panel-head, .subview-head')) {
+      const nativeTitle = el.getAttribute('title');
+      if (nativeTitle) {
+        tip = nativeTitle;
+        el.setAttribute('data-tip', nativeTitle);
+        el.removeAttribute('title');
+      } else {
+        tip = el.getAttribute('aria-label') || '';
+      }
+    }
+    return String(tip || '').trim();
+  }
+
+  function resolvePanelTipTarget(node) {
+    const el = node instanceof Element ? node : null;
+    if (!el || !ui.panel || !ui.panel.contains(el)) return null;
+    const candidate = el.closest('[data-tip], .panel-head button, .subview-head button');
+    if (!candidate || !ui.panel.contains(candidate) || candidate.disabled) return null;
+    return extractPanelTipText(candidate) ? candidate : null;
+  }
+
+  function positionPanelTooltip(target) {
+    if (!ui.panel || !ui.panelTooltip || !ui.panelTooltipText || !target || !target.isConnected) return;
+    const text = extractPanelTipText(target);
+    if (!text) {
+      hidePanelTooltip(true);
+      return;
+    }
+    ui.panelTooltipText.textContent = text;
+    const panelRect = ui.panel.getBoundingClientRect();
+    const btnRect = target.getBoundingClientRect();
+    if (!panelRect.width || !btnRect.width) return;
+
+    const panelW = ui.panel.clientWidth || panelRect.width;
+    const panelH = ui.panel.clientHeight || panelRect.height;
+    const tipW = ui.panelTooltip.offsetWidth || 84;
+    const tipH = ui.panelTooltip.offsetHeight || 26;
+
+    const centerX = btnRect.left - panelRect.left + btnRect.width / 2;
+    const left = clamp(Math.round(centerX - tipW / 2), 8, Math.max(8, panelW - tipW - 8));
+    const arrowX = clamp(Math.round(centerX - left), 11, Math.max(11, tipW - 11));
+
+    const belowTop = Math.round(btnRect.bottom - panelRect.top + 7);
+    const placeAbove = belowTop + tipH > panelH - 8 && (btnRect.top - panelRect.top) > tipH + 12;
+    const top = placeAbove
+      ? Math.max(6, Math.round(btnRect.top - panelRect.top - tipH - 7))
+      : belowTop;
+
+    ui.panelTooltip.dataset.placement = placeAbove ? 'top' : 'bottom';
+    ui.panelTooltip.style.left = `${left}px`;
+    ui.panelTooltip.style.top = `${top}px`;
+    ui.panelTooltip.style.setProperty('--tip-arrow-x', `${arrowX}px`);
+  }
+
+  function showPanelTooltip(target) {
+    if (!ui.panelTooltip || !target) return;
+    clearTimeout(panelTipHideTimer);
+    clearTimeout(panelTipTimer);
+    const wasOpen = ui.panelTooltip.classList.contains('show');
+    const isWarm = wasOpen || Date.now() < panelTipWarmUntil;
+    if (wasOpen && activeTipTarget === target) {
+      positionPanelTooltip(target);
+      return;
+    }
+    const openNow = () => {
+      if (!state.panelOpen || !target.isConnected) return;
+      activeTipTarget = target;
+      if (isWarm) ui.panelTooltip.dataset.instant = '1';
+      else delete ui.panelTooltip.dataset.instant;
+      positionPanelTooltip(target);
+      ui.panelTooltip.classList.add('show');
+      ui.panelTooltip.setAttribute('aria-hidden', 'false');
+    };
+    if (isWarm) openNow();
+    else panelTipTimer = setTimeout(openNow, 95);
+  }
+
+  function hidePanelTooltip(immediate = false) {
+    clearTimeout(panelTipTimer);
+    clearTimeout(panelTipHideTimer);
+    if (!ui.panelTooltip) return;
+    const doHide = () => {
+      if (ui.panelTooltip.classList.contains('show')) {
+        panelTipWarmUntil = Date.now() + 420;
+      }
+      ui.panelTooltip.classList.remove('show');
+      ui.panelTooltip.setAttribute('aria-hidden', 'true');
+      delete ui.panelTooltip.dataset.instant;
+      activeTipTarget = null;
+    };
+    if (immediate) doHide();
+    else panelTipHideTimer = setTimeout(doHide, 45);
+  }
+
+  function closeActionMoreMenu() {
+    if (activeMoreTrigger) {
+      activeMoreTrigger.classList.remove('is-open');
+      activeMoreTrigger.setAttribute('aria-expanded', 'false');
+      activeMoreTrigger = null;
+    }
+    if (!ui.moreMenu) return;
+    ui.moreMenu.classList.remove('open');
+    ui.moreMenu.setAttribute('aria-hidden', 'true');
+    setInert(ui.moreMenu, true);
+  }
+
+  function toggleActionMoreMenu(triggerBtn) {
+    if (!ui.panel || !ui.moreMenu || !triggerBtn) return;
+    hidePanelTooltip(true);
+    if (activeMoreTrigger === triggerBtn && ui.moreMenu.classList.contains('open')) {
+      closeActionMoreMenu();
+      return;
+    }
+    closeActionMoreMenu();
+    const hostWrap = triggerBtn.closest('.tool-action-bar, .more-action-wrap') || triggerBtn.parentElement;
+    const source = hostWrap?.querySelector('.more-menu-source');
+    if (!source || !source.innerHTML.trim()) return;
+
+    ui.moreMenu.innerHTML = source.innerHTML;
+    if (state.config?.language === 'en') {
+      localizeTreeRaw(ui.moreMenu);
+    }
+    setInert(ui.moreMenu, false);
+    activeMoreTrigger = triggerBtn;
+    triggerBtn.classList.add('is-open');
+    triggerBtn.setAttribute('aria-expanded', 'true');
+
+    const panelRect = ui.panel.getBoundingClientRect();
+    const btnRect = triggerBtn.getBoundingClientRect();
+    const panelW = ui.panel.clientWidth || panelRect.width;
+    const panelH = ui.panel.clientHeight || panelRect.height;
+    const menuW = ui.moreMenu.offsetWidth || 184;
+    const menuH = ui.moreMenu.offsetHeight || 120;
+
+    const alignRightLeft = Math.round(btnRect.right - panelRect.left - menuW);
+    const left = clamp(alignRightLeft, 10, Math.max(10, panelW - menuW - 10));
+    const belowTop = Math.round(btnRect.bottom - panelRect.top + 6);
+    const flipUp = belowTop + menuH > panelH - 10 && (btnRect.top - panelRect.top) > menuH + 10;
+    const top = flipUp
+      ? Math.max(10, Math.round(btnRect.top - panelRect.top - menuH - 6))
+      : belowTop;
+
+    ui.moreMenu.dataset.placement = flipUp ? 'top' : 'bottom';
+    ui.moreMenu.style.setProperty('--menu-origin', flipUp ? 'bottom right' : 'top right');
+    ui.moreMenu.style.left = `${left}px`;
+    ui.moreMenu.style.top = `${top}px`;
+    ui.moreMenu.classList.add('open');
+    ui.moreMenu.setAttribute('aria-hidden', 'false');
   }
 
   // ---------------------------------------------------------------------------
@@ -1010,7 +1200,10 @@
     if (ui.reminderBtn && ui.reminderLabel) {
       const hasRem = Boolean(state.composer.reminderAt && state.composer.reminderAt > Date.now());
       ui.reminderBtn.classList.toggle('on', hasRem);
-      ui.reminderLabel.textContent = hasRem ? (state.composer.reminderLabel || L('已设提醒', 'Reminder set')) : L('提醒', 'Remind');
+      ui.reminderLabel.textContent = hasRem ? (state.composer.reminderLabel || L('已设提醒', 'Reminder set')) : L('定时提醒', 'Reminder');
+    }
+    if (ui.composerKbd) {
+      ui.composerKbd.textContent = formatShortcut(state.config.shortcuts?.save || 'mod+enter');
     }
 
     if (typeof refreshPageContextBanners === 'function') {

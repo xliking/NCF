@@ -4,6 +4,8 @@
 
   function openSubView(mode) {
     if (!ui.subview) return;
+    if (typeof closeActionMoreMenu === 'function') closeActionMoreMenu();
+    if (typeof hidePanelTooltip === 'function') hidePanelTooltip(true);
     state.view = mode;
     setInert(ui.subview, false);
     ui.subview.dataset.mode = mode === 'edit' ? 'up' : 'right';
@@ -34,6 +36,8 @@
   }
 
   function closeSubView() {
+    if (typeof closeActionMoreMenu === 'function') closeActionMoreMenu();
+    if (typeof hidePanelTooltip === 'function') hidePanelTooltip(true);
     state.shortcutCapture = '';
     state.settingsPage = '';
     state.settingsNavStack = [];
@@ -84,6 +88,7 @@
   }
 
   function openSettings() {
+    if (!state.panelOpen) openPanel('capture', { allowDisconnected: true });
     state.settingsPage = '';
     state.settingsNavStack = [];
     lastSettingsRenderKey = '';
@@ -116,10 +121,13 @@
       const text = await file.text();
       const parsed = JSON.parse(text);
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(L('配置文件格式不正确。', 'Invalid config file.'));
-      if (!('token' in parsed) && !('ai' in parsed) && !('blockedDomains' in parsed) && !('shortcuts' in parsed) && !('templates' in parsed) && !('saveTargets' in parsed)) {
+      if (!('token' in parsed) && !('ai' in parsed) && !('cf' in parsed) && !('forwarders' in parsed) && !('blockedDomains' in parsed) && !('shortcuts' in parsed) && !('templates' in parsed) && !('saveTargets' in parsed) && !('orbQuickActions' in parsed)) {
         throw new Error(L('这不是 NCF 的配置文件。', 'This is not an NCF config file.'));
       }
-      storage.set(APP.storageKey, parsed);
+      const normalized = normalizeConfigObject(Object.assign({}, parsed, { configUpdatedAt: Date.now() }));
+      state.config = normalized;
+      storage.set(APP.storageKey, normalized);
+      persistCredentialVault(normalized, { allowClearVault: true });
       toast(L('配置已导入，正在刷新…', 'Config imported. Reloading…'), { type: 'success' });
       setTimeout(() => location.reload(), 500);
     } catch (error) {
@@ -321,10 +329,10 @@
   function settingsPageHead(title) {
     return `
       <div class="subview-head">
-        <button class="back-btn" data-action="settings-page-back" aria-label="${L('返回设置', 'Back to settings')}">${icon('chevronLeft', 17)}</button>
+        <button class="back-btn" data-action="settings-page-back" data-tip="${L('返回', 'Back')}" aria-label="${L('返回', 'Back')}">${icon('chevronLeft', 17)}</button>
         <div class="subview-title">${title}</div>
         ${renderPinBtnHtml()}
-        <button class="icon-btn quiet" data-action="close-panel" title="${L('关闭', 'Close')}">${icon('close', 15)}</button>
+        <button class="icon-btn quiet" data-action="close-panel" data-tip="${L('关闭面板', 'Close panel')}" aria-label="${L('关闭面板', 'Close panel')}">${icon('close', 15)}</button>
       </div>
     `;
   }
@@ -358,7 +366,7 @@
             <div class="settings-form-field">
               <label>${L('域名或链接', 'Domain or URL')}</label>
               <div class="blocklist-add">
-                <input class="blocklist-input" type="text" spellcheck="false" autocomplete="off" aria-label="${L('输入要屏蔽的域名', 'Enter a domain to block')}" placeholder="${L('输入域名，如 example.com', 'Domain or URL')}" />
+                <input class="blocklist-input blocklist-domain-input" type="text" spellcheck="false" autocomplete="off" aria-label="${L('输入要屏蔽的域名', 'Enter a domain to block')}" placeholder="${L('输入域名，如 example.com', 'Domain or URL')}" />
                 <button class="blocklist-add-btn" data-action="add-blocked-domain">${L('添加', 'Add')}</button>
               </div>
             </div>
@@ -416,6 +424,250 @@
     `;
   }
 
+  function ensureOrbCustomDraft() {
+    if (!state.orbCustomDraft || typeof state.orbCustomDraft !== 'object') {
+      state.orbCustomDraft = { kind: 'ai-prompt', label: '', value: '' };
+    }
+    return state.orbCustomDraft;
+  }
+
+  function syncOrbCustomDraftFromDom() {
+    const draft = ensureOrbCustomDraft();
+    if (state.view === 'settings' && state.settingsPage === 'orb-actions' && ui.subview) {
+      const labelEl = ui.subview.querySelector('.orb-custom-label');
+      const valueEl = ui.subview.querySelector('.orb-custom-value');
+      if (labelEl) draft.label = labelEl.value;
+      if (valueEl) draft.value = valueEl.value;
+    }
+    return draft;
+  }
+
+  function openOrbActionsSettings() {
+    hideOrbTooltip();
+    state.orb.hovered = false;
+    state.orb.menuHovered = false;
+    state.orb.menuFocused = false;
+    applyOrbPosition();
+    if (!state.panelOpen) {
+      openPanel('capture', { allowDisconnected: true });
+    }
+    pushSettingsPageNav('orb-actions');
+    renderOrbActionsSettings();
+    openSubView('settings');
+  }
+
+  function addOrbPresetAction(presetId) {
+    syncOrbCustomDraftFromDom();
+    const preset = ORB_QUICK_ACTION_PRESETS.find((item) => item.id === presetId);
+    if (!preset) return;
+    const list = getOrbQuickActions().slice();
+    if (list.some((item) => item === presetId)) return;
+    if (list.length >= 20) {
+      toast(L('最多添加 20 个悬浮快捷按钮', 'Up to 20 quick buttons supported'), { type: 'error' });
+      return;
+    }
+    list.push(presetId);
+    saveConfig({ orbQuickActions: list });
+    renderSettingsKeepScroll();
+    toast(L(`已添加「${preset.label}」`, `Added “${preset.enLabel}”`), { type: 'success' });
+  }
+
+  function addOrbCustomAction(kind, rawLabel, rawValue) {
+    const label = String(rawLabel || '').trim().slice(0, 32);
+    const value = String(rawValue || '').trim();
+    const resolvedKind = kind === 'url' ? 'url' : 'ai-prompt';
+    if (!label) {
+      toast(L('请填写按钮名称', 'Please enter a button name'), { type: 'error' });
+      return;
+    }
+    if (resolvedKind === 'url') {
+      const hasNonHttpScheme = /^[a-z][a-z0-9+.-]*:/i.test(value)
+        && !/^https?:\/\//i.test(value)
+        && !/^[a-z0-9.-]+:\d+(?:[/?#]|$)/i.test(value);
+      const normalizedUrl = hasNonHttpScheme
+        ? ''
+        : (/^https?:\/\//i.test(value) ? value : (value ? `https://${value}` : ''));
+      const validUrl = safeUrl(normalizedUrl);
+      let hostOk = false;
+      if (validUrl) {
+        try {
+          const parsedHost = new URL(validUrl).hostname.toLowerCase();
+          hostOk = (parsedHost.includes('.') && !parsedHost.startsWith('.') && !parsedHost.endsWith('.')) || parsedHost === 'localhost';
+        } catch (_) {
+          hostOk = false;
+        }
+      }
+      if (!validUrl || !hostOk) {
+        toast(L('请输入有效的网页链接（如 https://example.com）', 'Please enter a valid web URL (e.g. https://example.com)'), { type: 'error' });
+        return;
+      }
+      const list = getOrbQuickActions().slice();
+      if (list.length >= 20) {
+        toast(L('最多添加 20 个悬浮快捷按钮', 'Up to 20 quick buttons supported'), { type: 'error' });
+        return;
+      }
+      list.push({
+        id: `custom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        kind: 'url',
+        label,
+        url: validUrl.slice(0, 2000)
+      });
+      state.orbCustomDraft = { kind: 'url', label: '', value: '' };
+      saveConfig({ orbQuickActions: list });
+      renderSettingsKeepScroll();
+      toast(L(`已添加自定义网址按钮「${label}」`, `Added custom link “${label}”`), { type: 'success' });
+      return;
+    }
+    if (!value) {
+      toast(L('请填写 AI 指令提示词', 'Please enter an AI prompt'), { type: 'error' });
+      return;
+    }
+    const list = getOrbQuickActions().slice();
+    if (list.length >= 20) {
+      toast(L('最多添加 20 个悬浮快捷按钮', 'Up to 20 quick buttons supported'), { type: 'error' });
+      return;
+    }
+    list.push({
+      id: `custom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      kind: 'ai-prompt',
+      label,
+      prompt: value.slice(0, 4000)
+    });
+    state.orbCustomDraft = { kind: 'ai-prompt', label: '', value: '' };
+    saveConfig({ orbQuickActions: list });
+    renderSettingsKeepScroll();
+    toast(L(`已添加自定义 AI 按钮「${label}」`, `Added custom AI button “${label}”`), { type: 'success' });
+  }
+
+  function removeOrbQuickAction(actionId) {
+    syncOrbCustomDraftFromDom();
+    const list = getOrbQuickActions().filter((entry) => (typeof entry === 'string' ? entry !== actionId : entry?.id !== actionId));
+    saveConfig({ orbQuickActions: list });
+    renderSettingsKeepScroll();
+  }
+
+  function moveOrbQuickAction(actionId, delta) {
+    syncOrbCustomDraftFromDom();
+    const list = getOrbQuickActions().slice();
+    const index = list.findIndex((entry) => (typeof entry === 'string' ? entry === actionId : entry?.id === actionId));
+    if (index < 0) return;
+    const target = index + delta;
+    if (target < 0 || target >= list.length) return;
+    const [moved] = list.splice(index, 1);
+    list.splice(target, 0, moved);
+    saveConfig({ orbQuickActions: list });
+    renderSettingsKeepScroll();
+  }
+
+  function reorderOrbQuickActions(fromIndex, toIndex) {
+    syncOrbCustomDraftFromDom();
+    const list = getOrbQuickActions().slice();
+    if (fromIndex < 0 || toIndex < 0 || fromIndex >= list.length || toIndex >= list.length || fromIndex === toIndex) return;
+    const [moved] = list.splice(fromIndex, 1);
+    list.splice(toIndex, 0, moved);
+    saveConfig({ orbQuickActions: list });
+    renderSettingsKeepScroll();
+  }
+
+  function resetOrbQuickActions() {
+    syncOrbCustomDraftFromDom();
+    saveConfig({ orbQuickActions: [...DEFAULT_ORB_QUICK_ACTIONS], orbQuickActionsV145: true });
+    renderSettingsKeepScroll();
+    toast(L('已恢复默认悬浮快捷按钮（4 项）', 'Restored default quick buttons'), { type: 'success' });
+  }
+
+  function renderOrbActionsSettings() {
+    const activeEntries = getOrbQuickActions();
+    const activeItems = activeEntries.map(resolveOrbQuickAction).filter(Boolean);
+    const activeIds = new Set(activeItems.map((item) => item.id));
+    const availablePresets = ORB_QUICK_ACTION_PRESETS.filter((preset) => !activeIds.has(preset.id));
+    const draft = ensureOrbCustomDraft();
+    const isUrlKind = draft.kind === 'url';
+
+    ui.subview.innerHTML = `
+      ${settingsPageHead(L('悬浮球快捷按钮', 'Orb Quick Buttons'))}
+      <div class="subview-body">
+        <div class="settings-help">
+          ${icon('bolt', 14)}
+          <div>
+            <strong>${L('鼠标悬停悬浮球，一键触发常用功能', 'Hover the floating orb for instant actions')}</strong>
+            <p>${L('支持拖动行或点击上下箭头自由调整顺序；可以从内置功能库添加，也可以创建自定义 AI 网页指令或快捷网址。', 'Drag rows or use arrows to reorder. Add built-in tools or create custom AI page prompts and quick links.')}</p>
+          </div>
+        </div>
+
+        <div class="orb-actions-subhead-row">
+          <div class="settings-subhead" style="margin:0">${L(`已启用按钮 · ${activeItems.length}`, `Active buttons · ${activeItems.length}`)}</div>
+          <button class="orb-actions-reset-btn" type="button" data-action="orb-action-reset">${L('恢复默认', 'Reset default')}</button>
+        </div>
+
+        ${activeItems.length ? `
+          <div class="settings-card orb-actions-active-list">
+            ${activeItems.map((item, idx) => `
+              <div class="settings-row orb-action-row" draggable="true" data-orb-index="${idx}" data-orb-action-id="${escapeAttr(item.id)}">
+                <span class="orb-action-grip" title="${escapeAttr(L('拖动排序', 'Drag to reorder'))}">${icon('grip', 13)}</span>
+                <span class="row-icon">${icon(item.icon, 14)}</span>
+                <div class="row-main">
+                  <div class="row-title" data-i18n-skip>${escapeHTML(item.label)}${item.isCustom ? ` <span class="row-badge">${item.kind === 'url' ? L('网址', 'URL') : L('自定义 AI', 'AI')}</span>` : ''}</div>
+                  <div class="row-sub" data-i18n-skip>${escapeHTML(truncate(item.desc || '', 72))}</div>
+                </div>
+                <div class="orb-action-controls">
+                  <button class="orb-action-ctrl" type="button" data-action="orb-action-move-up" data-id="${escapeAttr(item.id)}" ${idx === 0 ? 'disabled' : ''} title="${escapeAttr(L('上移', 'Move up'))}" aria-label="${escapeAttr(L('上移', 'Move up'))}">${icon('chevronUp', 12)}</button>
+                  <button class="orb-action-ctrl" type="button" data-action="orb-action-move-down" data-id="${escapeAttr(item.id)}" ${idx === activeItems.length - 1 ? 'disabled' : ''} title="${escapeAttr(L('下移', 'Move down'))}" aria-label="${escapeAttr(L('下移', 'Move down'))}">${icon('chevronDown', 12)}</button>
+                  <button class="orb-action-ctrl danger" type="button" data-action="orb-action-remove" data-id="${escapeAttr(item.id)}" title="${escapeAttr(L('移除', 'Remove'))}" aria-label="${escapeAttr(L('移除', 'Remove'))}">${icon('close', 11)}</button>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        ` : `
+          <div class="settings-empty">
+            ${icon('bolt', 16)}
+            <div>
+              <strong>${L('当前未启用任何快捷按钮', 'No quick buttons enabled')}</strong>
+              <p>${L('从下方添加常用功能，或点击右上角「恢复默认」恢复默认 3 项。', 'Add built-in tools below or click Reset default.')}</p>
+            </div>
+          </div>
+        `}
+
+        ${availablePresets.length ? `
+          <div class="settings-subhead">${L('可添加的内置功能', 'Available built-in tools')}</div>
+          <div class="settings-card">
+            ${availablePresets.map((preset) => `
+              <div class="settings-row">
+                <span class="row-icon">${icon(preset.icon, 14)}</span>
+                <div class="row-main">
+                  <div class="row-title">${escapeHTML(L(preset.label, preset.enLabel))}</div>
+                  <div class="row-sub">${escapeHTML(L(preset.desc, preset.enDesc))}</div>
+                </div>
+                <button class="row-action" type="button" data-action="orb-action-add-preset" data-id="${escapeAttr(preset.id)}">${icon('plus', 11)} ${L('添加', 'Add')}</button>
+              </div>
+            `).join('')}
+          </div>
+        ` : ''}
+
+        <div class="settings-subhead">${L('自定义添加新按钮', 'Add custom button')}</div>
+        <div class="settings-card">
+          <div class="blocklist-editor">
+            <div class="orb-custom-kind-row">
+              <button class="orb-custom-kind-btn${!isUrlKind ? ' active' : ''}" type="button" data-action="orb-custom-kind" data-kind="ai-prompt">${icon('sparkle', 12)} ${L('AI 网页指令', 'AI Page Prompt')}</button>
+              <button class="orb-custom-kind-btn${isUrlKind ? ' active' : ''}" type="button" data-action="orb-custom-kind" data-kind="url">${icon('external', 12)} ${L('快捷网址', 'Quick URL')}</button>
+            </div>
+            <div class="settings-form-field">
+              <label>${L('按钮名称', 'Button label')}</label>
+              <input class="orb-custom-label blocklist-input" type="text" maxlength="32" spellcheck="false" autocomplete="off" value="${escapeAttr(draft.label || '')}" placeholder="${escapeAttr(isUrlKind ? L('例如：打开 Notion', 'e.g. Open Notion') : L('例如：提取代码示例', 'e.g. Extract code snippets'))}" />
+            </div>
+            <div class="settings-form-field">
+              <label>${isUrlKind ? L('目标网址', 'Target URL') : L('AI 指令内容（自动读取当前网页正文）', 'AI Prompt (auto-reads current page)')}</label>
+              ${isUrlKind
+                ? `<input class="orb-custom-value blocklist-input" type="url" spellcheck="false" autocomplete="off" value="${escapeAttr(draft.value || '')}" placeholder="https://www.notion.so" />`
+                : `<textarea class="orb-custom-value blocklist-input" rows="3" spellcheck="false" placeholder="${escapeAttr(L('例如：请提取当前网页中的所有关键命令、代码片段并给出简明中文说明。', 'e.g. Extract all key commands and code snippets from this page.'))}">${escapeHTML(draft.value || '')}</textarea>`}
+            </div>
+            <button class="btn-primary accent settings-form-submit" type="button" data-action="orb-action-add-custom">${icon('plus', 13)} ${L('添加到悬浮菜单', 'Add to orb menu')}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   function renderSettingsCurrent(options = {}) {
     const targetKey = state.settingsPage || '__ROOT__';
     const shouldKeep = !options.resetScroll && state.view === 'settings' && lastSettingsRenderKey === targetKey;
@@ -424,10 +676,12 @@
     if (state.settingsPage === 'blocklist') renderBlocklistSettings();
     else if (state.settingsPage === 'templates') renderTemplateSettings();
     else if (state.settingsPage === 'targets') renderSaveTargetSettings();
+    else if (state.settingsPage === 'orb-actions') renderOrbActionsSettings();
     else if (state.settingsPage === 'cf-core') renderCFCoreSettings();
     else if (state.settingsPage === 'cf-r2-gallery') renderCFR2GallerySettings();
     else if (state.settingsPage === 'cf-drop') renderCFDropSettings();
     else if (state.settingsPage === 'cf-mail') renderCFMailSettings();
+    else if (state.settingsPage === 'cf-mail-domain') renderCFMailDomainSettings();
     else if (state.settingsPage === 'cf-mail-docs') renderCFMailDocsSettings();
     else if (state.settingsPage === 'cf-mail-inbox') renderCFMailInboxSettings();
     else if (state.settingsPage === 'cf-mail-detail') renderCFMailDetailSettings();
@@ -466,11 +720,11 @@
 
     ui.subview.innerHTML = `
       <div class="subview-head">
-        <button class="back-btn" data-action="close-subview" aria-label="返回">${icon('chevronLeft', 17)}</button>
+        <button class="back-btn" data-action="close-subview" data-tip="返回" aria-label="返回">${icon('chevronLeft', 17)}</button>
         <div class="subview-title">设置</div>
         ${renderPinBtnHtml()}
-        ${connected ? `<button class="icon-btn quiet" data-action="open-database" title="打开速记库">${icon('external', 15)}</button>` : ''}
-        <button class="icon-btn quiet" data-action="close-panel" title="关闭">${icon('close', 15)}</button>
+        ${connected ? `<button class="icon-btn quiet" data-action="open-database" data-tip="打开速记库" aria-label="打开速记库">${icon('external', 15)}</button>` : ''}
+        <button class="icon-btn quiet" data-action="close-panel" data-tip="关闭面板" aria-label="关闭面板">${icon('close', 15)}</button>
       </div>
       <div class="subview-body">
         <div class="settings-section">
@@ -592,6 +846,19 @@
               </div>
               <button class="switch${config.showOrb ? ' on' : ''}" data-action="toggle-orb" role="switch" aria-checked="${config.showOrb}" aria-label="悬浮速记按钮"></button>
             </div>
+            <button class="settings-row button-row" data-action="open-orb-actions-settings">
+              <span class="row-icon">${icon('bolt', 14)}</span>
+              <span class="row-main">
+                <span class="row-title">${L('悬浮球快捷按钮', 'Orb Quick Buttons')}</span>
+                <span class="row-sub" data-i18n-skip>${escapeHTML((() => {
+                  const items = getOrbQuickActions().map(resolveOrbQuickAction).filter(Boolean);
+                  if (!items.length) return L('暂未启用快捷按钮 · 点击自定义', 'No buttons enabled · Click to customize');
+                  const preview = items.slice(0, 3).map((it) => it.label).join(' · ');
+                  return `${items.length} ${L('项', 'items')} · ${preview}${items.length > 3 ? '…' : ''}`;
+                })())}</span>
+              </span>
+              ${icon('chevronRight', 13)}
+            </button>
           </div>
         </div>
 
@@ -627,7 +894,7 @@
               <span class="row-icon">${icon('bell', 14)}</span>
               <span class="row-main">
                 <span class="row-title">${L('定时提醒与每日知识日报', 'Reminders & Daily Digest')}</span>
-                <span class="row-sub">${config.cf?.digestEnabled ? L(`每日日报已开启 (${config.cf.digestTime || '08:30'}) · 飞书/邮件/企微`, `Digest ON (${config.cf.digestTime || '08:30'})`) : L('飞书 / 邮件 / 企业微信提醒（知识日报默认关闭）', 'Feishu / Email / WeCom reminders (Digest OFF)')}</span>
+                <span class="row-sub">${config.cf?.digestEnabled ? L(`每日日报已开启 (${escapeHTML(config.cf.digestTime || '08:30')}) · 飞书/邮件/企微`, `Digest ON (${escapeHTML(config.cf.digestTime || '08:30')})`) : L('飞书 / 邮件 / 企业微信提醒（知识日报默认关闭）', 'Feishu / Email / WeCom reminders (Digest OFF)')}</span>
               </span>
               ${config.cf?.digestEnabled ? `<span class="row-badge on">${L('日报开', 'ON')}</span>` : ''}
               ${icon('chevronRight', 13)}
@@ -644,9 +911,15 @@
               <span class="row-icon">${icon('refresh', 14)}</span>
               <span class="row-main">
                 <span class="row-title">${L('版本管理与在线更新', 'Version & Cloud Update')}</span>
-                <span class="row-sub">${state.versionInfo?.hasUpdate ? L(`云端已发布 v${escapeHTML(state.versionInfo.remoteVersion)}，点击查看源码或一键更新`, `v${escapeHTML(state.versionInfo.remoteVersion)} available`) : L(`当前 v${APP.version} · 支持浏览器直接查看 CF 云端源码与一键更新`, `Current v${APP.version} · View CF source & 1-click update`)}</span>
+                <span class="row-sub">${state.versionInfo?.hasUpdate
+                  ? L(`已发布新版本 v${escapeHTML(state.versionInfo.remoteVersion)}，点击查看源码或一键热更新`, `v${escapeHTML(state.versionInfo.remoteVersion)} available`)
+                  : state.versionInfo?.upstreamAhead
+                    ? L(`官方开源仓库已发布 v${escapeHTML(state.versionInfo.upstreamVersion)}（私有 Worker 可同步升级）`, `Upstream v${escapeHTML(state.versionInfo.upstreamVersion)} available`)
+                    : state.versionInfo?.workerBehindUpstream
+                      ? L(`当前前端已是最新 · 私有 Worker 可同步至官方 v${escapeHTML(state.versionInfo.upstreamVersion || APP.version)}`, `Frontend up to date · Worker can sync to v${escapeHTML(state.versionInfo.upstreamVersion || APP.version)}`)
+                      : L(`当前 v${APP.version} · 支持在线查看源码与全标签页免刷新热更新`, `Current v${APP.version} · Online source & zero-reload update`)}</span>
               </span>
-              ${state.versionInfo?.hasUpdate ? `<span class="row-badge update-alert">${L('发现新版本', 'Update')}</span>` : `<span class="row-badge">v${APP.version}</span>`}
+              ${(state.versionInfo?.hasUpdate || state.versionInfo?.upstreamAhead) ? `<span class="row-badge update-alert">${L('发现新版本', 'Update')}</span>` : `<span class="row-badge">v${APP.version}</span>`}
               ${icon('chevronRight', 13)}
             </button>
           </div>
@@ -947,13 +1220,13 @@
       : (type.placeholder || '内容…');
     ui.subview.innerHTML = `
       <div class="subview-head">
-        <button class="back-btn" data-action="close-subview" aria-label="返回记录">${icon('chevronLeft', 17)}</button>
+        <button class="back-btn" data-action="close-subview" data-tip="返回记录" aria-label="返回记录">${icon('chevronLeft', 17)}</button>
         <div class="subview-title">编辑速记</div>
-        <button class="icon-btn quiet" data-action="open-edit-reminder" title="${L('设定定时提醒', 'Set reminder')}" aria-label="${L('设定定时提醒', 'Set reminder')}">${icon('bell', 14)}</button>
-        <button class="icon-btn quiet" data-action="open-share-dialog" title="${L('生成阅后即焚 / 密码分享短链', 'Share link')}" aria-label="${L('分享短链', 'Share link')}">${icon('share', 14)}</button>
-        <button class="icon-btn quiet${edit.favorite ? ' on' : ''}" data-action="toggle-edit-favorite" title="${L('收藏', 'Favorite')}" aria-label="${L('收藏', 'Favorite')}">${icon('star', 15)}</button>
-        ${record.url ? `<button class="icon-btn quiet" data-action="open-record-url" data-url="${escapeAttr(record.url)}" title="在 Notion 中打开">${icon('external', 15)}</button>` : ''}
-        <button class="icon-btn quiet" data-action="close-panel" title="关闭">${icon('close', 15)}</button>
+        <button class="icon-btn quiet" data-action="open-edit-reminder" data-tip="${L('设定定时提醒', 'Set reminder')}" aria-label="${L('设定定时提醒', 'Set reminder')}">${icon('bell', 14)}</button>
+        <button class="icon-btn quiet" data-action="open-share-dialog" data-tip="${L('生成阅后即焚 / 密码分享短链', 'Share link')}" aria-label="${L('分享短链', 'Share link')}">${icon('share', 14)}</button>
+        <button class="icon-btn quiet${edit.favorite ? ' on' : ''}" data-action="toggle-edit-favorite" data-tip="${L('收藏', 'Favorite')}" aria-label="${L('收藏', 'Favorite')}">${icon('star', 15)}</button>
+        ${record.url ? `<button class="icon-btn quiet" data-action="open-record-url" data-url="${escapeAttr(record.url)}" data-tip="在 Notion 中打开" aria-label="在 Notion 中打开">${icon('external', 15)}</button>` : ''}
+        <button class="icon-btn quiet" data-action="close-panel" data-tip="关闭面板" aria-label="关闭面板">${icon('close', 15)}</button>
       </div>
       <div class="subview-body">
         <div class="edit-toolbar">
@@ -991,14 +1264,23 @@
         ` : ''}
         <div class="field-label">${L('标签', 'Tags')} <span class="field-optional">${notionTagSynced ? L('同步到 Notion', 'Synced with Notion') : L('仅保存在本机', 'Stored locally')}</span></div>
         <input class="edit-tags" type="text" spellcheck="false" autocomplete="off" placeholder="${L('用逗号分隔，例如：灵感, 产品', 'Comma separated, e.g. idea, product')}" value="${escapeAttr(edit.tags || '')}" />
-        <div class="edit-ai-actions">
-          <button class="btn-secondary" data-action="edit-ai" data-mode="summarize" ${edit.aiBusy ? 'disabled' : ''}>${icon('sparkle', 12)} ${L('AI 总结', 'Summarize')}</button>
-          <button class="btn-secondary" data-action="edit-ai" data-mode="rewrite" ${edit.aiBusy ? 'disabled' : ''}>${icon('sparkle', 12)} ${L('AI 改写', 'Rewrite')}</button>
-          <button class="btn-secondary" data-action="edit-ai" data-mode="tags" ${edit.aiBusy ? 'disabled' : ''}>${icon('sparkle', 12)} ${L('自动标签', 'Auto-tag')}</button>
-          <button class="btn-secondary" data-action="forward-current-record" title="${L('推送到已开启的 Obsidian / TG / 飞书 / 企微 / Anki', 'Forward to enabled integrations')}">${icon('bolt', 12)} ${L('联动转发', 'Forward')}</button>
-          ${edit.aiBusy ? '<span class="spinner"></span>' : ''}
-          ${edit.aiError ? `<span class="edit-ai-error">${escapeHTML(edit.aiError)}</span>` : ''}
+        <div class="edit-ai-actions tool-action-bar" style="margin-top:10px">
+          <button type="button" class="tool-btn" data-action="edit-ai" data-mode="summarize" ${edit.aiBusy ? 'disabled' : ''}>${icon('sparkle', 12)} ${L('AI 总结', 'Summarize')}</button>
+          <button type="button" class="tool-btn" data-action="edit-ai" data-mode="rewrite" ${edit.aiBusy ? 'disabled' : ''}>${icon('sparkle', 12)} ${L('AI 改写', 'Rewrite')}</button>
+          <button type="button" class="tool-btn icon-only more-trigger" data-action="toggle-more-menu" data-tip="${L('更多功能', 'More actions')}" aria-label="${L('更多功能', 'More actions')}" aria-haspopup="menu" aria-expanded="false">${icon('more', 15)}</button>
+          <div class="more-menu-source" hidden>
+            <button type="button" class="more-menu-item" role="menuitem" data-action="edit-ai" data-mode="tags" ${edit.aiBusy ? 'disabled' : ''}>
+              <span class="more-menu-icon">${icon('hashtag', 13)}</span>
+              <span class="more-menu-label">${L('AI 自动生成标签', 'AI Auto-tag')}</span>
+            </button>
+            <button type="button" class="more-menu-item" role="menuitem" data-action="forward-current-record">
+              <span class="more-menu-icon">${icon('bolt', 13)}</span>
+              <span class="more-menu-label">${L('联动转发到已开启渠道', 'Forward to integrations')}</span>
+            </button>
+          </div>
+          ${edit.aiBusy ? '<span class="spinner" style="flex:none"></span>' : ''}
         </div>
+        ${edit.aiError ? `<div class="edit-ai-error" style="margin-top:5px">${escapeHTML(edit.aiError)}</div>` : ''}
         <div class="editor-meta">${icon('clock', 11)} ${L('创建于', 'Created')} ${escapeHTML(formatDateTime(record.createdAt))}${record.lastEditedAt ? ` · ${L('编辑于', 'Edited')} ${escapeHTML(formatRelative(record.lastEditedAt))}` : ''}</div>
         ${edit.error ? `<div class="inline-error">${icon('warning', 13)}<div>${escapeHTML(edit.error)}</div></div>` : ''}
       </div>
@@ -1547,6 +1829,18 @@
     if (!action) return;
 
     switch (action) {
+      case 'toggle-more-menu':
+        toggleActionMoreMenu(element);
+        break;
+      case 'toggle-version-changelog':
+        state.cfRuntime.changelogExpanded = !state.cfRuntime.changelogExpanded;
+        refreshSettingsView();
+        break;
+      case 'open-card-more-menu': {
+        const cardMoreBtn = element.closest('.tool-card-body, .settings-card, .r2-toolbar')?.querySelector('.more-trigger');
+        if (cardMoreBtn) toggleActionMoreMenu(cardMoreBtn);
+        break;
+      }
       case 'close-panel':
         closePanel();
         break;
@@ -1784,7 +2078,7 @@
         }
         break;
       case 'capture-shortcut':
-        state.shortcutCapture = element.dataset.shortcut === 'save' ? 'save' : 'panel';
+        state.shortcutCapture = ['save', 'region'].includes(element.dataset.shortcut) ? element.dataset.shortcut : 'panel';
         renderSettingsKeepScroll();
         toast(L('请按下新的快捷键，Esc 取消', 'Press the new shortcut. Esc cancels.'), { type: 'success' });
         break;
@@ -1813,7 +2107,7 @@
         flushQueue().catch((error) => toast(error.message || L('发送失败', 'Send failed'), { type: 'error' }));
         break;
       case 'add-blocked-domain': {
-        const input = ui.subview?.querySelector('.blocklist-input');
+        const input = ui.subview?.querySelector('.blocklist-domain-input') || ui.subview?.querySelector('.blocklist-input');
         addBlockedDomain(input?.value || '');
         break;
       }
@@ -1982,6 +2276,43 @@
         if (!updateSwitchInPlace(element, nextOrb)) renderSettingsKeepScroll();
         break;
       }
+      case 'run-orb-quick-action':
+        runOrbQuickAction(element.dataset.orbActionId || '');
+        break;
+      case 'open-orb-actions-settings':
+        openOrbActionsSettings();
+        break;
+      case 'orb-action-add-preset':
+        addOrbPresetAction(element.dataset.id || '');
+        break;
+      case 'orb-action-move-up':
+        moveOrbQuickAction(element.dataset.id || '', -1);
+        break;
+      case 'orb-action-move-down':
+        moveOrbQuickAction(element.dataset.id || '', 1);
+        break;
+      case 'orb-action-remove':
+        removeOrbQuickAction(element.dataset.id || '');
+        break;
+      case 'orb-action-reset':
+        resetOrbQuickActions();
+        break;
+      case 'orb-custom-kind': {
+        const draft = syncOrbCustomDraftFromDom();
+        const nextKind = element.dataset.kind === 'url' ? 'url' : 'ai-prompt';
+        if (draft.kind !== nextKind) {
+          draft.kind = nextKind;
+          renderSettingsKeepScroll();
+        }
+        break;
+      }
+      case 'orb-action-add-custom': {
+        const draft = syncOrbCustomDraftFromDom();
+        const label = ui.subview?.querySelector('.orb-custom-label')?.value ?? draft.label ?? '';
+        const value = ui.subview?.querySelector('.orb-custom-value')?.value ?? draft.value ?? '';
+        addOrbCustomAction(draft.kind, label, value);
+        break;
+      }
       case 'refresh-records':
         refreshRecords({ silent: false });
         break;
@@ -2094,6 +2425,9 @@
         break;
       }
       case 'save-cf-core': {
+        const prevWorkerUrl = String(state.config.cf?.workerUrl || '').trim();
+        const prevWorkerToken = String(state.config.cf?.workerToken || '').trim();
+        const prevR2PublicBase = String(state.config.cf?.r2PublicBase || '').trim();
         let workerUrl = String(ui.subview?.querySelector('.cf-worker-url')?.value || '').trim();
         let workerToken = String(ui.subview?.querySelector('.cf-worker-token')?.value || '').trim();
         const parsedQuick = parseCFQuickConnectString(workerUrl) || parseCFQuickConnectString(workerToken);
@@ -2102,9 +2436,38 @@
           workerToken = parsedQuick.workerToken;
         }
         const r2PublicBase = String(ui.subview?.querySelector('.cf-r2-base')?.value || '').trim();
+        const defaultDomainEl = ui.subview?.querySelector('.cf-mail-default-domain');
+        const hasDomainInput = Boolean(defaultDomainEl);
+        const rawDefaultDomain = String(defaultDomainEl?.value || '').trim();
+        const cleanDefaultDomain = sanitizeMailDomain(rawDefaultDomain);
+        if (hasDomainInput && rawDefaultDomain && !cleanDefaultDomain) {
+          toast(L('默认临时邮箱域名格式不正确，请填写如 example.com', 'Invalid default temp mail domain, e.g. example.com'), { type: 'error' });
+          defaultDomainEl?.focus();
+          break;
+        }
+        const prevMailDomain = sanitizeMailDomain(state.config.cf?.mailDomain);
+        const mailDomainChanged = hasDomainInput && cleanDefaultDomain !== prevMailDomain;
+        const nextMailDomain = hasDomainInput ? cleanDefaultDomain : prevMailDomain;
+        const nextMailDomains = nextMailDomain
+          ? [...new Set([nextMailDomain, ...getSavedMailDomains()])].slice(0, 30)
+          : getSavedMailDomains();
+        const isFreshWorkerConnect = Boolean(
+          workerUrl
+          && workerToken
+          && (workerUrl !== prevWorkerUrl || workerToken !== prevWorkerToken)
+        );
+        const r2PublicBaseChanged = r2PublicBase !== prevR2PublicBase;
         saveConfig(
-          { cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2PublicBase }) },
-          { fromCloudSync: true, allowClearVault: !workerUrl && !workerToken }
+          {
+            cf: Object.assign({}, state.config.cf, {
+              workerUrl,
+              workerToken,
+              r2PublicBase,
+              ...(hasDomainInput ? { mailDomain: nextMailDomain, mailDomains: nextMailDomains } : {})
+            }),
+            configUpdatedAt: Date.now()
+          },
+          { fromCloudSync: true, allowClearVault: true }
         );
         renderComposer();
         refreshSettingsView();
@@ -2112,11 +2475,38 @@
           syncCFConfigToNotion({ workerUrl, workerToken, r2PublicBase, silent: true });
         }
         if (cfWorkerReady()) {
-          pullAndMergeAutoCloudSettings({ workerUrl, workerToken, onConnect: true, silent: false })
-            .then(() => {
-              if (state.config.token && typeof syncCFConfigToNotion === 'function') {
-                syncCFConfigToNotion({ workerUrl, workerToken, r2PublicBase, silent: true });
+          if (mailDomainChanged && typeof syncWorkerMailConfig === 'function') {
+            syncWorkerMailConfig(nextMailDomain, nextMailDomains);
+          }
+          pullAndMergeAutoCloudSettings({ workerUrl, workerToken, onConnect: isFreshWorkerConnect, silent: false })
+            .then(async () => {
+              if ((r2PublicBaseChanged && state.config.cf?.r2PublicBase !== r2PublicBase) || (mailDomainChanged && state.config.cf?.mailDomain !== nextMailDomain)) {
+                saveConfig(
+                  {
+                    cf: Object.assign({}, state.config.cf, {
+                      workerUrl,
+                      workerToken,
+                      ...(r2PublicBaseChanged ? { r2PublicBase } : {}),
+                      ...(mailDomainChanged ? { mailDomain: nextMailDomain, mailDomains: nextMailDomains } : {})
+                    }),
+                    configUpdatedAt: Date.now()
+                  },
+                  { fromCloudSync: true, allowClearVault: true }
+                );
               }
+              if (state.config.cf?.autoCloudSync !== false && typeof pushAutoCloudSettingsNow === 'function') {
+                await pushAutoCloudSettingsNow({ silent: true, workerUrl, workerToken });
+              }
+              if (state.config.token && typeof syncCFConfigToNotion === 'function') {
+                syncCFConfigToNotion({
+                  workerUrl,
+                  workerToken,
+                  r2PublicBase: state.config.cf?.r2PublicBase || '',
+                  silent: true
+                });
+              }
+              renderComposer();
+              if (state.view === 'settings') refreshSettingsView();
               toast(L('Cloudflare 配置已保存并同步写入 Notion 与云端！', 'Cloudflare connected & saved to Notion and Cloud!'), { type: 'success' });
             });
         } else {
@@ -2129,7 +2519,7 @@
         const wTok = String(ui.subview?.querySelector('.cf-worker-token')?.value ?? state.config.cf?.workerToken ?? '').trim();
         const r2Base = String(ui.subview?.querySelector('.cf-r2-base')?.value ?? state.config.cf?.r2PublicBase ?? '').trim();
         if (wUrl || wTok) {
-          saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl: wUrl, workerToken: wTok, r2PublicBase: r2Base }) }, { fromCloudSync: true });
+          saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl: wUrl, workerToken: wTok, r2PublicBase: r2Base }) }, { fromCloudSync: true, allowClearVault: true });
         }
         syncCFConfigToNotion({ workerUrl: wUrl, workerToken: wTok, r2PublicBase: r2Base, silent: false });
         break;
@@ -2280,6 +2670,37 @@
         saveConfig({ cf: Object.assign({}, state.config.cf, { mailAutoFillFlow: nextAuto }) });
         if (!nextAuto && typeof hideMailAutofillPill === 'function') hideMailAutofillPill();
         if (!updateSwitchInPlace(element, nextAuto)) refreshSettingsView();
+        break;
+      }
+      case 'cf-mail-set-typed-default': {
+        const domInput = ui.subview?.querySelector('.cf-mail-domain-input');
+        if (setDefaultMailDomain(domInput?.value || '')) {
+          refreshSettingsView();
+        } else {
+          domInput?.focus();
+        }
+        break;
+      }
+      case 'cf-mail-save-default-domain': {
+        const domInput = ui.subview?.querySelector('.cf-default-domain-input');
+        if (setDefaultMailDomain(domInput?.value || '')) {
+          refreshSettingsView();
+        } else {
+          domInput?.focus();
+        }
+        break;
+      }
+      case 'cf-mail-switch-default-domain': {
+        const targetDom = element.dataset.domain || '';
+        if (setDefaultMailDomain(targetDom)) {
+          refreshSettingsView();
+        }
+        break;
+      }
+      case 'cf-mail-remove-domain': {
+        const targetDom = element.dataset.domain || '';
+        removeSavedMailDomain(targetDom);
+        refreshSettingsView();
         break;
       }
       case 'cf-mail-auto-flow':
@@ -2494,6 +2915,11 @@
         if (targetImg) grabWebImage(targetImg, 'r2');
         break;
       }
+      case 'grab-img-ocr': {
+        const targetImg = hoveredPageImg || ui.imgGrabPill?._targetImg;
+        if (targetImg) ocrWebImage(targetImg);
+        break;
+      }
       case 'grab-img-translate': {
         const targetImg = hoveredPageImg || ui.imgGrabPill?._targetImg;
         if (targetImg) translateWebImage(targetImg);
@@ -2514,6 +2940,11 @@
         if (targetImg) runWebImageVision(targetImg, { mode: 'latex' });
         break;
       }
+      case 'grab-img-ask': {
+        const targetImg = hoveredPageImg || ui.imgGrabPill?._targetImg;
+        if (targetImg) askWebImage(targetImg);
+        break;
+      }
       case 'start-region-capture': {
         const reqMode = element.dataset.mode || 'auto';
         startRegionCapture(reqMode);
@@ -2523,7 +2954,7 @@
         recaptureRegionViaDisplayMedia();
         break;
       case 'img-trans-mode': {
-        const nextMode = ['translate', 'analyze', 'table', 'latex'].includes(element.dataset.mode) ? element.dataset.mode : 'translate';
+        const nextMode = ['ocr', 'translate', 'analyze', 'table', 'latex'].includes(element.dataset.mode) ? element.dataset.mode : 'translate';
         if (nextMode !== state.imgTranslate.mode && !state.imgTranslate.busy) {
           runWebImageVision(state.imgTranslate.imgEl, {
             mode: nextMode,
@@ -2536,10 +2967,73 @@
         closeImgTransPopover();
         break;
       case 'img-trans-target': {
-        const nextLang = element.dataset.target || 'auto';
+        const nextLang = element.dataset.target || 'en';
         if (nextLang !== state.imgTranslate.target && !state.imgTranslate.busy) {
-          translateWebImage(state.imgTranslate.imgEl, { target: nextLang, reuseImage: true, forceRefresh: true });
+          const hasImgSource = Boolean((state.imgTranslate.dataUrl && state.imgTranslate.file) || state.imgTranslate.imgEl);
+          if (hasImgSource && !state.imgTranslate.missingConfig) {
+            translateWebImage(state.imgTranslate.imgEl, {
+              target: nextLang,
+              reuseImage: Boolean(state.imgTranslate.dataUrl && state.imgTranslate.file),
+              forceRefresh: true
+            });
+          } else {
+            state.imgTranslate.target = nextLang;
+            renderImgTransPopover();
+          }
         }
+        break;
+      }
+      case 'set-img-trans-default': {
+        const curTarget = state.imgTranslate.target || 'en';
+        saveConfig({ imgTranslateTarget: curTarget });
+        renderImgTransPopover();
+        if (state.view === 'ai' && state.ai?.view === 'settings') renderAISettings();
+        toast(L('已设为默认翻译方向', 'Saved as default translation target'), { type: 'success' });
+        break;
+      }
+      case 'apply-img-trans-custom-lang': {
+        const customInput = ui.imgTransPopover?.querySelector('.img-trans-custom-input');
+        const customVal = String(customInput?.value || '').trim();
+        if (!customVal) {
+          toast(L('请先输入要翻译成的目标语言', 'Enter a target language first'), { type: 'error' });
+          customInput?.focus();
+          break;
+        }
+        saveConfig({ imgTranslateTarget: 'custom', imgTranslateCustomLang: customVal });
+        state.imgTranslate.target = 'custom';
+        const hasImgSource = Boolean((state.imgTranslate.dataUrl && state.imgTranslate.file) || state.imgTranslate.imgEl);
+        if (hasImgSource && !state.imgTranslate.missingConfig && !state.imgTranslate.busy) {
+          translateWebImage(state.imgTranslate.imgEl, {
+            target: 'custom',
+            reuseImage: Boolean(state.imgTranslate.dataUrl && state.imgTranslate.file),
+            forceRefresh: true
+          });
+        } else {
+          renderImgTransPopover();
+          toast(L(`已设为默认译向：${customVal}`, `Saved default target: ${customVal}`), { type: 'success' });
+        }
+        break;
+      }
+      case 'open-img-trans-lang-settings':
+        closeImgTransPopover();
+        openAISettings('tools');
+        requestAnimationFrame(() => {
+          const el = ui.subview?.querySelector('.ai-img-trans-target-select');
+          el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        });
+        break;
+      case 'save-ai-img-trans-custom-lang': {
+        const customInput = ui.subview?.querySelector('.ai-img-trans-custom-input');
+        const customVal = String(customInput?.value || '').trim();
+        if (!customVal) {
+          toast(L('请输入自定义目标语言名称', 'Enter a custom target language'), { type: 'error' });
+          customInput?.focus();
+          break;
+        }
+        saveConfig({ imgTranslateTarget: 'custom', imgTranslateCustomLang: customVal });
+        state.imgTranslate.target = 'custom';
+        renderAISettings();
+        toast(L(`默认目标语言已保存为：${customVal}`, `Default target saved: ${customVal}`), { type: 'success' });
         break;
       }
       case 'toggle-img-trans-ocr':
@@ -2548,22 +3042,26 @@
         break;
       case 'copy-img-trans': {
         const m = state.imgTranslate.mode;
-        const outText = m === 'table'
-          ? state.imgTranslate.tableMarkdown
-          : m === 'latex'
-            ? state.imgTranslate.latexText
-            : m === 'analyze'
-              ? state.imgTranslate.analysisText
-              : state.imgTranslate.translatedText;
+        const outText = m === 'ocr'
+          ? state.imgTranslate.ocrText
+          : m === 'table'
+            ? state.imgTranslate.tableMarkdown
+            : m === 'latex'
+              ? state.imgTranslate.latexText
+              : m === 'analyze'
+                ? state.imgTranslate.analysisText
+                : state.imgTranslate.translatedText;
         if (outText) {
           copyText(outText);
-          const msg = m === 'table'
-            ? L('Markdown 表格已复制', 'Markdown table copied!')
-            : m === 'latex'
-              ? L('LaTeX 公式已复制', 'LaTeX formula copied!')
-              : m === 'analyze'
-                ? L('图片解析总结已复制', 'Image analysis copied')
-                : L('图片译文已复制', 'Image translation copied');
+          const msg = m === 'ocr'
+            ? L('提取的文字已复制', 'Extracted text copied')
+            : m === 'table'
+              ? L('Markdown 表格已复制', 'Markdown table copied!')
+              : m === 'latex'
+                ? L('LaTeX 公式已复制', 'LaTeX formula copied!')
+                : m === 'analyze'
+                  ? L('图片解析总结已复制', 'Image analysis copied')
+                  : L('图片译文已复制', 'Image translation copied');
           toast(msg, { type: 'success' });
         }
         break;
@@ -2780,19 +3278,31 @@
           toast(L('请填写 Worker 地址与访问密钥（或直接粘贴 ncf:// 一键连接口令）', 'Enter Worker URL and AUTH_TOKEN'), { type: 'error' });
           break;
         }
-        saveConfig({ cf: Object.assign({}, state.config.cf, { workerUrl, workerToken, r2Enabled: true }) }, { fromCloudSync: true });
-        renderToolsPane();
-        if (state.config.token && typeof syncCFConfigToNotion === 'function') {
-          syncCFConfigToNotion({ workerUrl, workerToken, silent: true });
-        }
-        pullAndMergeAutoCloudSettings({ workerUrl, workerToken, onConnect: true, silent: false })
-          .then(() => {
-            if (state.config.token && typeof syncCFConfigToNotion === 'function') {
-              syncCFConfigToNotion({ workerUrl, workerToken, silent: true });
-            }
-            renderToolsPane();
-            toast(L('Cloudflare 云端工具已启用，并已同步备份至 Notion！', 'Cloudflare Companion enabled & backed up to Notion!'), { type: 'success' });
+        (async () => {
+          const pingRes = await cfWorkerRequest('GET', '/api/ping', undefined, { workerUrl, workerToken }).catch(() => null);
+          const r2Enabled = Boolean(pingRes?.capabilities?.r2 || state.config.cf?.r2Enabled);
+          const serverMailDomain = String(pingRes?.capabilities?.mailDomain || '').trim();
+          const cfPatch = Object.assign({}, state.config.cf, {
+            workerUrl,
+            workerToken,
+            r2Enabled,
+            ...(serverMailDomain && !state.config.cf?.mailDomain ? { mailDomain: serverMailDomain } : {})
           });
+          saveConfig({ cf: cfPatch, configUpdatedAt: Date.now() }, { fromCloudSync: true });
+          renderToolsPane();
+          if (state.config.token && typeof syncCFConfigToNotion === 'function') {
+            syncCFConfigToNotion({ workerUrl, workerToken, silent: true });
+          }
+          await pullAndMergeAutoCloudSettings({ workerUrl, workerToken, onConnect: true, silent: false });
+          if (pingRes?.capabilities && !pingRes.capabilities.r2 && state.config.cf?.r2Enabled && !state.config.cf?.r2PublicBase) {
+            saveConfig({ cf: Object.assign({}, state.config.cf, { r2Enabled: false }) }, { fromCloudSync: true });
+          }
+          if (state.config.token && typeof syncCFConfigToNotion === 'function') {
+            syncCFConfigToNotion({ workerUrl, workerToken, silent: true });
+          }
+          renderToolsPane();
+          toast(L('Cloudflare 云端工具已启用，并已同步备份至 Notion！', 'Cloudflare Companion enabled & backed up to Notion!'), { type: 'success' });
+        })();
         break;
       }
       case 'tools-pick-r2-file':
@@ -2812,6 +3322,10 @@
         break;
       case 'drop-toggle-burn':
         state.cfRuntime.dropBurn = !state.cfRuntime.dropBurn;
+        refreshSettingsView();
+        break;
+      case 'drop-set-ttl':
+        state.cfRuntime.dropTtl = Number(element.dataset.ttl ?? 86400);
         refreshSettingsView();
         break;
       case 'drop-show-qr': {
@@ -2920,8 +3434,19 @@
       if (actionElement) {
         event.preventDefault();
         event.stopPropagation();
-        handleAction(actionElement.dataset.action, actionElement, event);
+        const act = actionElement.dataset.action;
+        if (act !== 'toggle-more-menu' && typeof closeActionMoreMenu === 'function') {
+          closeActionMoreMenu();
+        }
+        if (typeof hidePanelTooltip === 'function') {
+          hidePanelTooltip(true);
+        }
+        handleAction(act, actionElement, event);
         return;
+      }
+
+      if (!target.closest('.action-more-menu') && typeof closeActionMoreMenu === 'function') {
+        closeActionMoreMenu();
       }
 
       const recordAction = target.closest('[data-record-action]');
@@ -3142,24 +3667,154 @@
     ui.orb.addEventListener('pointerleave', (event) => {
       if (event.pointerType && event.pointerType !== 'mouse' && event.pointerType !== 'pen') return;
       state.orb.hovered = false;
-      if (!state.orb.dragging) applyOrbPosition();
       scheduleOrbTooltip(false);
     });
+    if (ui.orbTooltip) {
+      ui.orbTooltip.addEventListener('pointerenter', (event) => {
+        if (event.pointerType && event.pointerType !== 'mouse' && event.pointerType !== 'pen') return;
+        state.orb.menuHovered = true;
+        clearTimeout(orbTooltipTimer);
+        if (!state.orb.dragging) applyOrbPosition();
+      });
+      ui.orbTooltip.addEventListener('pointerleave', (event) => {
+        if (event.pointerType && event.pointerType !== 'mouse' && event.pointerType !== 'pen') return;
+        state.orb.menuHovered = false;
+        scheduleOrbTooltip(false);
+      });
+      ui.orbTooltip.addEventListener('focusin', () => {
+        state.orb.menuFocused = true;
+        clearTimeout(orbTooltipTimer);
+        if (!state.orb.dragging) applyOrbPosition();
+      });
+      ui.orbTooltip.addEventListener('focusout', (event) => {
+        const nextTarget = event.relatedTarget;
+        if (nextTarget && (nextTarget === ui.orb || ui.orbTooltip.contains(nextTarget))) {
+          return;
+        }
+        requestAnimationFrame(() => {
+          const active = ui.shadow?.activeElement;
+          if (active && (active === ui.orb || ui.orbTooltip?.contains(active))) return;
+          state.orb.menuFocused = false;
+          applyOrbPosition();
+          scheduleOrbTooltip(false);
+        });
+      });
+    }
     ui.orb.addEventListener('focus', () => {
       state.orb.focused = orbHasKeyboardFocus();
       applyOrbPosition();
-      scheduleOrbTooltip(true);
+      if (state.orb.focused && state.config.showOrb && !state.panelOpen && !state.orb.dragging && !state.orb.pointerDown) {
+        clearTimeout(orbTooltipTimer);
+        positionOrbTooltip(true);
+      } else {
+        scheduleOrbTooltip(true);
+      }
     });
-    ui.orb.addEventListener('blur', () => {
+    ui.orb.addEventListener('blur', (event) => {
       state.orb.focused = false;
-      applyOrbPosition();
-      scheduleOrbTooltip(false);
+      const nextTarget = event.relatedTarget;
+      if (nextTarget && ui.orbTooltip?.contains(nextTarget)) {
+        state.orb.menuFocused = true;
+        clearTimeout(orbTooltipTimer);
+        applyOrbPosition();
+        return;
+      }
+      requestAnimationFrame(() => {
+        const active = ui.shadow?.activeElement;
+        if (active && ui.orbTooltip?.contains(active)) {
+          state.orb.menuFocused = true;
+          clearTimeout(orbTooltipTimer);
+          applyOrbPosition();
+          return;
+        }
+        applyOrbPosition();
+        scheduleOrbTooltip(false);
+      });
     });
+
+    if (ui.subview) {
+      let draggingOrbIdx = -1;
+      ui.subview.addEventListener('dragstart', (event) => {
+        const row = event.target instanceof Element ? event.target.closest('.orb-action-row') : null;
+        if (!row) return;
+        draggingOrbIdx = Number(row.dataset.orbIndex);
+        row.classList.add('dragging');
+        if (event.dataTransfer) {
+          event.dataTransfer.effectAllowed = 'move';
+          try { event.dataTransfer.setData('text/plain', String(draggingOrbIdx)); } catch (_) {}
+        }
+      });
+      ui.subview.addEventListener('dragover', (event) => {
+        if (draggingOrbIdx < 0) return;
+        const row = event.target instanceof Element ? event.target.closest('.orb-action-row') : null;
+        if (!row) return;
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+        ui.subview.querySelectorAll('.orb-action-row.drag-over').forEach((el) => {
+          if (el !== row) el.classList.remove('drag-over');
+        });
+        row.classList.add('drag-over');
+      });
+      ui.subview.addEventListener('dragleave', (event) => {
+        const row = event.target instanceof Element ? event.target.closest('.orb-action-row') : null;
+        if (row && !row.contains(event.relatedTarget)) {
+          row.classList.remove('drag-over');
+        }
+      });
+      ui.subview.addEventListener('drop', (event) => {
+        if (draggingOrbIdx < 0) return;
+        const row = event.target instanceof Element ? event.target.closest('.orb-action-row') : null;
+        if (!row) return;
+        event.preventDefault();
+        const toIdx = Number(row.dataset.orbIndex);
+        const fromIdx = draggingOrbIdx;
+        draggingOrbIdx = -1;
+        ui.subview.querySelectorAll('.orb-action-row').forEach((el) => el.classList.remove('dragging', 'drag-over'));
+        if (Number.isInteger(fromIdx) && Number.isInteger(toIdx) && fromIdx !== toIdx) {
+          reorderOrbQuickActions(fromIdx, toIdx);
+        }
+      });
+      ui.subview.addEventListener('dragend', () => {
+        draggingOrbIdx = -1;
+        ui.subview.querySelectorAll('.orb-action-row').forEach((el) => el.classList.remove('dragging', 'drag-over'));
+      });
+    }
 
     ui.panel.addEventListener('pointerdown', onPanelHeadPointerDown);
     ui.panel.addEventListener('pointermove', onPanelHeadPointerMove);
     ui.panel.addEventListener('pointerup', onPanelHeadPointerEnd);
     ui.panel.addEventListener('pointercancel', onPanelHeadPointerEnd);
+    ui.panel.addEventListener('pointerover', (event) => {
+      if (event.pointerType && event.pointerType !== 'mouse' && event.pointerType !== 'pen') return;
+      const tipTarget = typeof resolvePanelTipTarget === 'function' ? resolvePanelTipTarget(event.target) : null;
+      if (tipTarget) showPanelTooltip(tipTarget);
+    });
+    ui.panel.addEventListener('pointerout', (event) => {
+      if (event.pointerType && event.pointerType !== 'mouse' && event.pointerType !== 'pen') return;
+      const fromTarget = typeof resolvePanelTipTarget === 'function' ? resolvePanelTipTarget(event.target) : null;
+      if (!fromTarget) return;
+      const toTarget = typeof resolvePanelTipTarget === 'function' ? resolvePanelTipTarget(event.relatedTarget) : null;
+      if (toTarget === fromTarget) return;
+      if (toTarget) showPanelTooltip(toTarget);
+      else hidePanelTooltip(false);
+    });
+    ui.panel.addEventListener('pointerleave', () => {
+      if (typeof hidePanelTooltip === 'function') hidePanelTooltip(true);
+    });
+    ui.panel.addEventListener('pointerdown', () => {
+      if (typeof hidePanelTooltip === 'function') hidePanelTooltip(true);
+    });
+    ui.panel.addEventListener('focusin', (event) => {
+      const tipTarget = typeof resolvePanelTipTarget === 'function' ? resolvePanelTipTarget(event.target) : null;
+      if (tipTarget && tipTarget.matches(':focus-visible')) showPanelTooltip(tipTarget);
+    });
+    ui.panel.addEventListener('focusout', () => {
+      if (typeof hidePanelTooltip === 'function') hidePanelTooltip(true);
+    });
+    ui.panel.addEventListener('scroll', () => {
+      if (typeof closeActionMoreMenu === 'function') closeActionMoreMenu();
+      if (typeof hidePanelTooltip === 'function') hidePanelTooltip(true);
+    }, true);
 
     if (ui.selectPill) {
       let pillDrag = null;
@@ -3275,6 +3930,16 @@
       return;
     }
 
+    if (target.classList.contains('orb-custom-label')) {
+      ensureOrbCustomDraft().label = target.value;
+      return;
+    }
+
+    if (target.classList.contains('orb-custom-value')) {
+      ensureOrbCustomDraft().value = target.value;
+      return;
+    }
+
     // Auto-persist CF notification channel URLs / keys as user types so navigating back never loses input
     if (state.view === 'settings' && state.settingsPage === 'cf-cron' && /^cf-(ch|digest)-/.test(Array.from(target.classList).find((c) => c.startsWith('cf-')) || '')) {
       const draftPatch = collectCFCronFormPatch();
@@ -3364,6 +4029,22 @@
       return;
     }
 
+    if (target.classList.contains('cf-mail-domain-input')) {
+      const hintBar = ui.subview?.querySelector('.mail-domain-save-hint');
+      const hintText = hintBar?.querySelector('.mail-domain-save-text');
+      if (hintBar && hintText) {
+        const typedClean = sanitizeMailDomain(target.value);
+        const curDefault = sanitizeMailDomain(state.config.cf?.mailDomain);
+        if (typedClean && typedClean !== curDefault) {
+          hintText.textContent = L(`当前输入 @${typedClean} 与默认域名不同`, `Typed @${typedClean} differs from default`);
+          hintBar.hidden = false;
+        } else {
+          hintBar.hidden = true;
+        }
+      }
+      return;
+    }
+
     if (target.classList.contains('setup-custom-input')) {
       state.setup.customPageInput = target.value;
       return;
@@ -3428,10 +4109,76 @@
       return;
     }
 
-    if (target.classList.contains('r2-sort-select')) {
+    if (target.classList.contains('drop-modal-ttl')) {
+      return;
+    }
+
+    if (target.classList.contains('drop-ttl-select')) {
+      state.cfRuntime.dropTtl = Number(target.value ?? 86400);
+      refreshSettingsView();
+      return;
+    }
+
+    if (target.classList.contains('r2-sort-select') && !target.classList.contains('ai-img-trans-target-select') && !target.classList.contains('ai-img-trans-en-to-select') && !target.classList.contains('ai-img-trans-zh-to-select')) {
       const nextSort = target.value || 'time-desc';
       saveConfig({ cf: Object.assign({}, state.config.cf, { r2SortBy: nextSort }) });
       refreshSettingsView();
+      return;
+    }
+
+    if (target.classList.contains('img-trans-more-select')) {
+      const nextLang = target.value;
+      if (!nextLang || state.imgTranslate.busy) return;
+      if (nextLang === 'custom' && !String(state.config.imgTranslateCustomLang || '').trim()) {
+        state.imgTranslate.target = 'custom';
+        renderImgTransPopover();
+        requestAnimationFrame(() => {
+          ui.imgTransPopover?.querySelector('.img-trans-custom-input')?.focus();
+        });
+        return;
+      }
+      const hasImgSource = Boolean((state.imgTranslate.dataUrl && state.imgTranslate.file) || state.imgTranslate.imgEl);
+      if (hasImgSource && !state.imgTranslate.missingConfig) {
+        translateWebImage(state.imgTranslate.imgEl, {
+          target: nextLang,
+          reuseImage: Boolean(state.imgTranslate.dataUrl && state.imgTranslate.file),
+          forceRefresh: true
+        });
+      } else {
+        state.imgTranslate.target = nextLang;
+        renderImgTransPopover();
+      }
+      return;
+    }
+
+    if (target.classList.contains('ai-img-trans-target-select')) {
+      const nextTarget = target.value || 'en';
+      saveConfig({ imgTranslateTarget: nextTarget });
+      state.imgTranslate.target = nextTarget;
+      renderAISettings();
+      if (nextTarget === 'custom') {
+        requestAnimationFrame(() => {
+          ui.subview?.querySelector('.ai-img-trans-custom-input')?.focus();
+        });
+      } else {
+        toast(L('默认翻译模式已保存', 'Default translation mode saved'), { type: 'success' });
+      }
+      return;
+    }
+
+    if (target.classList.contains('ai-img-trans-en-to-select')) {
+      const nextEnTo = target.value || 'zh';
+      saveConfig({ imgTranslateAutoEnTo: nextEnTo });
+      renderAISettings();
+      toast(L('英语 / 外语默认译向已保存', 'English default target saved'), { type: 'success' });
+      return;
+    }
+
+    if (target.classList.contains('ai-img-trans-zh-to-select')) {
+      const nextZhTo = target.value || 'en';
+      saveConfig({ imgTranslateAutoZhTo: nextZhTo });
+      renderAISettings();
+      toast(L('中文默认译向已保存', 'Chinese default target saved'), { type: 'success' });
       return;
     }
 
@@ -3469,12 +4216,6 @@
       if (kind === 'translate') selectionTranslationCache.clear();
       renderAISettings();
       toast(L(`已切换${kind === 'translate' ? '免费翻译' : '常规问答'}模型：${shortCFModelLabel(nextModel)}`, `Switched ${kind} model to ${shortCFModelLabel(nextModel)}`), { type: 'success' });
-      return;
-    }
-
-    if (target.classList.contains('drop-ttl-select')) {
-      state.cfRuntime.dropTtl = Number(target.value ?? 86400);
-      refreshSettingsView();
       return;
     }
 
@@ -3663,7 +4404,7 @@
         saveMini();
         return;
       }
-      if (event.target.classList.contains('blocklist-input') && !event.target.classList.contains('template-text') && !event.target.classList.contains('template-name') && !event.target.classList.contains('save-target-input')) {
+      if (event.target.classList.contains('blocklist-domain-input')) {
         event.preventDefault();
         addBlockedDomain(event.target.value);
         return;
@@ -3698,6 +4439,30 @@
         updateToken();
         return;
       }
+      if (event.target.classList.contains('img-trans-custom-input') && !event.isComposing) {
+        event.preventDefault();
+        const btn = ui.imgTransPopover?.querySelector('[data-action="apply-img-trans-custom-lang"]');
+        btn?.click();
+        return;
+      }
+      if (event.target.classList.contains('ai-img-trans-custom-input') && !event.isComposing) {
+        event.preventDefault();
+        const btn = ui.subview?.querySelector('[data-action="save-ai-img-trans-custom-lang"]');
+        btn?.click();
+        return;
+      }
+      if (event.target.classList.contains('cf-default-domain-input') && !event.isComposing) {
+        event.preventDefault();
+        const btn = ui.subview?.querySelector('[data-action="cf-mail-save-default-domain"]');
+        btn?.click();
+        return;
+      }
+      if ((event.target.classList.contains('cf-mail-prefix-input') || event.target.classList.contains('cf-mail-domain-input')) && !event.isComposing) {
+        event.preventDefault();
+        const btn = ui.subview?.querySelector('[data-action="cf-mail-generate"]');
+        btn?.click();
+        return;
+      }
     }
 
     if (event.target instanceof Element && event.target.classList.contains('record')) {
@@ -3713,18 +4478,29 @@
     if (state.shortcutCapture) {
       event.preventDefault();
       event.stopPropagation();
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !event.metaKey && !event.ctrlKey && !event.altKey) {
         state.shortcutCapture = '';
         renderSettingsKeepScroll();
         return;
       }
       const combo = eventShortcut(event);
       if (!combo) return;
+      const hasModifierOrFKey = Boolean(event.metaKey || event.ctrlKey || event.altKey || /^f\d{1,2}$/i.test(event.key));
+      const normalized = normalizeShortcut(combo, '');
+      if (!hasModifierOrFKey || !normalized || normalized !== combo) {
+        toast(
+          L('请按下包含修饰键（⌘/Ctrl/Alt）加字母、数字、回车、空格或 F1–F12 的有效组合键', 'Use a modifier (⌘/Ctrl/Alt) + letter, number, Enter, Space, or F1–F12'),
+          { type: 'error' }
+        );
+        return;
+      }
       const key = state.shortcutCapture;
       state.shortcutCapture = '';
-      saveConfig({ shortcuts: Object.assign({}, state.config.shortcuts, { [key]: combo }) });
+      saveConfig({ shortcuts: Object.assign({}, state.config.shortcuts, { [key]: normalized }) });
+      renderComposer();
+      if (typeof updateBilingualChrome === 'function') updateBilingualChrome();
       renderSettingsKeepScroll();
-      toast(L(`快捷键已设为 ${formatShortcut(combo)}`, `Shortcut set to ${formatShortcut(combo)}`), { type: 'success' });
+      toast(L(`快捷键已设为 ${formatShortcut(normalized)}`, `Shortcut set to ${formatShortcut(normalized)}`), { type: 'success' });
       return;
     }
     if (matchesShortcut(event, state.config.shortcuts?.panel || 'alt+shift+n')) {
@@ -3786,6 +4562,12 @@
 
     if (event.key !== 'Escape') return;
 
+    if (ui.moreMenu?.classList.contains('open')) {
+      event.preventDefault();
+      closeActionMoreMenu();
+      return;
+    }
+
     if (ui.typeSheet.classList.contains('open')) {
       event.preventDefault();
       closeTypeSheet();
@@ -3830,6 +4612,13 @@
       hideSelectionPill();
       return;
     }
+    if (ui.orbTooltip?.classList.contains('show')) {
+      const wasMenuFocused = state.orb.menuFocused;
+      event.preventDefault();
+      hideOrbTooltip();
+      if (wasMenuFocused) ui.orb?.focus({ preventScroll: true });
+      return;
+    }
     if (state.panelOpen && (!state.config.panelPinned || (event.composedPath?.() || []).includes(ui.host))) {
       event.preventDefault();
       closePanel();
@@ -3846,6 +4635,9 @@
     state.selectionPointerActive = false;
     state.selectionGuardUntil = 0;
     if (event.button !== undefined && event.button !== 0) return;
+
+    if (typeof closeActionMoreMenu === 'function') closeActionMoreMenu();
+    if (typeof hidePanelTooltip === 'function') hidePanelTooltip(true);
 
     if (state.panelOpen && state.config.autoHidePanel && !state.config.panelPinned) {
       closePanel();
