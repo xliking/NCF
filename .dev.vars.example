@@ -1,0 +1,5 @@
+# Secrets prompted during Deploy-to-Cloudflare setup.
+# AUTH_TOKEN: invent any strong random string. It is the shared password
+# between the Tampermonkey script and your Worker — you will paste the
+# same value into the script during /setup pairing. Never commit a real one.
+AUTH_TOKEN=

@@ -72,7 +72,19 @@ NCF 由两部分组成，数据只经过你自己的账号，不经过任何第�
 
 ## 快速开始
 
-### 方式一：Fork 一键部署（推荐，含自动更新）
+### 方式一：Deploy to Cloudflare 一键部署（推荐，含自动更新）
+
+不需要本地 Node.js，不需要自己创建 Cloudflare API 令牌。点击按钮后，Cloudflare 会把本仓库克隆到你的 GitHub 账号，自动创建并绑定 KV、R2、Workers AI 与 Cron，并部署 Worker；之后上游更新会自动同步到你的仓库并重新部署。
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/xliking/NCF)
+
+1. 点击按钮，登录 Cloudflare 与 GitHub（没有账号先免费注册）。
+2. 设置页只需填一个 `AUTH_TOKEN`：自己编一个高强度随机字符串，它是脚本与你的 Worker 之间的配对密码；`MAIL_DOMAIN` 等可选变量可留空。
+3. 部署完成后打开 `https://<你的 Worker 域名>/setup`（需先安装 [Tampermonkey](https://www.tampermonkey.net/)），按向导安装脚本并输入同一个 `AUTH_TOKEN` 完成配对。
+
+> 提示：图床与空投文件用到 R2。Cloudflare 账号首次启用 R2 需要绑定支付方式（有免费额度，超额才收费）；若部署在 R2 步骤失败，先到 Cloudflare 控制台启用 R2 再重试，或改用下面的 Fork 方式。
+
+### 方式二：Fork + GitHub Actions 部署（可自定义域名 / 邮箱域名）
 
 不需要本地 Node.js 环境，GitHub Actions 会自动创建并绑定 Cloudflare KV、R2、Workers AI 与 Cron。
 
@@ -83,13 +95,13 @@ NCF 由两部分组成，数据只经过你自己的账号，不经过任何第�
 3. 打开 `Actions` 标签页（首次需点击启用 Workflows），选择 **一键部署与自动追更 NCF 到 Cloudflare**，点击 **Run workflow**。自定义域名与邮箱域名可留空，默认使用免费 `workers.dev` 域名。
 4. 部署完成后打开运行摘要中的 `https://<你的域名>/setup`（需先安装 [Tampermonkey](https://www.tampermonkey.net/)），按向导安装脚本并输入 `AUTH_TOKEN` 完成配对。
 
-### 方式二：仅安装浏览器脚本
+### 方式三：仅安装浏览器脚本
 
 只需要划词存 Notion、高亮和翻译时，可直接安装单文件脚本：
 
 https://raw.githubusercontent.com/xliking/NCF/main/notion-quick-capture.user.js
 
-### 方式三：命令行部署
+### 方式四：命令行部署
 
 ```bash
 git clone https://github.com/xliking/NCF.git

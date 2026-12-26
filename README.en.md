@@ -54,7 +54,19 @@ Notes go straight to the official Notion API. Images, files, mail and encrypted 
 
 ## Quick Start
 
-### Option 1: Fork + one-click deploy (recommended, includes auto updates)
+### Option 1: Deploy to Cloudflare (recommended, includes auto updates)
+
+No local Node.js, no Cloudflare API token to create by hand. The button clones this repo into your GitHub account, auto-provisions KV, R2, Workers AI and Cron, and deploys the Worker. Upstream updates keep syncing into your copy and redeploy automatically.
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/xliking/NCF)
+
+1. Click the button and sign in to Cloudflare and GitHub (both free).
+2. On the setup page, fill in one secret: `AUTH_TOKEN` — any strong random string you invent; it's the pairing password between the script and your Worker. Optional variables like `MAIL_DOMAIN` can stay empty.
+3. When deployment finishes, open `https://<your-worker-domain>/setup` (install [Tampermonkey](https://www.tampermonkey.net/) first), install the userscript and enter the same `AUTH_TOKEN` to pair.
+
+> Note: image hosting and file drop use R2. Enabling R2 on a Cloudflare account requires a payment method on file (free tier included). If setup fails at the R2 step, enable R2 in the Cloudflare dashboard and retry, or use the Fork option below.
+
+### Option 2: Fork + GitHub Actions (custom domain / mail domain)
 
 No local Node.js needed — GitHub Actions creates and binds Cloudflare KV, R2, Workers AI and Cron for you.
 
@@ -65,13 +77,13 @@ No local Node.js needed — GitHub Actions creates and binds Cloudflare KV, R2, 
 3. Open the `Actions` tab (enable workflows on first visit), pick **一键部署与自动追更 NCF 到 Cloudflare** ("One-click deploy & auto-update NCF to Cloudflare"), and click **Run workflow**. Custom domain and mail domain are optional; the free `workers.dev` domain works out of the box.
 4. When it finishes, open the `https://<your-worker>/setup` link from the run summary, install the userscript (needs [Tampermonkey](https://www.tampermonkey.net/)), enter your `AUTH_TOKEN`, done.
 
-### Option 2: Userscript only
+### Option 3: Userscript only
 
 Just want highlight-to-Notion, highlights and translation? Install the single-file script directly:
 
 https://raw.githubusercontent.com/xliking/NCF/main/notion-quick-capture.user.js
 
-### Option 3: Command-line deploy
+### Option 4: Command-line deploy
 
 ```bash
 git clone https://github.com/xliking/NCF.git

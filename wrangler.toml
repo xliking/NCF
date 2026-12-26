@@ -1,0 +1,47 @@
+# NCF · Deploy to Cloudflare button template (repo root)
+# Cloudflare reads this file when a user clicks the Deploy button in README:
+# it clones this repo into the user's GitHub account, auto-provisions the
+# KV / R2 / Workers AI resources below, prompts for AUTH_TOKEN
+# (see .dev.vars.example) and deploys cloudflare-worker/worker.js.
+# Manual / GitHub Actions deployments keep using tools/auto-deploy-cf.mjs;
+# cloudflare-worker/wrangler.toml remains the manual Wrangler template.
+
+name = "ncf-worker"
+main = "cloudflare-worker/worker.js"
+compatibility_date = "2025-02-01"
+
+# Cron: scheduled reminders, daily digest, expired drop cleanup
+[triggers]
+crons = ["*/5 * * * *"]
+
+[observability]
+enabled = true
+
+# Workers AI (daily digest, RAG embeddings, optional AI proxy)
+[ai]
+binding = "AI"
+
+# KV: temp mail, reminders, encrypted sync, share links.
+# The placeholder id is replaced with a real namespace during button setup.
+[[kv_namespaces]]
+binding = "KV"
+id = "placeholder-kv-namespace-id"
+
+# R2: image hosting + cross-device drop files.
+# NOTE: enabling R2 on a Cloudflare account requires a payment method on
+# file (free tier included). Accounts without R2 enabled may fail this
+# provisioning step; the Worker itself degrades gracefully without R2.
+[[r2_buckets]]
+binding = "R2_BUCKET"
+bucket_name = "ncf-images"
+
+# Optional plain variables — leave empty unless you use the feature.
+[vars]
+# Custom public domain for R2 images, e.g. "https://img.yourdomain.com".
+# Empty is fine: images are served via https://<your-worker>/r2/...
+R2_PUBLIC_BASE = ""
+# Domain for temp email, e.g. "yourdomain.com" (needs Email Routing
+# catch-all pointing at this Worker). Empty disables the default domain.
+MAIL_DOMAIN = ""
+# Verified Resend sender, e.g. "noreply@yourdomain.com".
+MAIL_FROM = ""
